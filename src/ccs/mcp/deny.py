@@ -80,6 +80,8 @@ from ccs.core.exceptions import (
     EFFECT_RECONCILER_INVALID_KIND,
     EFFECT_RECONCILER_ONLY_REASON,
     EFFECT_RECORD_UNSUPPORTED_REASON,
+    EPOCH_REQUIRED_REASON,
+    EPOCH_STALE_REASON,
     HANDOFF_ENDED_REASON,
     HANDOFF_IN_FLIGHT_REASON,
     HANDOFF_NOT_GIVER_REASON,
@@ -98,6 +100,7 @@ from ccs.core.exceptions import (
     VERSION_MISMATCH_REASON,
     CallerPrincipalRefused,
     CasRetriesExhausted,
+    CasUnissuable,
     CasVersionConflict,
     CoherenceDirRefused,
     CoherenceError,
@@ -403,6 +406,14 @@ COMMIT_UNCONFIRMED_NEXT_STEP = (
     "only if it is absent there. If swg_read is refused, follow that refusal."
 )
 
+# A commit that names a value this coordinator has no record of giving out.
+CAS_UNISSUABLE_NEXT_STEP = (
+    "Nothing was written. This server's view of the file did not come from the store as this "
+    "coordinator serves it now, so the same call gets the same answer. Do not send it again, and do not "
+    "write the path by any other route. Report the detail to your user or host, and go on only when "
+    "they tell you to."
+)
+
 # A failure no row recognises, on any tool: a read, a write, a transfer, an
 # effect call.
 INTERNAL_ERROR_NEXT_STEP = (
@@ -429,6 +440,7 @@ _TERMINALS: dict[type, _Terminal] = {
         CommitUnconfirmed.reason, "read_then_retry", False, COMMIT_UNCONFIRMED_NEXT_STEP
     ),
     CasRetriesExhausted: _Terminal(CasRetriesExhausted.reason, "stop", False, CAS_EXHAUSTED_NEXT_STEP),
+    CasUnissuable: _Terminal(CasUnissuable.reason, "stop", False, CAS_UNISSUABLE_NEXT_STEP),
     InternalConcurrencyError: _Terminal(
         InternalConcurrencyError.reason, "none", False, INTERNAL_ERROR_NEXT_STEP
     ),
@@ -658,10 +670,10 @@ HANDOFF_PARTIAL_TRANSFER_LEAD = (
 )
 
 
-# A CAS refusal is four different terminals wearing one exception type. The
+# A CAS refusal is six different terminals wearing one exception type. The
 # recover verb is what the agent acts on, so it is keyed on the coordinator's
 # reason rather than on the exception class. ``version_mismatch`` keeps its
-# existing contract exactly; the other three used to inherit it and send the
+# existing contract exactly; three others used to inherit it and send the
 # caller to re-merge, which cannot make progress on any of them.
 _CAS_TERMINALS: dict[str, _Terminal] = {
     VERSION_MISMATCH_REASON: _Terminal(
@@ -681,6 +693,13 @@ _CAS_TERMINALS: dict[str, _Terminal] = {
     OCC_CALLER_TRANSIENT_REASON: _Terminal(
         OCC_CALLER_TRANSIENT_REASON, "reacquire", False
     ),
+    # The commit names an old coordinator epoch, or none. A read alone does not
+    # always bring a current one: once a peer has opened an edit of the path, the
+    # coordinator refuses this session's read of it, and a refused read carries
+    # none. After a reacquire it does, and the next commit then waits for that
+    # peer instead of writing over it.
+    EPOCH_STALE_REASON: _Terminal(EPOCH_STALE_REASON, "reacquire_and_reread", False),
+    EPOCH_REQUIRED_REASON: _Terminal(EPOCH_REQUIRED_REASON, "reacquire_and_reread", False),
 }
 
 # A caller-principal refusal is three terminals wearing one exception type,

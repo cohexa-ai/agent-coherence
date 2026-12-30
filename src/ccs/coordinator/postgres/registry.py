@@ -74,13 +74,14 @@ may have been written, so the caller reads it.
 
 Coordinator epoch. The store keeps one number per tenant that only rises, and
 ``coordinator_epoch`` answers it in decimal as this registry last read it: at
-every bind, before a session's cut is taken, at ``current_epoch`` and at its
-own advance. So two registries on a tenant can answer different numbers for a
-while, never one above the store's. The first bind of a tenant writes the
-number at the store's clock; a restart, a reconnect and an upgrade leave it as
-it is. ``advance_epoch(reason)`` raises it to one above the last or to the
-clock, whichever is higher, and records the reason, the login and the store's
-time in the same step, with ``synchronous_commit`` on. Both are the
+every bind, before a session's cut is taken, at ``current_epoch``, with a row
+at ``get_artifact_generation_and_epoch`` and at its own advance. So two
+registries on a tenant can answer different numbers for a while, never one
+above the store's. The first bind of a tenant writes the number at the store's
+clock; a restart, a reconnect and an upgrade leave it as it is.
+``advance_epoch(reason)`` raises it to one above the last or to the clock,
+whichever is higher, and records the reason, the login and the store's time in
+the same step, with ``synchronous_commit`` on. The three methods are the
 ``CoordinatorEpochStore`` capability. No commit compares the number, so an
 advance ends no grant, session or record, and a coordinator that was serving
 goes on serving. A store whose number is below one this registry read, or that

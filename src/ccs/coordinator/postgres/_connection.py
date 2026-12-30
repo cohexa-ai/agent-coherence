@@ -101,6 +101,13 @@ _SQL_ARTIFACT = (
     "SELECT name, version, content_hash, size_tokens, owner_generation "
     "FROM {sch}.artifacts WHERE tenant_id = %s AND artifact_id = %s"
 )
+# The row and the tenant's coordinator epoch in one statement: the function is
+# STABLE, so it answers from the snapshot the row is read from, and an advance
+# that commits meanwhile shows in neither or in both.
+_SQL_ARTIFACT_WITH_EPOCH = (
+    "SELECT name, version, content_hash, size_tokens, owner_generation, {sch}.current_epoch(tenant_id) "
+    "FROM {sch}.artifacts WHERE tenant_id = %s AND artifact_id = %s"
+)
 _SQL_AGENT_ROW = (
     "SELECT state, transient_state, transient_tick, read_generation, granted_at_tick, "
     "last_reclaim_trigger, last_reclaim_tick, last_observed_version "
@@ -119,6 +126,17 @@ class _ArtifactRow(NamedTuple):
     content_hash: str | None
     size_tokens: int | None
     owner_generation: int
+
+    def as_pair(self, artifact_id: UUID) -> tuple[Artifact, int]:
+        """The artifact this row records and its owner generation."""
+        artifact = Artifact(
+            id=UUID(hex=_key(artifact_id)),
+            name=self.name,
+            version=self.version,
+            content_hash=self.content_hash or None,
+            size_tokens=self.size_tokens,
+        )
+        return artifact, self.owner_generation
 
 
 class _BindRow(NamedTuple):
@@ -379,8 +397,9 @@ class _ConnectionMixin:
         """The tenant's coordinator epoch as this registry last read it, in
         decimal, or empty before a bind. Two of them compare as integers, not
         as text. It is read at every bind, before a session's cut is taken,
-        by ``current_epoch`` and at this registry's own advance; another
-        registry's advance shows at the next of those. Reading it here sends
+        by ``current_epoch``, with a row by
+        ``get_artifact_generation_and_epoch`` and at this registry's own
+        advance; another registry's advance shows at the next of those. Reading it here sends
         nothing: ``begin_session`` reads it once its cut is pinned, where a
         failed read would report an opened session as an error, and so does an
         ``isinstance`` check on Python 3.11."""
@@ -416,16 +435,7 @@ class _ConnectionMixin:
     def get_artifact_and_generation(self, artifact_id: UUID) -> tuple[Artifact, int] | None:
         """The artifact and its owner generation from one row read, or None."""
         row = self._artifact_row(artifact_id)
-        if row is None:
-            return None
-        artifact = Artifact(
-            id=UUID(hex=_key(artifact_id)),
-            name=row.name,
-            version=row.version,
-            content_hash=row.content_hash or None,
-            size_tokens=row.size_tokens,
-        )
-        return artifact, row.owner_generation
+        return None if row is None else row.as_pair(artifact_id)
 
     def get_owner_generation(self, artifact_id: UUID) -> int:
         """The artifact's owner generation; KeyError when it does not exist."""

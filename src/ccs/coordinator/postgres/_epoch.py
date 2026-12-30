@@ -1,16 +1,20 @@
 # Copyright (c) 2026 agent-coherence contributors.
 # The Coherence Protocol for AI Agents
 
-"""The binding's coordinator epoch: the read of the tenant's number, and the
-advance, which the store decides and records in one call. The number this
+"""The binding's coordinator epoch: the read of the tenant's number, alone or
+with an artifact's row, and the advance, which the store decides and records in
+one call. The number this
 registry last read, and the checks on it, sit with the connection, which reads
 it at every bind."""
 
 from __future__ import annotations
 
-from ccs.coordinator.postgres._connection import _ConnectionMixin
+from uuid import UUID
+
+from ccs.coordinator.postgres._connection import _SQL_ARTIFACT_WITH_EPOCH, _ArtifactRow, _ConnectionMixin
 from ccs.coordinator.postgres._vocab import EPOCH_REASON_MAX_CHARS
-from ccs.coordinator.postgres._wire import PostgresBindingError
+from ccs.coordinator.postgres._wire import PostgresBindingError, _key
+from ccs.core.types import Artifact
 
 _CALL_ADVANCE_EPOCH = "SELECT {sch}.advance_epoch(%s, %s)"
 
@@ -38,6 +42,19 @@ class _EpochMixin(_ConnectionMixin):
         waits for an advance in flight."""
         with self._lock:
             return self._refresh_epoch()
+
+    def get_artifact_generation_and_epoch(self, artifact_id: UUID) -> tuple[Artifact, int, str] | None:
+        """The artifact, its owner generation and the tenant's coordinator
+        epoch from one statement, or None when there is no such artifact. The
+        number is never newer than the row: one read in a call of its own
+        after the row could be."""
+        with self._lock:
+            rows = self._read(_SQL_ARTIFACT_WITH_EPOCH, _key(artifact_id))
+            if not rows:
+                return None
+            *columns, epoch = rows[0]
+            artifact, generation = _ArtifactRow(*columns).as_pair(artifact_id)
+            return artifact, generation, self._note_epoch(epoch)
 
     def advance_epoch(self, reason: str) -> str:
         """Raise the tenant's coordinator epoch in the store, record

@@ -2091,10 +2091,10 @@ class CoordinatorEpochStore(Protocol):
     """The coordinator epoch of a backend whose store keeps it as a number
     that only rises, deliberately NOT part of :class:`RegistryBase` or
     :class:`SqliteExtended`, for the reason :class:`EffectRecordStore` gives:
-    the in-memory and SQLite registries offer neither method, and label each
-    store with a random value that nothing advances.
+    the in-memory and SQLite registries offer none of the methods, and label
+    each store with a random value that nothing advances.
 
-    Both methods answer the number in decimal, the form
+    Every method answers the number in decimal, the form
     :attr:`RegistryBase.coordinator_epoch` has, and two answers compare as
     integers. Look each one up on the instance rather than by ``isinstance``,
     as with :class:`LivenessSweepStore`.
@@ -2102,6 +2102,12 @@ class CoordinatorEpochStore(Protocol):
 
     def current_epoch(self) -> str:
         """The number as the store last committed it, read now."""
+        ...
+
+    def get_artifact_generation_and_epoch(self, artifact_id: UUID) -> tuple[Artifact, int, str] | None:
+        """What ``get_artifact_and_generation`` answers, with the number as
+        third: of the same moment as the row or before it, never after. So a
+        view that carries it is never marked with a number that came later."""
         ...
 
     def advance_epoch(self, reason: str) -> str:

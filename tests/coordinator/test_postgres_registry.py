@@ -587,7 +587,11 @@ def test_an_advance_that_stays_below_the_number_read_before_says_it_was_made() -
 def test_a_tenant_without_an_epoch_is_a_typed_refusal() -> None:
     reg = _bound_registry(_RecordingDriver(row=_bind_row()))
     reg._conn.sqlstate = provisioning.MISSING_EPOCH_SQLSTATE  # noqa: SLF001
-    for call in (reg.current_epoch, lambda: reg.advance_epoch("a drill")):
+    for call in (
+        reg.current_epoch,
+        lambda: reg.advance_epoch("a drill"),
+        lambda: reg.get_artifact_generation_and_epoch(uuid4()),
+    ):
         with pytest.raises(pg_registry.PostgresBindingError, match="no coordinator epoch") as refused:
             call()
         assert refused.value.sqlstate == provisioning.MISSING_EPOCH_SQLSTATE
@@ -622,6 +626,63 @@ def test_reading_the_epoch_property_takes_no_lock_and_sends_nothing() -> None:
     reg._lock, reg._conn = tracker, _FailingConnection()  # noqa: SLF001
     assert reg.coordinator_epoch == "100"
     assert tracker.events == []
+
+
+def _answers_a_row(reg: PostgresArtifactRegistry, epoch: int) -> _ScriptedConnection:
+    """The registry's connection, which from now on answers any statement but a
+    call for the number with one artifact's row and ``epoch``."""
+    conn = reg._conn  # noqa: SLF001
+    conn.called.clear()
+    conn.fetchall = lambda: [("a.md", 3, "0" * 64, 7, 2, epoch)]
+    return conn
+
+
+def test_a_row_and_its_epoch_are_one_statement() -> None:
+    reg = _bound_registry(_RecordingDriver(row=_bind_row()))
+    conn, sent = _answers_a_row(reg, 101), []
+    execute = conn.execute
+    conn.execute = lambda sql, *args: (sent.append(sql), execute(sql, *args))
+    artifact_id = uuid4()
+    row, generation, epoch = reg.get_artifact_generation_and_epoch(artifact_id)
+    assert (row.id, row.name, row.version, generation, epoch) == (artifact_id, "a.md", 3, 2, "101")
+    assert reg.coordinator_epoch == "101"
+    assert len(sent) == 1 and "artifacts" in sent[0] and conn.called == ["current_epoch"]
+
+
+def test_a_row_that_is_not_there_brings_no_epoch() -> None:
+    reg = _bound_registry(_RecordingDriver(row=_bind_row()))
+    _answers_a_row(reg, 101).fetchall = list
+    assert reg.get_artifact_generation_and_epoch(uuid4()) is None
+    assert reg.coordinator_epoch == "100"
+
+
+def test_a_row_with_a_lower_epoch_is_refused() -> None:
+    reg = _bound_registry(_RecordingDriver(row=_bind_row()))
+    _answers_a_row(reg, 99)
+    with pytest.raises(pg_registry.PostgresBindingError, match="went back to an earlier state"):
+        reg.get_artifact_generation_and_epoch(uuid4())
+    assert reg.coordinator_epoch == "100"
+
+
+def test_an_epoch_is_kept_before_another_thread_reads_the_next_one() -> None:
+    """Two requests are served at once and an advance lands between their
+    reads. Were the first number kept only after the second, a healthy store
+    would look as if it had gone back."""
+    reg = _bound_registry(_RecordingDriver(row=_bind_row()))
+    conn, later, note = _answers_a_row(reg, 100), [], reg._note_epoch  # noqa: SLF001
+    other = threading.Thread(target=lambda: later.append(reg.current_epoch()))
+
+    def noted_while_another_reads(epoch: object) -> object:
+        if not other.ident:
+            conn.fetchall = lambda: [(101,)]
+            other.start()
+            other.join(0.3)  # long enough for a read that nothing holds back
+        return note(epoch)
+
+    reg._note_epoch = noted_while_another_reads  # noqa: SLF001
+    assert reg.get_artifact_generation_and_epoch(uuid4())[2] == "100"
+    other.join(10)
+    assert (later, reg.coordinator_epoch) == (["101"], "101")
 
 
 def test_a_capture_reads_the_epoch_before_it_takes_the_cut() -> None:

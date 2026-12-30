@@ -2852,6 +2852,8 @@ When the retry budget runs out, `write_cas` raises `CasRetriesExhausted`. Its
   `other_holder`.
 - `stale_read_generation`: your read was taken under a grant the coordinator has
   since reclaimed. `reacquire()` and re-read.
+- `epoch_stale`, `epoch_required`: `reacquire()` and re-read. Nothing in this
+  release answers them; see [The number a commit names](#the-number-a-commit-names).
 
 `CasRetriesExhausted` and `write_cas_at`'s `CasVersionConflict` also have
 `captured_generation` and `owner_generation` attributes: the
@@ -4656,6 +4658,60 @@ process.
 A runnable setup, on two machines or in two Docker containers, is in
 [`examples/cross_host/README.md`](../examples/cross_host/README.md).
 
+#### The number a commit names
+
+Over https a volume also keeps the store's
+[coordinator epoch](#the-coordinator-epoch) with what it read. It asks for the
+number on every read it makes for you and on every write grant it takes, and its
+commits send back the number their read was answered with.
+
+**No commit is refused because of it.** This release carries the number and
+compares it with nothing: a commit that names an old one, or none, is answered as
+it always was. Do not rely on it to stop a write.
+
+| A commit by | names the number of |
+|---|---|
+| `write_cas()` | the read it made for this attempt |
+| `write_cas_at()`, one file with `atomic_publish()` | your last read of the file, if that read had the version you pass |
+| `atomic_publish()` of several files | the lowest of its files' numbers; none if a file has none |
+| `commit_if_basis()` | the lowest of the target's and the members' numbers; none if one of them has none |
+| `write()` | your last read of the file; if you have not read it, the write grant it takes |
+
+On a SQLite store the number is a label, and labels have no lowest: a batch of
+several files and a commit under a basis name none there.
+
+After a commit lands, the file keeps the number that commit named; after a
+`write()`, which answers no version, it counts for the next `write()` alone. A new
+file and an untracked one have none, and so has a `BasisMember` built again from its fields: the
+number is not one of them. A volume over plain HTTP, the MCP server and the Claude
+Code hooks neither ask for a number nor send one.
+
+- **The number goes with the version, not with the bytes.** Read version 3 under
+  number 5, let the store go back and reach version 3 again, read that under number
+  6: a commit at version 3 names 6, also when you built it from the first read.
+- **A `write()` with no read behind it names the number of its own grant.** That is
+  so for the first write of a file, after a read or a `write_cas()` that found no
+  file, and after a read the coordinator denied, whose bytes you still got. An
+  advance between that read and the write is not noticed.
+
+For your own client, over HTTP:
+
+| Request | Key | Meaning |
+|---|---|---|
+| `/hooks/pre-read`, `/hooks/pre-edit` | `"want_coordinator_epoch": true` | an admitted answer about a tracked file carries `coordinator_epoch`, a string, unless it is `degraded` or the file's record is gone; a denied one does not. A pre-read that sends the key is not a [hook read](#after-a-strict-mode-stale-deny) |
+| `/hooks/post-edit`, `/hooks/post-edit-cas`, `/session/commit`, `/session/commit_all`, `/basis/commit` | `"epoch_token": "<number>"` | the number your read was answered with, as you got it: one string of 1 to 64 characters for the whole request. Anything else is a `400` |
+
+A coordinator of release 0.18.0 or earlier ignores these keys, except that its
+`/basis/commit` refuses a request with `epoch_token`; it answers no number, so a
+client that sends back only what it was given sends none. The Node coordinator
+ignores them too.
+
+Three reasons are reserved for a coordinator that compares the number, and nothing in
+this release answers one: `epoch_stale` (the number has advanced since the read),
+`epoch_required` (the commit names none) and `cas_unissuable` (the store has no record
+of giving that number out: it is another store's, or from before this store was
+restored from a copy).
+
 > The coordinator can keep its state in a Postgres store instead of SQLite (see
 > [Keeping coordinator state in Postgres](#keeping-coordinator-state-in-postgres)).
 > That changes where one coordinator keeps its state, not how many hosts it
@@ -5068,7 +5124,8 @@ them in `store_clock_unix_ts`; see
 ### The coordinator epoch
 
 The answers to a snapshot session, a checkpoint and a restore carry
-`coordinator_epoch`. With SQLite it is a random label of the store. With Postgres
+`coordinator_epoch`, and so do those to a read and to a write grant
+[that ask for it](#the-number-a-commit-names). With SQLite it is a random label of the store. With Postgres
 it is a whole number, sent as text, that the store keeps for each tenant and that
 only rises. The first start of a workspace on a store at schema version 4 sets it
 to the store's clock in seconds. A restart and a reconnect leave it as it is.
@@ -5093,8 +5150,8 @@ further.
   so an advance ends no grant and no session, and a running coordinator goes on
   serving. To stop one, drain it.
 - **An answer carries the number from when its work began.** A coordinator reads
-  it when it connects and at each `session/begin`, so the other answers can show
-  an older number for a while after an advance made elsewhere, never a higher one
+  it when it connects, at each `session/begin` and for each read or write grant that
+  asks, so the other answers can show an older number for a while after an advance made elsewhere, never a higher one
   than the store's.
 - **Advance it once after a restore,** before a workspace starts on the copy;
   [Moving or restoring a store](#the-workspace-pin) has the command. The copy
@@ -5104,8 +5161,9 @@ further.
   the dump came from, or if the number had been advanced more often than once a
   second.
 - **A coordinator that read a higher number refuses a store that went back.** Its
-  next `session/begin` fails, and so does every request once it has to reconnect,
-  until the number is advanced; the refusal names the statement. If an advance it
+  next `session/begin` fails, and so does each read or write grant that asks for the
+  number, as a volume over https does. Once it has to reconnect, every request fails.
+  That lasts until the number is advanced; the refusal names the statement. If an advance it
   makes itself still ends below that number, the error says that the advance was
   made. One started on the copy cannot tell.
 - **A refused start can leave a number behind.** A start that reached the store
@@ -5714,8 +5772,8 @@ snapshot, so the pair always describes the same state.
   again, and capture and fence under the new `agent_id`, as
   `CoherentVolume.reacquire()` does. Keeping the `session_id` keeps a claimed
   caller principal valid. Only a Claude Code hook read, which sends none of
-  `want_owner_generation`, `verify_only`, `name_kind` and `want_registration`,
-  is admitted after one deny; see [After a strict-mode stale deny](#after-a-strict-mode-stale-deny).
+  `want_owner_generation`, `verify_only`, `name_kind`, `want_registration` and
+  `want_coordinator_epoch`, is admitted after one deny; see [After a strict-mode stale deny](#after-a-strict-mode-stale-deny).
 - **Send the hash on the pre-read.** The coordinator records a file's content
   claim from the hash on the pre-read that first registers the file. A file
   first registered some other way holds no claim yet: by a pre-read with no
@@ -6031,7 +6089,9 @@ lowercase SHA-256 hex digest (see
 A member that could only hold is never built. Its fields are its wire form:
 `to_wire()` returns them as a dict, with `content_hash` only when one is named,
 and `BasisMember(**fields)` or `BasisMember.from_wire(fields)` builds the
-member again.
+member again. A member that `read_for_basis` returned over https also keeps the
+[coordinator epoch](#the-number-a-commit-names) of its read; one built again has
+none.
 
 **The registration** is an opaque string that changes when the path's record
 is registered again. A path that is deleted and registered again restarts at
@@ -6333,13 +6393,13 @@ to disk and returns the `CasCommitResult` that `write_cas_at` returns: the
 committed version, and what the win did to a live handoff of the target. A
 hold returns the `BasisCommitAnswer` and leaves the disk untouched. It raises,
 writing nothing, where `write_cas_at` raises for the same refusal: `GiverFenced`
-for `handed_off`, `CoherenceError` for `occ_is_shared_or_invalid_only`, and
-`CoordinatorFailed` for an `other_holder` that is this volume's own unreleased
-write grant. An answer that may follow a landed commit (the outcome-unknown
-hold, the failure envelope, no answer after the request may have arrived, an
-HTTP `5xx`, an answer it cannot classify) raises `CommitUnconfirmed` in both
-`on_error` modes, with the disk untouched: re-read the target, and retry only
-if the commit is absent. A strict commit that never left raises
+for `handed_off`, `CoherenceError` for `occ_is_shared_or_invalid_only`,
+`CasUnissuable` for `cas_unissuable`, and `CoordinatorFailed` for an
+`other_holder` that is this volume's own unreleased write grant. An answer that
+may follow a landed commit (the outcome-unknown hold, the failure envelope, no
+answer after the request may have arrived, an HTTP `5xx`, an answer it cannot
+classify) raises `CommitUnconfirmed` in both `on_error` modes, with the disk
+untouched: re-read the target, and retry only if the commit is absent. A strict commit that never left raises
 `CoordinatorUnreachable`, a detached volume raises `CoherenceError`, and a
 coordinator without the route raises `BasisCheckAbsent`. Like `write_cas_at` it
 starts a new attempt first, which also releases the write grants this volume's
@@ -6372,6 +6432,9 @@ Its `reason` is one of these, the closed set `BASIS_TARGET_REFUSAL_REASONS` in
 | `caller_in_transient_state` | another agent's plain `write()` landed on the target between your read and your commit, and that agent may still hold the file | as for `other_holder` | returned as the hold |
 | `handed_off` | your session handed the target off and the handoff is still live, so the coordinator refuses its writes to it | not a conflict to retry; see [The giver's fence](#the-givers-fence) | raises `GiverFenced` |
 | `occ_is_shared_or_invalid_only` | your committing identity holds the target EXCLUSIVE or MODIFIED itself; a compare-and-swap is for a reader, and a holder commits with `pre-edit` and `post-edit` | commit as the holder, or release the grant and commit again | raises `CoherenceError` |
+| `epoch_stale` | the [coordinator epoch](#the-number-a-commit-names) the commit names has advanced since. Nothing in this release answers it | as for `stale_read_generation`, for the target and every member | returned as the hold |
+| `epoch_required` | the commit names no coordinator epoch. Nothing in this release answers it | as for `epoch_stale` | returned as the hold |
+| `cas_unissuable` | the commit names a coordinator epoch this store has no record of giving out: another store's, or one from before it was restored from a copy. Nothing in this release answers it | not one to retry: find out which coordinator the number came from, or whether the store was restored | raises `CasUnissuable` |
 
 ### Over HTTP
 
@@ -6403,6 +6466,7 @@ takes, and answer HTTP `200` for every outcome above. A malformed request is
 |---|---|---|
 | `target` | a member | the file to commit. Its `version` is the version you expect it to be. A target that names a basis member must equal that member |
 | `content_hash` | 64 lowercase hex characters | the sha-256 hex digest of the exact bytes you write; required. Uppercase or a trailing newline is refused, unlike on `/hooks/post-edit-cas` |
+| `epoch_token` | string of 1 to 64 characters, optional | the [number](#the-number-a-commit-names) the reads were answered with, the lowest when they differ; carried, and compared with nothing |
 
 **Two hashes, two meanings.** A member's or the target's `content_hash` is the
 hash of what you read; the top-level `content_hash` is the hash of the bytes
@@ -6444,8 +6508,9 @@ The `400` answer is `{"error": "<text>"}`, naming what to fix:
   two spellings the coordinator keys as one file, or the same registration;
 - `target names a basis member but disagrees with its path, version,
   registration or content hash`;
-- on `/basis/commit`, `missing content_hash`, or `content_hash must be 64
-  lowercase hex characters (sha-256)`;
+- on `/basis/commit`, `missing content_hash`, `content_hash must be 64
+  lowercase hex characters (sha-256)`, or `epoch_token must be a string of 1 to 64
+  characters`;
 - `agent_id must be 1-64 chars of [A-Za-z0-9_-]`.
 
 **Caller principal.** `/basis/check` is accept-class and `/basis/commit` is
@@ -8752,7 +8817,8 @@ had committed, as the writer of bytes no session committed.
 **Which callers keep the deny.** Only Claude Code hook reads recover this way.
 The coordinator tells them apart by the request: a `pre-read` that carries any
 of `want_owner_generation`, `verify_only` and `name_kind`, or on the Python
-coordinator `want_registration`, whatever its value, is not a hook read. It
+coordinator `want_registration` or `want_coordinator_epoch`, whatever its value, is
+not a hook read. It
 keeps a strict deny in place across retries, as before, and neither starts nor
 uses up a session's recovery. Those callers recover their own way:
 
@@ -8774,6 +8840,9 @@ uses up a session's recovery. Those callers recover their own way:
   on the Python coordinator, which sends `want_registration`: read again under
   a new `agent_id`. `CoherentVolume.read_for_basis` sends
   `want_owner_generation` too, and recovers with `reacquire()`.
+- a raw HTTP client that asks for the
+  [coordinator epoch](#the-number-a-commit-names) on the Python coordinator, which
+  sends `want_coordinator_epoch`: read again under a new `agent_id`.
 
 **Limits.**
 
@@ -9003,8 +9072,8 @@ one. Poll with backoff rather than wait for a signal.
   agent's acquire or commit left INVALID stays INVALID, so on a strict-mode
   path its next `pre-edit` gets the strict deny. After that deny, a `pre-read`
   of the path that carries none of `want_owner_generation`, `verify_only`,
-  `name_kind` and `want_registration`, as a Claude Code hook read does, is admitted once it reads the
-  recorded bytes (see
+  `name_kind`, `want_registration` and `want_coordinator_epoch`, as a Claude Code
+  hook read does, is admitted once it reads the recorded bytes (see
   [After a strict-mode stale deny](#after-a-strict-mode-stale-deny)). A
   `pre-read` that carries one of them never re-grants that identity, and every
   later read under it gets the strict deny, so such a client re-reads under a

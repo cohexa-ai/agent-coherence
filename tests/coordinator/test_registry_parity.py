@@ -231,7 +231,7 @@ from ccs.core.exceptions import (
     OtherHolder,
 )
 from ccs.core.states import MESIState, TransientState
-from ccs.core.types import Artifact, EffectBeginRefused
+from ccs.core.types import Artifact, EffectBeginRefused, EpochClaim
 from ccs.testing.backend_conformance import kit
 from tests import test_effect_records as _effect_records
 from tests.coordinator import test_commit_landing_service as _commit_landing
@@ -693,6 +693,44 @@ def test_version_and_generation_pair_is_untearable(registry_factory: Any) -> Non
 
 def test_fence_admits_absent_read_generation(registry_factory: Any) -> None:
     kit.assert_fence_admits_absent_read_generation(registry_factory)
+
+
+class _ThroughTheService:
+    """A registry whose compare-and-swap goes through the service, as a commit
+    that names coordinator epoch ``5`` where one is required."""
+
+    def __init__(self, registry: Any) -> None:
+        self._registry = registry
+        self._service = CoordinatorService(registry)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._registry, name)
+
+    def commit_cas(self, artifact_id: UUID, agent_id: UUID, *, tick: int, **commit: Any) -> Any:
+        return self._service.commit_cas(
+            artifact_id=artifact_id, agent_id=agent_id, issued_at_tick=tick,
+            epoch_claim=EpochClaim("5", required=True), **commit,
+        )
+
+
+def test_fence_admits_absent_read_generation_beside_a_named_epoch(registry_factory: Any) -> None:
+    """The number is about the store. It says nothing about the claim a read
+    was taken under, so a commit that names one and has no claim is admitted."""
+    kit.assert_fence_admits_absent_read_generation(lambda: _ThroughTheService(registry_factory()))
+
+
+@pytest.mark.parametrize("claim", [None, EpochClaim(), EpochClaim(None, required=True)], ids=str)
+def test_local_write_without_epoch_token_is_admitted(registry: Any, claim: EpochClaim | None) -> None:
+    """Under a grant and by compare-and-swap."""
+    service, writer = CoordinatorService(registry), uuid4()
+    granted, swapped = (service.register_artifact(name=f"{uuid4().hex}.md", content="one").id for _ in range(2))
+    service.write(agent_id=writer, artifact_id=granted)
+    service.commit(agent_id=writer, artifact_id=granted, content="two", epoch_claim=claim)
+    won = service.commit_cas(
+        agent_id=writer, artifact_id=swapped, expected_version=1, content_hash="2" * 64, epoch_claim=claim
+    )
+    assert isinstance(won, tuple), won
+    assert [registry.get_artifact(artifact_id).version for artifact_id in (granted, swapped)] == [2, 2]
 
 
 def test_commit_cas_refusals_carry_the_generation_pair(registry_factory: Any) -> None:

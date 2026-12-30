@@ -18,7 +18,7 @@ hands the classifier what it found (or that it found nothing).
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import KW_ONLY, dataclass
+from dataclasses import KW_ONLY, InitVar, dataclass
 from types import MappingProxyType
 from typing import Any
 from uuid import UUID
@@ -28,7 +28,10 @@ from .exceptions import (
     BASIS_MEMBER_CONTENT_DIFFERS,
     BASIS_MEMBER_REPLACED,
     BASIS_MEMBER_UNMANAGED,
+    CAS_UNISSUABLE_REASON,
     COMMIT_UNCONFIRMED_REASON,
+    EPOCH_REQUIRED_REASON,
+    EPOCH_STALE_REASON,
     GIVER_FENCED_REASON,
     HOLD_CONTENT_CLAIM_ABSENT,
     HOLD_INPUT_VANISHED,
@@ -73,6 +76,9 @@ BASIS_TARGET_REFUSAL_REASONS: frozenset[str] = frozenset(
         OCC_CALLER_TRANSIENT_REASON,
         GIVER_FENCED_REASON,
         OCC_IS_SHARED_OR_INVALID_ONLY_REASON,
+        EPOCH_STALE_REASON,
+        EPOCH_REQUIRED_REASON,
+        CAS_UNISSUABLE_REASON,
     }
 )
 
@@ -157,6 +163,11 @@ class BasisMember:
     the hash the coordinator records; one that names none is not. The fields are
     the serialized form; another process rebuilds the member with
     ``BasisMember(**fields)``.
+
+    ``read_epoch`` is the coordinator epoch the read was answered with, kept by
+    the volume that made it. It is not a field: it takes no part in the
+    serialized form, in equality or in the ``repr``, so a member rebuilt from
+    its fields has none, while ``dataclasses.replace`` and a copy keep it.
     """
 
     path: str
@@ -165,8 +176,10 @@ class BasisMember:
     name_kind: str = NAME_KIND_FILE
     _: KW_ONLY
     content_hash: str | None = None
+    read_epoch: InitVar[str | None] = None
 
-    def __post_init__(self) -> None:
+    def __post_init__(self, read_epoch: str | None) -> None:
+        object.__setattr__(self, "read_epoch", read_epoch)
         _check_path(self.path)
         _check_version(self.version)
         if self.registration is not None:

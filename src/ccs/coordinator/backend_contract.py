@@ -1718,7 +1718,9 @@ R12_EPOCH = EpochObligation(
         "Every token the tenant's clients hold is from before the advance, so each "
         "client has to read again before a check of tokens would admit its write. "
         "No commit compares the epoch in this version: an advance ends no grant, "
-        "session or record, and a coordinator that was serving goes on serving."
+        "session or record, and a coordinator that was serving goes on serving. "
+        "A commit may name the epoch its view was read under (epoch_token), and "
+        "the coordinator carries that no further than the service."
     ),
     restore_rule=(
         "A store restored from an earlier copy holds that copy's number, so advance "

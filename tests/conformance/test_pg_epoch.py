@@ -16,13 +16,15 @@ from __future__ import annotations
 
 import time
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 
+from ccs.coordinator.postgres import _epoch
 from ccs.coordinator.postgres.registry import PostgresArtifactRegistry, PostgresBindingError
 from ccs.coordinator.service import CoordinatorService
 from ccs.core.exceptions import CasRetryable
@@ -181,6 +183,69 @@ def test_an_advance_is_seen_when_it_commits_and_nobody_waits_for_it(store: races
         assert registry.current_epoch() == str(advanced) != first
 
 
+def _move_everything(store: races.RaceStore, artifact: UUID, writer: UUID) -> None:
+    """Another coordinator advances the epoch and then commits the artifact."""
+    with store.registry() as other:
+        other.advance_epoch("while a read runs")
+        CoordinatorService(other).commit(agent_id=writer, artifact_id=artifact, content="new")
+
+
+def test_a_row_carries_the_epoch_of_its_own_moment(store: races.RaceStore, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The statement as shipped, made to wait between the row and the number.
+    An advance and a commit land while it waits, and it answers the old version
+    with the old number."""
+    writer, name, turn = uuid4(), f"epoch_{uuid4().hex[:12]}", "SELECT pg_advisory_xact_lock(88)"
+    artifact = store.seed(MESIState.EXCLUSIVE, [writer])
+    shipped = _epoch._SQL_ARTIFACT_WITH_EPOCH  # noqa: SLF001 - the statement under test
+    slowed = shipped.replace("version, ", "version || left(pg_advisory_xact_lock(88)::text, 0) AS version, ")
+    assert slowed != shipped and slowed.index("pg_advisory") < slowed.index("current_epoch")
+    with store.registry(name) as registry, ThreadPoolExecutor(1) as pool, store.owner(autocommit=False) as holder:
+        before = registry.get_artifact_generation_and_epoch(artifact)
+        holder.execute(turn)
+        monkeypatch.setattr(_epoch, "_SQL_ARTIFACT_WITH_EPOCH", slowed)
+        reading = pool.submit(registry.get_artifact_generation_and_epoch, artifact)
+        races.require_waiting_behind(store, holder, [name], reading)
+        _move_everything(store, artifact, writer)
+        holder.commit()
+        row, generation, epoch = reading.result()
+        assert (int(row.version), generation, epoch) == (before[0].version, before[1], before[2])
+        monkeypatch.undo()
+        moved, _, advanced = registry.get_artifact_generation_and_epoch(artifact)
+        assert moved.version == before[0].version + 1 and int(advanced) > int(epoch)
+
+
+def test_two_calls_in_its_place_give_the_old_version_the_new_epoch(store: races.RaceStore) -> None:
+    """The control for the one statement: what it is there to prevent."""
+    writer = uuid4()
+    artifact = store.seed(MESIState.EXCLUSIVE, [writer])
+    with store.registry() as registry:
+        known = registry.coordinator_epoch
+        row, _ = registry.get_artifact_and_generation(artifact)
+        _move_everything(store, artifact, writer)
+        assert (row.version, int(registry.current_epoch()) > int(known)) == (1, True)
+
+
+def test_a_row_reads_the_epoch_another_registry_advanced(store: races.RaceStore) -> None:
+    artifact = store.seed()
+    with store.registry() as serving, store.registry() as other:
+        advanced = other.advance_epoch("from elsewhere")
+        assert serving.coordinator_epoch != advanced
+        row, generation, epoch = serving.get_artifact_generation_and_epoch(artifact)
+        assert (row, generation) == serving.get_artifact_and_generation(artifact)
+        assert epoch == serving.coordinator_epoch == advanced
+        assert serving.get_artifact_generation_and_epoch(uuid4()) is None
+
+
+def test_the_one_statement_rests_on_these_two_settings_of_the_store(store: races.RaceStore) -> None:
+    """A function that is not STABLE would read a snapshot of its own, and a
+    looser isolation than READ COMMITTED does not exist: the store is asked."""
+    volatility = _ask(store, "SELECT provolatile FROM pg_proc WHERE oid = '{sch}.current_epoch(text)'::regprocedure")
+    assert volatility == [("s",)]
+    with store.registry() as registry:
+        isolation = registry._read("SELECT current_setting('transaction_isolation') WHERE %s <> ''")  # noqa: SLF001
+    assert isolation == [("read committed",)]
+
+
 def _session_epoch(registry: PostgresArtifactRegistry, artifact: Any) -> str:
     return CoordinatorService(registry).begin_session(read_set=[artifact], owner=uuid4()).coordinator_epoch
 
@@ -211,8 +276,13 @@ def test_a_reconnect_and_a_new_process_keep_the_epoch(store: races.RaceStore) ->
 def test_a_store_that_lost_its_epoch_is_refused_and_a_fresh_bind_starts_it_again(store: races.RaceStore) -> None:
     with store.registry() as registry:
         known = registry.coordinator_epoch
+        artifact = store.seed()
         _ask(store, "DELETE FROM {sch}.coordinator_epochs WHERE tenant_id = %s RETURNING 1", races.TENANT)
-        for call in (registry.current_epoch, lambda: registry.advance_epoch("no row")):
+        for call in (
+            registry.current_epoch,
+            lambda: registry.advance_epoch("no row"),
+            lambda: registry.get_artifact_generation_and_epoch(artifact),
+        ):
             with pytest.raises(PostgresBindingError, match="holds no coordinator epoch"):
                 call()
         assert registry.coordinator_epoch == known
@@ -228,7 +298,11 @@ def test_a_store_put_back_is_refused_until_it_is_advanced(store: races.RaceStore
     with store.registry() as registry:
         known = registry.advance_epoch("before the copy came back")
         _set_epoch(store, int(known) - 1000)
-        for call in (registry.current_epoch, lambda: _session_epoch(registry, artifact)):
+        for call in (
+            registry.current_epoch,
+            lambda: _session_epoch(registry, artifact),
+            lambda: registry.get_artifact_generation_and_epoch(artifact),
+        ):
             with pytest.raises(PostgresBindingError, match="went back to an earlier state"):
                 call()
         with store.registry() as fresh:
