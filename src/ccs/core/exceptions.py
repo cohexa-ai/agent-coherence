@@ -43,7 +43,7 @@ EPOCH_REQUIRED_REASON = "epoch_required"
 EPOCH_REFUSAL_REASONS: frozenset[str] = frozenset({EPOCH_STALE_REASON, EPOCH_REQUIRED_REASON})
 
 #: The class reason of :class:`CasUnissuable`: a commit names a value that the
-#: coordinator in use cannot have given out.
+#: store has no record of giving out.
 CAS_UNISSUABLE_REASON = "cas_unissuable"
 
 # Effect-gate HOLD classes. A HOLD says "the effect did not fire"; the cause
@@ -1921,10 +1921,11 @@ class CasRetryable(CoherenceError):
 
 
 class CasUnissuable(CoherenceError):
-    """A commit names a value that the coordinator in use cannot have given
-    out: not one from an earlier view, which would be stale, but one from no
-    view of this store. Nothing landed. The same request is refused again, so
-    it is not retry-eligible: find out which coordinator the value came from.
+    """A commit names a value that the store has no record of giving out: not
+    one from an earlier view, which would be stale, but another store's, or one
+    from before this store was restored from a copy. Nothing landed. The same
+    request is refused again, so it is not retry-eligible: find out which
+    coordinator the value came from, or whether the store was restored.
 
     ``artifact_id`` names what the commit was about (one id, several, or
     ``None``); ``comparand`` names the refused value's field, never the value.
@@ -1936,7 +1937,7 @@ class CasUnissuable(CoherenceError):
     def __init__(self, artifact_id: object, comparand: str) -> None:
         super().__init__(
             f"{CAS_UNISSUABLE_REASON} artifact={artifact_id} comparand={comparand} "
-            "(nothing landed; the coordinator in use did not give this value out, "
+            "(nothing landed; the store in use has no record of giving this value out, "
             "so the same request is refused again)"
         )
         self.artifact_id = artifact_id

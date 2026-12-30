@@ -21,6 +21,7 @@ from typing import Any
 import pytest
 
 from ccs.core.exceptions import CasUnissuable, CoherenceError, EpochRefused
+from ccs.core.states import MESIState
 from ccs.core.types import ConflictDetail, EpochClaim, MultiCommitConflict
 from tests.test_basis_gate_http import _desk_at
 from tests.test_claude_code_coordinator_server import (
@@ -416,6 +417,13 @@ def test_a_token_is_required_by_the_address_served_and_by_no_request(
         desk.client.post(route, _commit_body(route, **fields))
     assert commits.claims == [EpochClaim(None, required), EpochClaim("5", required)]
 
+    commits.claims.clear()
+    refuses_unknown_keys = route == "/basis/commit"
+    for fields in ({}, {"epoch_token": "5"}):
+        status, _answer = desk.client.post(route, _commit_body(route, epoch_required=not required, **fields))
+        assert status == (400 if refuses_unknown_keys else 200)
+    assert commits.claims == ([] if refuses_unknown_keys else [EpochClaim(None, required), EpochClaim("5", required)])
+
 
 @_EACH_COMMIT
 @pytest.mark.parametrize("bind_host", ["127.0.0.1", "192.0.2.5"])
@@ -492,7 +500,19 @@ def test_an_answered_refusal_carries_its_reason_and_the_version(reason: str, des
 
 
 @pytest.mark.parametrize("reason", _RAISED)
-def test_a_refused_post_edit_leaves_the_grant_and_the_preemption_notice(reason: str, desk: _PlanDesk) -> None:
+def test_a_refused_post_edit_leaves_the_grant_it_came_under(reason: str, desk: _PlanDesk) -> None:
+    writer = _sid()
+    desk.edit(writer)
+    _Commits(desk, _RAISED[reason])
+    before = _rows(desk)
+    assert MESIState.EXCLUSIVE in before[1].values()
+    refused = desk.post("/hooks/post-edit", writer, success=True, content_hash=_bytes_hash(b"new"))
+    assert refused == {"ok": False, "reason": reason}
+    assert _rows(desk) == before
+
+
+@pytest.mark.parametrize("reason", _RAISED)
+def test_a_refused_post_edit_leaves_the_preemption_notice(reason: str, desk: _PlanDesk) -> None:
     """The writer lost its grant to a peer, so a notice waits for it. The generic
     arm would use it up on an answer that is about something else."""
     writer, peer = _sid(), _sid()

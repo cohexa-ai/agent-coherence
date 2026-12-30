@@ -16,7 +16,6 @@ it admits lands as usual.
 
 from __future__ import annotations
 
-import os
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -384,16 +383,16 @@ def test_a_win_is_the_next_view_under_the_number_it_was_made_with(desk: _Desk) -
     desk.file(_A)
     desk.file(_B)
     vol = desk.volume()
-    vol.read(_A)
+    vol.write_cas(_A, lambda _current: b"two")
     desk.advance("6")
     desk.commits()
-    vol.write_cas_at(_A, 1, b"two")
-    _publish_with_b(vol, _A, 2)
-    _commit_under_b(vol, _A, 3)
-    vol.write_cas_at(_A, 4, b"five")
-    vol.write(_A, b"six")
+    vol.write_cas_at(_A, 2, b"three")
+    _publish_with_b(vol, _A, 3)
+    _commit_under_b(vol, _A, 4)
+    vol.write_cas_at(_A, 5, b"six")
+    vol.write(_A, b"seven")
     assert desk.named() == ["5"] * 5
-    assert recorded_version(desk.server, _A) == 6
+    assert recorded_version(desk.server, _A) == 7
 
 
 def test_a_batch_leaves_every_member_the_number_it_named(desk: _Desk) -> None:
@@ -493,11 +492,25 @@ def test_a_verification_read_asks_for_no_number_and_changes_none(desk: _Desk) ->
     assert desk.named() == ["5"]
 
 
-@pytest.mark.parametrize("read", [_READS["read_with_version"], _READS["read_for_basis"]], ids=["version", "basis"])
-def test_a_read_refused_without_its_bytes_changes_nothing(read: Callable, desk: _Desk) -> None:
-    """The bytes on disk are not the recorded ones, so the caller gets none."""
+def test_a_verification_read_that_finds_no_file_changes_nothing(desk: _Desk) -> None:
     desk.file(_A)
     vol = desk.volume()
+    vol.read(_A)
+    desk.advance("6")
+    (desk.root / _A).unlink()
+    with pytest.raises(FileNotFoundError):
+        vol.read_with_version_generation(_A, observe=False)
+    desk.file(_A)
+    desk.commits()
+    vol.write_cas_at(_A, 1, b"mine")
+    assert desk.named() == ["5"]
+
+
+@pytest.mark.parametrize("name", ["read", "read_with_version", "read_with_version_generation", "read_for_basis"])
+def test_a_read_refused_without_its_bytes_changes_nothing(name: str, desk: _Desk) -> None:
+    """The bytes on disk are not the recorded ones, so the caller gets none."""
+    desk.file(_A)
+    vol, read = desk.volume(on_stale_read="raise"), _READS[name]
     vol.read(_A)
     desk.file(_A, b"by hand")
     desk.advance("6")
@@ -523,6 +536,58 @@ def test_a_failed_read_changes_nothing(desk: _Desk, monkeypatch: pytest.MonkeyPa
     assert desk.named() == ["5"]
 
 
+def _moves_link(
+    desk: _Desk, monkeypatch: pytest.MonkeyPatch, link: str, to: Path
+) -> None:
+    """``link`` names ``to`` from the moment the next read's request is out."""
+
+    def moved(answer: dict) -> dict:
+        (desk.root / link).unlink()
+        (desk.root / link).symlink_to(to)
+        return answer
+
+    _scripted(desk, monkeypatch, "/hooks/pre-read", moved)
+
+
+_EACH_READ_BY_VERSION = pytest.mark.parametrize(
+    "read", [_READS["read_with_version"], _READS["read_with_version_generation"]], ids=["version", "generation"]
+)
+
+
+@_EACH_READ_BY_VERSION
+def test_a_link_moved_during_a_read_lends_its_new_file_no_number(
+    read: Callable, desk: _Desk, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The number belongs to the file that was read, not to the one its name
+    means by the time the answer is in."""
+    desk.file(_A)
+    desk.file(_B)
+    (desk.root / "data/current.txt").symlink_to(desk.root / _A)
+    vol = desk.volume()
+    vol.read(_B)
+    desk.advance("6")
+    with monkeypatch.context() as moving:
+        _moves_link(desk, moving, "data/current.txt", desk.root / _B)
+        read(vol, "data/current.txt")
+    desk.commits()
+    vol.write_cas_at(_B, 1, b"mine")
+    vol.write_cas_at(_A, 1, b"mine")
+    assert desk.named() == ["5", "6"]
+
+
+@_EACH_READ_BY_VERSION
+def test_a_link_moved_out_of_the_root_during_a_read_leaves_the_read_as_it_was(
+    read: Callable, desks: Callable[..., _Desk], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    desk = desks(https=False)
+    desk.file(_A)
+    (tmp_path / "outside.txt").write_bytes(b"outside")
+    (desk.root / "data/current.txt").symlink_to(desk.root / _A)
+    vol = desk.volume()
+    _moves_link(desk, monkeypatch, "data/current.txt", tmp_path / "outside.txt")
+    assert read(vol, "data/current.txt")[:2] == (b"v1", 1)
+
+
 @_EACH_READ
 def test_a_read_that_finds_no_file_forgets_the_number(read: Callable, desk: _Desk) -> None:
     desk.file(_A)
@@ -532,6 +597,36 @@ def test_a_read_that_finds_no_file_forgets_the_number(read: Callable, desk: _Des
     (desk.root / _A).unlink()
     with pytest.raises(FileNotFoundError):
         read(vol, _A)
+    desk.commits()
+    vol.write(_A, b"mine")
+    assert desk.named() == ["6"]
+
+
+def test_a_commit_at_a_version_that_finds_no_file_keeps_the_number(desk: _Desk) -> None:
+    """The volume looked for itself, and the caller still holds what it built on
+    the read before. Its next write must not name a newer number for that."""
+    desk.compare()
+    desk.file(_A)
+    vol = desk.volume()
+    built, version = vol.read_with_version(_A)
+    desk.advance("6")
+    (desk.root / _A).unlink()
+    with pytest.raises(FileNotFoundError):
+        vol.write_cas_at(_A, version, built + b"+mine")
+    desk.commits()
+    with pytest.raises(CommitPreempted, match="epoch_stale"):
+        vol.write(_A, built + b"+mine")
+    assert desk.named() == ["5"]
+
+
+def test_a_commit_that_finds_no_file_to_read_forgets_the_number(desk: _Desk) -> None:
+    desk.file(_A)
+    vol = desk.volume()
+    vol.read(_A)
+    desk.advance("6")
+    (desk.root / _A).unlink()
+    with pytest.raises(FileNotFoundError):
+        vol.write_cas(_A, lambda current: current + b"+mine")
     desk.commits()
     vol.write(_A, b"mine")
     assert desk.named() == ["6"]
@@ -567,7 +662,6 @@ def test_a_new_attempt_keeps_the_number(desk: _Desk) -> None:
     assert desk.named()[-1] == "5"
 
 
-@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
 def test_a_handoff_taken_back_keeps_the_number(warn_desk: _Desk) -> None:
     """The bytes a caller writes after it can still be those of the read before it."""
     desk = warn_desk
@@ -658,16 +752,20 @@ def test_reacquire_is_a_way_out_of_a_refused_write_too(desk: _Desk) -> None:
     assert desk.named() == ["5", "6"]
 
 
-@pytest.mark.parametrize("unissuable", [False, True], ids=["old", "never given out"])
-def test_a_write_refused_over_its_number_gives_its_grant_back(unissuable: bool, desk: _Desk) -> None:
+@pytest.mark.parametrize("reason", _REFUSALS)
+def test_a_write_refused_over_its_number_gives_its_grant_back(
+    reason: str, desk: _Desk, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """The refusal came before any change, so the grant would stand, and refuse
     every peer's compare-and-swap for as long as it did."""
-    desk.compare(unissuable=unissuable)
+    desk.compare(unissuable=reason == "cas_unissuable")
     desk.file(_A)
     vol = desk.volume()
+    if reason == "epoch_required":
+        _scripted(desk, monkeypatch, "/hooks/pre-read", _without_number)
     vol.read(_A)
     desk.advance("6")
-    with pytest.raises(CommitPreempted):
+    with pytest.raises(CommitPreempted, match=reason):
         vol.write(_A, b"mine")
     assert write_holders(desk.server, _A) == set()
 
@@ -691,6 +789,16 @@ def test_a_write_preempted_by_a_peer_releases_nothing(desk: _Desk, monkeypatch: 
     with pytest.raises(CommitPreempted):
         vol.write(_A, b"mine")
     assert [request.body["success"] for request in desk.requests if request.route == "/hooks/post-edit"] == [True]
+
+
+@pytest.mark.parametrize("reason", [["epoch_stale"], {"epoch_stale": 1}, None, 7], ids=repr)
+def test_a_write_refused_for_a_reason_that_is_no_text_is_refused_all_the_same(
+    reason: object, desk: _Desk, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    vol = desk.volume()
+    _scripted(desk, monkeypatch, "/hooks/post-edit", lambda _answer: {"ok": False, "reason": reason})
+    with pytest.raises(CommitPreempted):
+        vol.write(_A, b"mine")
 
 
 def _held_basis(answer: object) -> None:
@@ -757,6 +865,38 @@ def test_a_refused_batch_says_that_every_member_is_to_be_reacquired(desk: _Desk)
     assert _publish(vol, (_A, 1), (_B, 1)) == {_A: 2, _B: 2}
 
 
+@pytest.mark.parametrize("reason", ["epoch_stale", "epoch_required"])
+def test_a_batch_refused_as_a_whole_says_the_same(reason: str, desk: _Desk, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A registry may refuse the batch before it looks at a member."""
+
+    def refuse(*_args: Any, **_kwargs: Any) -> object:
+        raise EpochRefused(reason)
+
+    monkeypatch.setattr(desk.server.service, "session_commit_all", refuse)
+    desk.file(_A)
+    desk.file(_B)
+    vol = desk.volume()
+    with pytest.raises(StaleView, match=r"reacquire\(\) every member") as held:
+        _publish(vol, (_A, vol.read_with_version(_A)[1]), (_B, vol.read_with_version(_B)[1]))
+    assert (held.value.member_reason, held.value.expected_version, held.value.current_version) == (reason, None, None)
+
+
+@pytest.mark.parametrize("versions", [["x"], "x", 7], ids=repr)
+def test_a_batch_admitted_with_versions_that_are_no_object_lands(
+    versions: object, desk: _Desk, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    desk.file(_A)
+    desk.file(_B)
+    vol = desk.volume()
+    vol.read(_A)
+    vol.read(_B)
+    with monkeypatch.context() as odd:
+        _scripted(desk, odd, "/session/commit_all", lambda answer: {**answer, "versions": versions})
+        assert _publish(vol, (_A, 1), (_B, 1)) == {_A: 2, _B: 2}
+    vol.write_cas_at(_A, 2, b"next")
+    assert desk.named() == ["5", "5"]
+
+
 def test_the_conflict_a_caller_gets_names_the_reason(desk: _Desk) -> None:
     desk.compare()
     desk.file(_A)
@@ -787,6 +927,20 @@ def test_a_commit_that_reads_for_itself_gets_past_a_refusal(desk: _Desk) -> None
     assert vol.write_cas(_A, content).version == 2
     assert desk.named() == ["5", "6"]
     assert seen == [b"v1", b"v1"]
+
+
+def test_a_read_the_caller_makes_meanwhile_lends_that_commit_no_number(desk: _Desk) -> None:
+    """The content is built on the bytes of the first read."""
+    desk.file(_A)
+    vol = desk.volume()
+
+    def content(current: bytes) -> bytes:
+        desk.advance("6")
+        vol.read(_A)
+        return current + b"+mine"
+
+    vol.write_cas(_A, content)
+    assert desk.named() == ["5"]
 
 
 def test_a_commit_that_reads_for_itself_stops_at_its_limit(desk: _Desk) -> None:

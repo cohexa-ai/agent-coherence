@@ -194,7 +194,7 @@ def test_a_row_carries_the_epoch_of_its_own_moment(store: races.RaceStore, monke
     """The statement as shipped, made to wait between the row and the number.
     An advance and a commit land while it waits, and it answers the old version
     with the old number."""
-    (writer, name, turn), before = (uuid4(), f"epoch_{uuid4().hex[:12]}", "SELECT pg_advisory_xact_lock(88)"), {}
+    writer, name, turn = uuid4(), f"epoch_{uuid4().hex[:12]}", "SELECT pg_advisory_xact_lock(88)"
     artifact = store.seed(MESIState.EXCLUSIVE, [writer])
     shipped = _epoch._SQL_ARTIFACT_WITH_EPOCH  # noqa: SLF001 - the statement under test
     slowed = shipped.replace("version, ", "version || left(pg_advisory_xact_lock(88)::text, 0) AS version, ")

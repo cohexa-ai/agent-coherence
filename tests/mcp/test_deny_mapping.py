@@ -34,6 +34,7 @@ from ccs.core.exceptions import (
     HOLD_REASONS,
     CallerPrincipalRefused,
     CasRetriesExhausted,
+    CasUnissuable,
     CasVersionConflict,
     CoherenceDirRefused,
     CoherenceError,
@@ -143,6 +144,7 @@ _TERMINALS = [
         False,
     ),
     (ViewWedged("wedged prose"), "view_wedged", "wait_or_escalate", False),
+    (CasUnissuable("data/x", "epoch_token"), "cas_unissuable", "stop", False),
     (
         CommitUnconfirmed("unconfirmed prose"),
         "commit_unconfirmed",

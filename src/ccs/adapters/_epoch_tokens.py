@@ -6,8 +6,9 @@
 The number belongs to one path and to what the caller holds of it, never to the
 volume. A volume that kept its latest number would send it with a commit built
 on a read from before the store advanced. So an entry changes in two ways only:
-by the caller's own read of the path, and by this volume's own win on it. An
-acquire, a refusal and a read the volume sends for itself change none.
+by the caller's own read of the path, one that finds no file included, and by
+this volume's own win on it. An acquire, a refusal and the answer to a read the
+volume sends for itself change none.
 """
 
 from __future__ import annotations
@@ -16,7 +17,7 @@ import re
 from collections.abc import Iterable
 from typing import NamedTuple
 
-from ccs.adapters.claude_code.epoch_wire import EPOCH_ANSWER_KEY, EPOCH_TOKEN_FIELD, EPOCH_TOKEN_MAX_CHARS
+from ccs.adapters.claude_code.epoch_wire import EPOCH_ANSWER_KEY, EPOCH_TOKEN_FIELD, is_epoch_token
 
 _CANONICAL_NUMBER = re.compile(r"0|[1-9][0-9]*", re.ASCII)
 
@@ -69,21 +70,18 @@ class EpochTokens:
 def lowest_epoch(epochs: Iterable[str | None]) -> str | None:
     """The number for a commit that rests on several views. The oldest view
     decides, so it is the lowest, compared as numbers. ``None`` when a view has
-    none, or when one is a label that is not a number."""
+    none, or when one is a label that is not a number: labels have no lowest."""
     named = list(epochs)
-    if len(named) == 1:
-        return named[0]
-    numbers = [epoch for epoch in named if epoch is not None and _CANONICAL_NUMBER.fullmatch(epoch)]
-    if not named or len(numbers) != len(named):
+    if not all(epoch is not None and _CANONICAL_NUMBER.fullmatch(epoch) for epoch in named):
         return None
-    return min(numbers, key=int)
+    return min(named, key=int)
 
 
 def answered_epoch(answer: object) -> str | None:
     """The number an answer carries, or ``None``. One that no commit could send
     back counts as none."""
     epoch = answer.get(EPOCH_ANSWER_KEY) if isinstance(answer, dict) else None
-    return epoch if isinstance(epoch, str) and 1 <= len(epoch) <= EPOCH_TOKEN_MAX_CHARS else None
+    return epoch if is_epoch_token(epoch) else None
 
 
 def epoch_field(token: str | None) -> dict[str, str]:

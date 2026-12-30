@@ -406,10 +406,10 @@ COMMIT_UNCONFIRMED_NEXT_STEP = (
     "only if it is absent there. If swg_read is refused, follow that refusal."
 )
 
-# A commit that names a value this coordinator never gave out.
+# A commit that names a value this coordinator has no record of giving out.
 CAS_UNISSUABLE_NEXT_STEP = (
-    "Nothing was written. This server's view of the file did not come from the store this "
-    "coordinator serves, so the same call gets the same answer. Do not send it again, and do not "
+    "Nothing was written. This server's view of the file did not come from the store as this "
+    "coordinator serves it now, so the same call gets the same answer. Do not send it again, and do not "
     "write the path by any other route. Report the detail to your user or host, and go on only when "
     "they tell you to."
 )

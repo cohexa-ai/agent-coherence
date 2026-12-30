@@ -146,7 +146,8 @@ def test_the_declaration_is_no_part_of_the_registry_protocols() -> None:
     """They are ``isinstance``-checked, so a member added to one would demote
     every registry without it."""
     for protocol in (RegistryBase, SqliteExtended):
-        assert "compares_coordinator_epoch" not in dir(protocol), protocol.__name__
+        members = {*dir(protocol), *protocol.__annotations__}
+        assert "compares_coordinator_epoch" not in members, protocol.__name__
 
 
 @_EACH_COMMIT

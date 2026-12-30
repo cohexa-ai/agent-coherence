@@ -245,6 +245,9 @@ class _ReadResult(NamedTuple):
     registered: bool = False
     #: The coordinator epoch the answer carried, asked for over https only.
     epoch: str | None = None
+    #: The file the read opened, as the volume keys what it keeps per path. The
+    #: path the caller gave can name another file by the time the answer is in.
+    key: str = ""
 
     @property
     def split_pair(self) -> bool:
@@ -470,9 +473,10 @@ _PUBLISH_HELD_REASON = (
 #: enough: the batch names the oldest of its members' numbers.
 _PUBLISH_EPOCH_HELD_REASON = (
     "atomic publish held: a member of this write-set was read under an old "
-    "coordinator epoch, or was not read by this volume, so the batch was NOT "
-    "published (all-or-nothing — no file was written). reacquire() every member "
-    "and rebuild the publish from what that returns."
+    "coordinator epoch, or this volume holds no epoch for the version the batch "
+    "names, so the batch was NOT published (all-or-nothing — no file was "
+    "written). reacquire() every member and rebuild the publish from what that "
+    "returns."
 )
 
 # The committer's own branch of every compare-and-swap commit's
@@ -949,13 +953,13 @@ def _is_failure_envelope(resp: object) -> bool:
     )
 
 
-def _is_epoch_refusal(resp: dict) -> bool:
+def _is_epoch_refusal(resp: object) -> bool:
     """Whether a commit was refused over the coordinator epoch it names. Such a
     refusal comes before any change, so a write grant the caller holds stands."""
+    if not isinstance(resp, dict) or resp.get("ok") is not False:
+        return False
     reason = resp.get("reason")
-    return resp.get("ok") is False and (
-        reason in EPOCH_REFUSAL_REASONS or reason == CAS_UNISSUABLE_REASON
-    )
+    return isinstance(reason, str) and (reason in EPOCH_REFUSAL_REASONS or reason == CAS_UNISSUABLE_REASON)
 
 
 def _failed_cas_message(rel: str, reason: str) -> str:
@@ -2933,10 +2937,12 @@ class CoherentVolume:
                 if split:
                     raise _split_pair_refusal()
                 raise StaleView(self._deny_reason(resp))
-            registered = self._read_registered(resp)
-            if registered:
+            if self._read_registered(resp):
                 self._read_incarnations[key] = reader
-            self._note_epoch_of_read(key, self._pre_read_version(resp or {}), answered_epoch(resp), registered)
+                self._epochs.note_read(key, self._pre_read_version(resp), answered_epoch(resp))
+            else:
+                # The caller has the bytes, as in _note_callers_read.
+                self._epochs.forget(key)
         # SB-23: advance the foreign-edit baseline only HERE, where the bytes
         # reach the caller. Every raise above leaves the caller without them: a
         # request refused for its caller principal (raised out of _post in both
@@ -4082,7 +4088,7 @@ class CoherentVolume:
             # SHARED and route the next comparand read through the coordinator's
             # fresh-SHARED branch, which returns the version WITHOUT a hash
             # check — see _remint() / KTD-LU.)
-            result = self._read_for_caller(rel, advance_baseline=False)
+            result = self._read_with_version(rel, advance_baseline=False)
             current_bytes = result.data
             expected_version = result.version
             stale_denied = result.stale_denied
@@ -4122,7 +4128,9 @@ class CoherentVolume:
             # here: a denied read (above) was never handed to it, and seeding
             # from one would absolve the out-of-band edit that got it denied.
             self._last_observed_hash[self._key_of(rel)] = self._sha256_bytes(current_bytes)
-            self._note_callers_read(rel, result)
+            self._note_callers_read(result)
+            # The number of this read, whatever make_content reads on its own.
+            epoch = result.epoch if result.registered else None
             data = bytes(make_content(current_bytes))
             new_hash = self._sha256_bytes(data)
 
@@ -4132,7 +4140,6 @@ class CoherentVolume:
             # lost-update this guards). Contrast the pessimistic write(), which
             # writes between pre-edit (EXCLUSIVE held) and post-edit.
             cas_attempts += 1
-            epoch = self._epochs.for_version(self._key_of(rel), expected_version)
             resp = self._post_cas(rel, new_hash, expected_version, epoch)
 
             outcome = self._classify_cas_response(resp)
@@ -4293,7 +4300,7 @@ class CoherentVolume:
         # the caller read that version earlier, and a store that went back can
         # reach the same version again with other bytes.
         self._remint()
-        result = self._read_with_version(rel, advance_baseline=False)
+        result = self._read_with_version(rel, advance_baseline=False, for_caller=False)
         current_version = result.version
         stale_denied = result.stale_denied
         if stale_denied:
@@ -4352,7 +4359,7 @@ class CoherentVolume:
           ``_CAS_RETRY_REASONS``), since a re-drive could land the write twice;
         - the giver of a live handoff (#185) → ``GiverFenced``, a terminal no
           retry clears (not in ``_CAS_RETRY_REASONS``, so no loop re-mints into it);
-        - a named coordinator epoch this coordinator did not give out →
+        - a named coordinator epoch the store has no record of giving out →
           ``CasUnissuable``, a terminal no retry clears either.
         """
         reason = resp.get("reason")
@@ -4449,14 +4456,14 @@ class CoherentVolume:
                 raise CoherenceError(_basis_detached_message("record a basis member"))
             _abs_path, rel = self._to_relative(path)
             degradations_before = self._degradation_count
-            result = self._read_for_caller(rel, advance_baseline=False, want_registration=True)
+            result = self._read_with_version(rel, advance_baseline=False, want_registration=True)
             confirmed = self._degradation_count == degradations_before
             self._refuse_unconfirmed_basis_read(result, rel, confirmed=confirmed)
             member = BasisMember(
                 rel, result.version, result.registration, self._basis_name_kind(), read_epoch=result.epoch
             )
             self._last_observed_hash[self._key_of(rel)] = self._sha256_bytes(result.data)
-            self._note_callers_read(rel, result)
+            self._note_callers_read(result)
             return result.data, member
 
     @staticmethod
@@ -4574,7 +4581,9 @@ class CoherentVolume:
 
         It raises, writing nothing, as :meth:`write_cas_at` does for the same
         refusals: :class:`~ccs.core.exceptions.GiverFenced` for a target this
-        volume's session handed off, and
+        volume's session handed off,
+        :class:`~ccs.core.exceptions.CasUnissuable` for a coordinator epoch
+        the store has no record of giving out, and
         :class:`~ccs.core.exceptions.CoordinatorFailed` for a target refused
         ``other_holder`` while this volume's own earlier write grant on it is
         unreleased. An answer that may follow a landed commit (the
@@ -4637,8 +4646,6 @@ class CoherentVolume:
         the views it rests on. The target's is the path's own. A member's is the
         one its read was answered with, which it carries itself: a later read of
         the same path must not lend it a newer one."""
-        if not self._names_epochs:
-            return None
         own = self._epochs.for_version(self._key_of(target.path), target.version)
         return lowest_epoch([own, *(member.read_epoch for member in members)])
 
@@ -4699,9 +4706,9 @@ class CoherentVolume:
     def _raise_for_target_refusal(self, refusal: TargetRefusal, rel: str) -> None:
         """Raise for a target refusal :meth:`write_cas_at` raises for: the
         giver's fence, a caller holding the target for writing, a coordinator
-        epoch this coordinator did not give out, and a refusal by this volume's
-        own unreleased grant. Return for any other refusal, which the caller
-        gets as the hold."""
+        epoch the store has no record of giving out, and a refusal by this
+        volume's own unreleased grant. Return for any other refusal, which the
+        caller gets as the hold."""
         if refusal.reason == GIVER_FENCED_REASON:
             raise GiverFenced(rel, refusal.successor, refusal.version_at_transfer)  # type: ignore[arg-type]
         if refusal.reason == OCC_IS_SHARED_OR_INVALID_ONLY_REASON:
@@ -5215,7 +5222,8 @@ class CoherentVolume:
         if commit.get("degraded"):
             raise CommitUnconfirmed(_PUBLISH_UNCONFIRMED_MESSAGE)
         if commit.get("ok") is True:
-            return self._materialize_publish(entries, commit.get("versions") or {}, epoch)
+            versions = commit.get("versions")
+            return self._materialize_publish(entries, versions if isinstance(versions, dict) else {}, epoch)
         reason = commit.get("reason")
         if reason == COMMIT_UNCONFIRMED_REASON:
             raise CommitUnconfirmed(_PUBLISH_UNCONFIRMED_MESSAGE)
@@ -5263,9 +5271,9 @@ class CoherentVolume:
         commit: dict, entries: list[tuple[Path, str, int, bytes]]
     ) -> None:
         """Raise :class:`~ccs.core.exceptions.CasUnissuable` for a batch refused
-        over a coordinator epoch this coordinator did not give out, whether the
-        answer says so of the batch or of a member. No fresh read clears it for
-        the same request, so it is never the HELD conflict."""
+        over a coordinator epoch the store has no record of giving out, whether
+        the answer says so of the batch or of a member. No fresh read clears it
+        for the same request, so it is never the HELD conflict."""
         if commit.get("reason") == CAS_UNISSUABLE_REASON:
             raise CasUnissuable(tuple(rel for _abs, rel, _e, _b in entries), EPOCH_TOKEN_FIELD)
         per_artifact = commit.get("per_artifact")
@@ -5334,9 +5342,9 @@ class CoherentVolume:
         uniformly. Nothing is mutated on this path."""
         per_artifact = commit.get("per_artifact")
         if not isinstance(per_artifact, dict) or not per_artifact:
-            return StaleView(_PUBLISH_HELD_REASON)
-        expected_by_rel = {rel: ev for _a, rel, ev, _b in entries}
+            return self._whole_batch_hold(self._member_reason(commit))
         rel, detail = next(iter(per_artifact.items()))
+        expected_by_rel = {rel: ev for _a, rel, ev, _b in entries}
         # The per-member refusal reason: same distinction the single-artifact
         # CAS carries. The HOLD's own ``reason`` stays the batch-level
         # constant, so this rides alongside it.
@@ -5349,6 +5357,17 @@ class CoherentVolume:
         if isinstance(detail, dict):
             current = detail.get("current_version")
             held.current_version = current if isinstance(current, int) else None
+        return held
+
+    @staticmethod
+    def _whole_batch_hold(reason: str | None) -> StaleView:
+        """The hold of a batch refused without a word on any member. Over the
+        coordinator epoch, that is a refusal of the number the batch names, so
+        it says what one that names a member says."""
+        if reason not in EPOCH_REFUSAL_REASONS:
+            return StaleView(_PUBLISH_HELD_REASON)
+        held = StaleView(_PUBLISH_EPOCH_HELD_REASON)
+        held.member_reason = reason
         return held
 
     def _member_reason(self, detail: object) -> str | None:
@@ -6167,42 +6186,28 @@ class CoherentVolume:
         that version (see :meth:`_refuse_split_pair`).
         """
         with self._single_op_guard():
-            result = self._read_for_caller(path)
+            result = self._read_with_version(path)
             self._refuse_split_pair(result)
-            self._note_callers_read(path, result)
+            self._note_callers_read(result)
             return result.data, result.version
 
-    def _read_for_caller(self, path: str | os.PathLike[str], **how: bool) -> _ReadResult:
-        """:meth:`_read_with_version` for a read whose bytes the caller is given.
-        When there is no file, the caller learns that instead."""
-        try:
-            return self._read_with_version(path, **how)
-        except FileNotFoundError:
-            self._epochs.forget(self._key_of(self._to_relative(path)[1]))
-            raise
-
-    def _note_callers_read(self, path: str | os.PathLike[str], result: _ReadResult) -> None:
+    def _note_callers_read(self, result: _ReadResult) -> None:
         """Keep the coordinator epoch of a read whose bytes the caller is given
         now. Never for a read this volume sends for itself: a comparand read of
-        :meth:`write_cas_at`, or a verification."""
-        key = self._key_of(self._to_relative(path)[1])
-        self._note_epoch_of_read(key, result.version, result.epoch, result.registered)
-
-    def _note_epoch_of_read(self, key: str, version: int, epoch: str | None, registered: bool) -> None:
-        """The caller has the bytes. A read the coordinator refused to register
-        says nothing about them, and on a strict path it can go on refusing for
-        good, so what an earlier read left must not outlive it."""
-        if registered:
-            self._epochs.note_read(key, version, epoch)
+        :meth:`write_cas_at`, or a verification. A read the coordinator refused
+        to register says nothing about the bytes, and on a strict path it can
+        go on refusing for good, so what an earlier read left must not outlive
+        it."""
+        if result.registered:
+            self._epochs.note_read(result.key, result.version, result.epoch)
         else:
-            self._epochs.forget(key)
+            self._epochs.forget(result.key)
 
     @property
     def _names_epochs(self) -> bool:
         """Whether this volume asks for the coordinator epoch and names it in its
-        commits: over https only. A coordinator that serves beyond loopback
-        serves https, and one on loopback does not, so no request to a local
-        coordinator changes."""
+        commits: over https only. A request over plain http does not change; one
+        that reaches a coordinator on loopback through a TLS front does."""
         return self._endpoint is not None and self._endpoint.scheme == "https"
 
     def _asks_for_epoch(self) -> dict[str, bool]:
@@ -6319,8 +6324,7 @@ class CoherentVolume:
         """
         with self._single_op_guard():
             self._last_read_registration = None
-            read = self._read_for_caller if observe else self._read_with_version
-            result = read(path, observe=observe, want_registration=True)
+            result = self._read_with_version(path, observe=observe, want_registration=True)
             # A strict-mode deny is reported as a REFUSED read, not merely as a
             # missing generation: they need different answers (a plain deny
             # clears with reacquire; a coordinator that cannot report generations at
@@ -6336,7 +6340,7 @@ class CoherentVolume:
             self._last_read_unrecorded = result.content_unrecorded
             if observe:
                 self._refuse_split_pair(result)
-                self._note_callers_read(path, result)
+                self._note_callers_read(result)
             if want_registration:
                 # Never ``None`` for bytes that are not the version's content: a
                 # member with no registration is one that did not ask.
@@ -6352,6 +6356,7 @@ class CoherentVolume:
         observe: bool = True,
         advance_baseline: bool = True,
         want_registration: bool = False,
+        for_caller: bool = True,
     ) -> _ReadResult:
         """OCC helper: register a SHARED view and return
         ``(bytes, version, stale_denied, owner_generation, stale_status,
@@ -6394,12 +6399,22 @@ class CoherentVolume:
         row the version was read from (:meth:`read_for_basis`,
         :meth:`read_with_version_generation`). Off, the request is the one every
         other read sends, unchanged.
+
+        ``for_caller=False`` is for the comparand read of :meth:`write_cas_at`,
+        which the volume makes for itself. The caller's content rests on an
+        earlier read, so a file that is gone by now leaves the coordinator
+        epoch of that read in place.
         """
         self._ensure_attached()
         abs_path, _rel = self._to_relative(rel)
-        data = self._read_existing(abs_path, _rel)
-        content_hash = self._sha256_bytes(data)
         key = self._key_of(_rel)
+        try:
+            data = self._read_existing(abs_path, _rel)
+        except FileNotFoundError:
+            if observe and for_caller:
+                self._epochs.forget(key)  # the caller learns that there is no file
+            raise
+        content_hash = self._sha256_bytes(data)
         # A path's FIRST observing read records what the disk held, before the
         # response can refuse or fail it (a strict deny, a request refused for
         # its caller principal, a strict transport or watchdog failure). It
@@ -6499,7 +6514,7 @@ class CoherentVolume:
         result = _ReadResult(
             data, version, stale_denied, owner_generation, stale_status, content_differs,
             registration_reported=registration_reported, registration=registration,
-            registered=registered, epoch=epoch,
+            registered=registered, epoch=epoch, key=key,
         )
         self._last_read_split = result.split_pair
         # SB-23: the OCC read path also advances the foreign-edit baseline — but
@@ -6643,7 +6658,9 @@ class CoherentVolume:
           typed ``ConflictDetail`` reasons (``version_mismatch`` /
           ``other_holder`` / ``stale_read_generation`` — the read-generation
           fence: the caller's captured claim was superseded by a sweep
-          reclamation; a reacquire + fresh read mints a current claim)
+          reclamation; a reacquire + fresh read mints a current claim),
+          ``epoch_stale`` / ``epoch_required`` (the coordinator epoch the
+          commit names, which that read brings anew)
           AND ``caller_in_transient_state`` — when a peer
           invalidates this instance in the window BETWEEN its fresh read and its
           CAS, the coordinator leaves an invalidation transient that

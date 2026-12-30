@@ -3,9 +3,10 @@
 
 """The coordinator epoch on the hook and commit routes.
 
-The coordinator epoch is the number a store raises when what was read from it
-before no longer counts. A client that commits on what it read can say under
-which number it read:
+The coordinator epoch is a number a Postgres store keeps for each tenant, and
+raises only when it is told to; on SQLite and in memory it is a label that never
+changes. A client that commits on what it read can say under which number it
+read:
 
 - a pre-read or a pre-edit that sends ``want_coordinator_epoch: true`` is
   answered with ``coordinator_epoch``, the number its answer rests on. An
@@ -20,7 +21,7 @@ that names none as well.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, TypeGuard
 from uuid import UUID
 
 from ccs.core.types import Artifact, EpochClaim
@@ -76,12 +77,18 @@ def epoch_answer(epoch: str | None) -> dict[str, str]:
     return {} if epoch is None else {EPOCH_ANSWER_KEY: epoch}
 
 
+def is_epoch_token(value: object) -> TypeGuard[str]:
+    """Whether a commit can name ``value``. A client asks this of an answer, so
+    that it never sends what a coordinator refuses."""
+    return isinstance(value, str) and 1 <= len(value) <= EPOCH_TOKEN_MAX_CHARS
+
+
 def read_epoch_claim(body: Mapping[str, Any], *, required: bool) -> EpochClaim | str:
     """What a commit names, or the 400 text. The number itself is not judged
     here. ``required`` is the coordinator's rule, never the request's."""
     if EPOCH_TOKEN_FIELD not in body:
         return EpochClaim(None, required)
     token = body[EPOCH_TOKEN_FIELD]
-    if isinstance(token, str) and 1 <= len(token) <= EPOCH_TOKEN_MAX_CHARS:
+    if is_epoch_token(token):
         return EpochClaim(token, required)
     return f"{EPOCH_TOKEN_FIELD} must be a string of 1 to {EPOCH_TOKEN_MAX_CHARS} characters"

@@ -84,16 +84,13 @@ def test_a_forgotten_path_is_as_one_never_read() -> None:
     [
         (["9", "10"], "9"), (["10", "9", "11"], "9"), (["5", "5"], "5"), (["0", "1"], "0"),
         (["18446744073709551616", "2"], "2"),
-        (["5", None], None), ([None, None], None), ([], None),
+        (["5", None], None), ([None, None], None),
         (["5", "a-label"], None), (["a-label", "a-label"], None),
         (["05", "6"], None), (["5", " 6"], None), (["5", "6\n"], None), (["-1", "6"], None), (["5", "٦"], None),
-        (["a-label"], "a-label"), (["05"], "05"), ([None], None),
     ],
     ids=repr,
 )
 def test_several_views_name_the_lowest_or_none(epochs: list[str | None], expected: str | None) -> None:
-    """A commit over one view sends what that view was answered with, a label
-    of a store that counts nothing included."""
     assert lowest_epoch(epochs) == expected
     assert lowest_epoch(iter(epochs)) == expected
 

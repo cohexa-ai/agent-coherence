@@ -4677,6 +4677,9 @@ it always was. Do not rely on it to stop a write.
 | `commit_if_basis()` | the lowest of the target's and the members' numbers; none if one of them has none |
 | `write()` | your last read of the file; if you have not read it, the write grant it takes |
 
+On a SQLite store the number is a label, and labels have no lowest: a batch of
+several files and a commit under a basis name none there.
+
 After a commit lands, the file keeps the number that commit named; after a
 `write()`, which answers no version, it counts for the next `write()` alone. A new
 file and an untracked one have none, and so has a `BasisMember` built again from its fields: the
@@ -4687,14 +4690,15 @@ Code hooks neither ask for a number nor send one.
   number 5, let the store go back and reach version 3 again, read that under number
   6: a commit at version 3 names 6, also when you built it from the first read.
 - **A `write()` with no read behind it names the number of its own grant.** That is
-  so for the first write of a file and after a read the coordinator denied, whose
-  bytes you still got. An advance between that read and the write is not noticed.
+  so for the first write of a file, after a read or a `write_cas()` that found no
+  file, and after a read the coordinator denied, whose bytes you still got. An
+  advance between that read and the write is not noticed.
 
 For your own client, over HTTP:
 
 | Request | Key | Meaning |
 |---|---|---|
-| `/hooks/pre-read`, `/hooks/pre-edit` | `"want_coordinator_epoch": true` | an admitted answer about a tracked file carries `coordinator_epoch`, a string; a denied one does not. A pre-read that sends the key is not a [hook read](#after-a-strict-mode-stale-deny) |
+| `/hooks/pre-read`, `/hooks/pre-edit` | `"want_coordinator_epoch": true` | an admitted answer about a tracked file carries `coordinator_epoch`, a string, unless it is `degraded` or the file's record is gone; a denied one does not. A pre-read that sends the key is not a [hook read](#after-a-strict-mode-stale-deny) |
 | `/hooks/post-edit`, `/hooks/post-edit-cas`, `/session/commit`, `/session/commit_all`, `/basis/commit` | `"epoch_token": "<number>"` | the number your read was answered with, as you got it: one string of 1 to 64 characters for the whole request. Anything else is a `400` |
 
 A coordinator of release 0.18.0 or earlier ignores these keys, except that its
@@ -4704,8 +4708,9 @@ ignores them too.
 
 Three reasons are reserved for a coordinator that compares the number, and nothing in
 this release answers one: `epoch_stale` (the number has advanced since the read),
-`epoch_required` (the commit names none) and `cas_unissuable` (the store never gave
-that number out).
+`epoch_required` (the commit names none) and `cas_unissuable` (the store has no record
+of giving that number out: it is another store's, or from before this store was
+restored from a copy).
 
 > The coordinator can keep its state in a Postgres store instead of SQLite (see
 > [Keeping coordinator state in Postgres](#keeping-coordinator-state-in-postgres)).
@@ -5156,8 +5161,9 @@ further.
   the dump came from, or if the number had been advanced more often than once a
   second.
 - **A coordinator that read a higher number refuses a store that went back.** Its
-  next `session/begin` fails, and so does every request once it has to reconnect,
-  until the number is advanced; the refusal names the statement. If an advance it
+  next `session/begin` fails, and so does each read or write grant that asks for the
+  number, as a volume over https does. Once it has to reconnect, every request fails.
+  That lasts until the number is advanced; the refusal names the statement. If an advance it
   makes itself still ends below that number, the error says that the advance was
   made. One started on the copy cannot tell.
 - **A refused start can leave a number behind.** A start that reached the store
@@ -6387,13 +6393,13 @@ to disk and returns the `CasCommitResult` that `write_cas_at` returns: the
 committed version, and what the win did to a live handoff of the target. A
 hold returns the `BasisCommitAnswer` and leaves the disk untouched. It raises,
 writing nothing, where `write_cas_at` raises for the same refusal: `GiverFenced`
-for `handed_off`, `CoherenceError` for `occ_is_shared_or_invalid_only`, and
-`CoordinatorFailed` for an `other_holder` that is this volume's own unreleased
-write grant. An answer that may follow a landed commit (the outcome-unknown
-hold, the failure envelope, no answer after the request may have arrived, an
-HTTP `5xx`, an answer it cannot classify) raises `CommitUnconfirmed` in both
-`on_error` modes, with the disk untouched: re-read the target, and retry only
-if the commit is absent. A strict commit that never left raises
+for `handed_off`, `CoherenceError` for `occ_is_shared_or_invalid_only`,
+`CasUnissuable` for `cas_unissuable`, and `CoordinatorFailed` for an
+`other_holder` that is this volume's own unreleased write grant. An answer that
+may follow a landed commit (the outcome-unknown hold, the failure envelope, no
+answer after the request may have arrived, an HTTP `5xx`, an answer it cannot
+classify) raises `CommitUnconfirmed` in both `on_error` modes, with the disk
+untouched: re-read the target, and retry only if the commit is absent. A strict commit that never left raises
 `CoordinatorUnreachable`, a detached volume raises `CoherenceError`, and a
 coordinator without the route raises `BasisCheckAbsent`. Like `write_cas_at` it
 starts a new attempt first, which also releases the write grants this volume's
@@ -6428,7 +6434,7 @@ Its `reason` is one of these, the closed set `BASIS_TARGET_REFUSAL_REASONS` in
 | `occ_is_shared_or_invalid_only` | your committing identity holds the target EXCLUSIVE or MODIFIED itself; a compare-and-swap is for a reader, and a holder commits with `pre-edit` and `post-edit` | commit as the holder, or release the grant and commit again | raises `CoherenceError` |
 | `epoch_stale` | the [coordinator epoch](#the-number-a-commit-names) the commit names has advanced since. Nothing in this release answers it | as for `stale_read_generation`, for the target and every member | returned as the hold |
 | `epoch_required` | the commit names no coordinator epoch. Nothing in this release answers it | as for `epoch_stale` | returned as the hold |
-| `cas_unissuable` | the commit names a coordinator epoch this store never gave out. Nothing in this release answers it | not one to retry: find out which coordinator the number came from | raises `CasUnissuable` |
+| `cas_unissuable` | the commit names a coordinator epoch this store has no record of giving out: another store's, or one from before it was restored from a copy. Nothing in this release answers it | not one to retry: find out which coordinator the number came from, or whether the store was restored | raises `CasUnissuable` |
 
 ### Over HTTP
 
@@ -8834,6 +8840,9 @@ uses up a session's recovery. Those callers recover their own way:
   on the Python coordinator, which sends `want_registration`: read again under
   a new `agent_id`. `CoherentVolume.read_for_basis` sends
   `want_owner_generation` too, and recovers with `reacquire()`.
+- a raw HTTP client that asks for the
+  [coordinator epoch](#the-number-a-commit-names) on the Python coordinator, which
+  sends `want_coordinator_epoch`: read again under a new `agent_id`.
 
 **Limits.**
 

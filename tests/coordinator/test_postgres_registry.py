@@ -669,16 +669,17 @@ def test_an_epoch_is_kept_before_another_thread_reads_the_next_one() -> None:
     reads. Were the first number kept only after the second, a healthy store
     would look as if it had gone back."""
     reg = _bound_registry(_RecordingDriver(row=_bind_row()))
-    conn, later = _answers_a_row(reg, 100), []
+    conn, later, note = _answers_a_row(reg, 100), [], reg._note_epoch  # noqa: SLF001
     other = threading.Thread(target=lambda: later.append(reg.current_epoch()))
 
-    def answered_while_another_reads() -> list[tuple]:
-        conn.fetchall = lambda: [(101,)]
-        other.start()
-        other.join(0.3)  # long enough for a read that nothing holds back
-        return [("a.md", 3, "0" * 64, 7, 2, 100)]
+    def noted_while_another_reads(epoch: object) -> object:
+        if not other.ident:
+            conn.fetchall = lambda: [(101,)]
+            other.start()
+            other.join(0.3)  # long enough for a read that nothing holds back
+        return note(epoch)
 
-    conn.fetchall = answered_while_another_reads
+    reg._note_epoch = noted_while_another_reads  # noqa: SLF001
     assert reg.get_artifact_generation_and_epoch(uuid4())[2] == "100"
     other.join(10)
     assert (later, reg.coordinator_epoch) == (["101"], "101")
