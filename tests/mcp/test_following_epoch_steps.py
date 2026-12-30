@@ -81,13 +81,15 @@ def comparing(desk: _Desk) -> _Desk:
 
 class _Editor:
     """Another agent's edit through the hook routes: opened, half its bytes on
-    disk, and then committed under the current number."""
+    disk unless it has typed nothing, and then committed under the current
+    number."""
 
-    def __init__(self, desk: _Desk) -> None:
+    def __init__(self, desk: _Desk, *, typed: bool = True) -> None:
         self._desk = desk
         self._edit = {"session_id": str(uuid4()), "path": _PATH, "tool_name": "Edit"}
         assert self._post("/hooks/pre-edit", self._edit)["ok"] is True
-        desk.file(_PATH, _HALF.encode())
+        if typed:
+            desk.file(_PATH, _HALF.encode())
 
     def _post(self, route: str, body: dict[str, Any]) -> dict[str, Any]:
         return coherent_volume_module._coordinator_post(self._desk.endpoint, route, body)
@@ -133,7 +135,7 @@ def test_another_agents_open_edit_is_waited_out_and_the_change_swapped_in(compar
     assert returned["content"] == _PEER
     answer = comparing.requests[-1].answer
     assert "deny" in str(answer) and answer["coordinator_epoch"] == "6"
-    assert "If a swg_read in the steps below returns content, that content is recorded" in step
+    assert "If a swg_read in the steps below returns content without your change, merge your change into it" in step
     held = mine.swap(returned["version"], _PEER + "mine\n")
     assert held["reason"] == "other_holder", "an edit keeps its hold after its commit; that refusal has its own step"
     editor.end_turn()
@@ -154,6 +156,29 @@ def test_with_no_other_holder_the_reacquire_and_one_write_record_the_bytes(compa
     assert mine.write(returned)["ok"] is True
     assert recorded_version(comparing.server, _PATH) == 2
     assert _Agent(comparing).read()["content"] == _MINE
+
+
+def test_a_read_of_the_agents_own_unrecorded_bytes_does_not_end_the_steps(desks: Callable[..., _Desk]) -> None:
+    """On a path that is not enforced a read answers whatever is on disk. Beside
+    an edit that is open and has typed nothing, that is the refused write's own
+    content, which nobody has recorded."""
+    desk = desks(strict=False)
+    desk.compare()
+    desk.file(_PATH, _BASE.encode())
+    mine = _Agent(desk)
+    step = _refuse_a_write(desk, mine)
+    editor = _Editor(desk, typed=False)
+
+    assert mine.holder() == "another_agent"
+    assert mine.read()["content"] == _MINE
+    assert recorded_version(desk.server, _PATH) == 1
+    assert "that may be your own unrecorded content: go on as if that read had been refused" in step
+    editor.end_turn()
+    assert mine.holder() is None
+    returned = mine.reacquire()
+    assert returned == _MINE
+    assert mine.write(returned)["ok"] is True
+    assert recorded_version(desk.server, _PATH) == 2
 
 
 def _change_by_hand(desk: _Desk) -> int:

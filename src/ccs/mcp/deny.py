@@ -420,15 +420,17 @@ CAS_UNISSUABLE_NEXT_STEP = (
 # A swg_write whose bytes are on disk and whose commit the coordinator refused
 # over the epoch it names. The file is as after a preempted write, and nothing
 # says that nobody else wrote it, so the words wait out an open edit, end that
-# wait on a read that returns recorded content, and have a loss reported before
-# the bytes are recorded. The shipped server cannot meet this: it speaks only to
-# a coordinator on its own machine, which asks for no epoch.
+# wait on a read that returns another agent's content, and have a loss reported
+# before the bytes are recorded. A read that returns this agent's own change does
+# not end it: on a path that is not enforced those bytes may be unrecorded. The
+# shipped server cannot meet this: it speaks only to a coordinator on its own
+# machine, which asks for no epoch.
 WRITE_EPOCH_REFUSED_NEXT_STEP = (
     "Your content is in the file on disk, but the coordinator did not record it: it could not take "
     "this session's view of the file as current. Do not send this write again yet. If a swg_read in "
-    "the steps below returns content, that content is recorded: write nothing more if your change is "
-    "in it, and otherwise merge your change into it and swg_write_cas at the version that read "
-    "returned. First, "
+    "the steps below returns content without your change, merge your change into it and "
+    "swg_write_cas at the version that read returned. If your change is in it, that may be your own "
+    "unrecorded content: go on as if that read had been refused. First, "
     + _WAIT_FOR_AN_OPEN_EDIT
     + "call swg_reacquire on the path and look for your change in what it returns. If your change is "
     "not in it, merge your change into it and swg_write that once. If your change is in it, even "

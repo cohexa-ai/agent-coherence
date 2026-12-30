@@ -2090,8 +2090,9 @@ _STEPS_IN_ORDER = {
         f"a write refused as {reason} waits, then reports the loss before it records": (
             deny_result(CommitEpochRefused(reason)),
             ("Your content is in the file on disk", "did not record it", "Do not send this write again yet",
-             "If a swg_read in the steps below returns content, that content is recorded",
-             "write nothing more if your change is in it", "swg_write_cas at the version that read returned",
+             "If a swg_read in the steps below returns content without your change",
+             "swg_write_cas at the version that read returned",
+             "If your change is in it, that may be your own unrecorded content",
              *_WAITS_FOR_AN_OPEN_EDIT, "If your change is not in it", "swg_write that once",
              "If your change is in it, even beside newer changes", "may be lost", "then swg_write",
              "If the same answer comes back, stop and report"),
