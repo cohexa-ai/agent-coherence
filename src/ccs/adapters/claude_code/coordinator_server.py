@@ -5165,10 +5165,10 @@ _OUTCOME_UNKNOWN_STORE_FAULTS: tuple[type[CoherenceError], ...] = (CommitUnconfi
 answering them in its generic ``CoherenceError`` arm. ``CommitUnconfirmed``
 (an indeterminate store call, or a promotion refused after the version moved)
 may follow a commit that landed. ``CasRetryable`` speaks only for the call that
-raised it, and an earlier call of the same commit may have landed. Neither
-settles the commit, and every client reads the envelope as outcome unknown,
-where the generic arm's ``{ok: false, reason}`` reads as a refusal that landed
-nothing."""
+raised it, and on a registry that commits in several calls an earlier one may
+have landed. So the type does not settle the commit, and every client reads the
+envelope as outcome unknown, where the generic arm's ``{ok: false, reason}``
+reads as a refusal that landed nothing."""
 
 
 def _handle_post_edit(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) -> None:

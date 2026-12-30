@@ -2608,6 +2608,110 @@ BEGIN
 END;
 $ccs$;
 
+-- Commit under a write grant: the checks, the new version and what it ends in
+-- one call, after a forced write of the artifact's anchor, so nothing else on
+-- the artifact lands in between. In this order:
+--   * the giver of a live handoff is refused, by the session that gave it
+--     (handed_off: the successor and the version at transfer);
+--   * an agent that does not hold the artifact for writing is refused
+--     (not_held: the state it has, and the last reclaim of its grant);
+--   * a claim behind the owner generation is refused (stale_read_generation);
+--   * a version other than the one the caller read is refused
+--     (version_mismatch: the version there is), the grant untouched;
+--   * the next version is written, every other agent's copy goes INVALID and is
+--     marked with what it was, and the committer goes MODIFIED, its own mark
+--     cleared.
+-- Returns the version, the claim and owner generation it decided on, and each
+-- agent ended with the state it had. A refusal changes nothing but the
+-- anchor's count, and is not counted as a conflict. A missing artifact is a
+-- loud error.
+CREATE FUNCTION ccs_spike.commit_held(
+    p_tenant_id text,
+    p_artifact_id text,
+    p_agent text,
+    p_identity text,
+    p_expected_version bigint,
+    p_content_hash text,
+    p_size_tokens bigint,
+    p_commit_token text,
+    OUT outcome text,
+    OUT current_version bigint,
+    OUT captured_generation bigint,
+    OUT owner_gen bigint,
+    OUT successor text,
+    OUT version_at_transfer bigint,
+    OUT held_state text,
+    OUT reclaim_trigger text,
+    OUT reclaim_tick bigint,
+    OUT ended_agents text[],
+    OUT ended_states text[]
+)
+RETURNS record
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = ccs_spike, pg_temp
+AS $ccs$
+DECLARE
+    v_name text;
+    v_giver text;
+    v_agent text;
+    v_state text;
+BEGIN
+    UPDATE anchor SET forced_writes = forced_writes + 1
+        WHERE tenant_id = p_tenant_id AND artifact_id = p_artifact_id;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'ccs: no anchor row for artifact %', p_artifact_id
+            USING ERRCODE = 'CC001';
+    END IF;
+    SELECT a.name, a.version, a.owner_generation, t.giver, t.successor, t.version_at_transfer,
+           s.state, s.read_generation, s.last_reclaim_trigger, s.last_reclaim_tick
+        INTO STRICT v_name, current_version, owner_gen, v_giver, successor, version_at_transfer,
+             held_state, captured_generation, reclaim_trigger, reclaim_tick
+        FROM artifacts a
+        LEFT JOIN transfer_records t
+          ON t.tenant_id = a.tenant_id AND t.artifact_id = a.artifact_id
+         AND t.version_at_transfer = a.version AND t.status NOT IN ('declined', 'withdrawn')
+        LEFT JOIN agent_states s
+          ON s.tenant_id = a.tenant_id AND s.artifact_id = a.artifact_id AND s.agent = p_agent
+        WHERE a.tenant_id = p_tenant_id AND a.artifact_id = p_artifact_id;
+    IF v_giver = p_identity THEN
+        outcome := 'handed_off'; RETURN;
+    END IF;
+    IF held_state IS NULL OR held_state NOT IN ('MODIFIED', 'EXCLUSIVE') THEN
+        outcome := 'not_held'; RETURN;
+    END IF;
+    IF captured_generation < owner_gen THEN
+        outcome := 'stale_read_generation'; RETURN;
+    END IF;
+    -- DISTINCT, so a missing expected version is refused too.
+    IF current_version IS DISTINCT FROM p_expected_version THEN
+        outcome := 'version_mismatch'; RETURN;
+    END IF;
+
+    -- Every check has passed under the anchor this call holds, so the persist
+    -- is asked for no check of its own.
+    current_version := current_version + 1;
+    PERFORM set_artifact_and_content(p_tenant_id, p_artifact_id, NULL, v_name, current_version,
+                                     p_content_hash, p_size_tokens, p_agent, p_commit_token);
+    ended_agents := '{}'; ended_states := '{}';
+    FOR v_agent, v_state IN
+        SELECT s.agent, s.state FROM agent_states s
+            WHERE s.tenant_id = p_tenant_id AND s.artifact_id = p_artifact_id
+              AND s.agent <> p_agent AND s.state <> 'INVALID'
+            ORDER BY s.agent COLLATE "C"
+    LOOP
+        PERFORM set_agent_transient(p_tenant_id, p_artifact_id, v_agent, CASE v_state WHEN 'SHARED' THEN 'SIA' WHEN 'EXCLUSIVE' THEN 'EIA' WHEN 'MODIFIED' THEN 'MSA' END, 0);
+        PERFORM set_agent_state(p_tenant_id, p_artifact_id, v_agent, 'INVALID', 'commit', 0, false, false, false);
+        ended_agents := ended_agents || v_agent;
+        ended_states := ended_states || v_state;
+    END LOOP;
+    SELECT g.outcome INTO STRICT outcome
+        FROM set_agent_state(p_tenant_id, p_artifact_id, p_agent, 'MODIFIED', 'commit', 0, false, false, false) g;
+    PERFORM clear_agent_transient(p_tenant_id, p_artifact_id, p_agent);
+END;
+$ccs$;
+
 -- The version of this script, so a binding can refuse a store it was not
 -- written for.
 CREATE FUNCTION ccs_spike.schema_version()
@@ -2671,6 +2775,7 @@ REVOKE ALL ON FUNCTION ccs_spike.start_epoch(text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.current_epoch(text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.advance_epoch(text, text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.acquire_write(text, text, text, text, boolean, double precision) FROM PUBLIC;
+REVOKE ALL ON FUNCTION ccs_spike.commit_held(text, text, text, text, bigint, text, bigint, text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.schema_version() FROM PUBLIC;
 
 -- The store-incarnation sentinel: one id, minted by the server, on an
@@ -2734,6 +2839,7 @@ GRANT EXECUTE ON FUNCTION ccs_spike.start_epoch(text) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.current_epoch(text) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.advance_epoch(text, text) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.acquire_write(text, text, text, text, boolean, double precision) TO CURRENT_USER;
+GRANT EXECUTE ON FUNCTION ccs_spike.commit_held(text, text, text, text, bigint, text, bigint, text) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.schema_version() TO CURRENT_USER;
 GRANT SELECT ON ccs_spike.artifacts, ccs_spike.agent_states, ccs_spike.commit_tokens, ccs_spike.workspace_checkpoints, ccs_spike.workspace_checkpoint_members, ccs_spike.transfer_records, ccs_spike.heartbeats, ccs_spike.pending_notices, ccs_spike.foreign_write_counters, ccs_spike.foreign_write_observations, ccs_spike.foreign_write_uncoverable, ccs_spike.conflict_counters TO CURRENT_USER;
 GRANT USAGE ON SCHEMA ccs_spike TO CURRENT_USER;

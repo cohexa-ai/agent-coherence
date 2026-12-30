@@ -338,7 +338,7 @@ def test_r9_names_two_constructions_that_are_not_the_atomic_step() -> None:
         ("get_state_map", "of two coordinators asked for a free file one is refused, naming the other's writer"),
         ("get_state_map", "A fetch still reads it and grants in a later call"),
         ("get_transfer_record", "a giver whose handoff landed through another coordinator is refused"),
-        ("get_transfer_record", "A commit still reads the record first and lands in a later call"),
+        ("get_transfer_record", "A compare-and-swap commit still reads the record first and lands in a later call"),
         ("close", "the Postgres registry opens no new connection for it"),
     ],
 )

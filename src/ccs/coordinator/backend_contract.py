@@ -194,7 +194,9 @@ _MEMBER_CONTRACTS: tuple[MemberContract, ...] = (
         "message unchanged; the conformance kit certifies the pair on the raise, "
         "and a race in the kit, which alternates a concurrent reclaim with the "
         "committer's own re-capture, fails a raise whose pair was read after "
-        "the fence decided.",
+        "the fence decided. A service on a registry that names commit_held in "
+        "one_step_operations (HeldCommitStore), as the Postgres registry does, "
+        "sends that one call instead, and the fence is one of its checks.",
     ),
     MemberContract(
         "set_agent_state",
@@ -738,9 +740,10 @@ _MEMBER_CONTRACTS: tuple[MemberContract, ...] = (
         "reading it inside the write path's abort_guard hold, so it holds among "
         "the writers of one service. A backend that is to serve several "
         "coordinators must read the record in the call that writes. The "
-        "Postgres registry does so for a write grant, in the one call "
-        "acquire_write names (WriteAcquireStore), so a giver whose handoff "
-        "landed through another coordinator is refused. A commit still reads "
+        "Postgres registry does so for a write grant and for the commit under "
+        "it, in the calls acquire_write (WriteAcquireStore) and commit_held "
+        "(HeldCommitStore) name, so a giver whose handoff landed through "
+        "another coordinator is refused. A compare-and-swap commit still reads "
         "the record first and lands in a later call. More than one coordinator "
         "on a tenant is not supported all the same.",
     ),

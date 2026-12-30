@@ -7,9 +7,9 @@ principals, forgetting an agent, foreign-write detection, conflict counts,
 the basis commit and the read-generation fence, run unchanged against the
 SQLite registry and the Postgres binding, with the conformance kit's commit,
 fence, epoch, session, basis, forget and liveness-source scenarios and this
-module's own tests of the coordinator's write grant, heartbeats, reclamation
-records, holders, preemption notices, the extended reads and the status
-snapshot.
+module's own tests of the coordinator's write grant and the commit under it,
+heartbeats, reclamation records, holders, preemption notices, the extended
+reads and the status snapshot.
 
 Each function in ``_COLLECTED`` is imported from the module that owns it and
 collected here a second time, under this module's ``registry`` fixture, which
@@ -211,7 +211,7 @@ import importlib
 import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 from itertools import product
 from pathlib import Path
@@ -223,8 +223,14 @@ import pytest
 from ccs.coordinator.registry import ArtifactRegistry
 from ccs.coordinator.registry_protocol import TransferRequest
 from ccs.coordinator.service import CoordinatorService
-from ccs.core.exceptions import EFFECT_BASIS_STALE_REASON, CoherenceError, GiverFenced, OtherHolder
-from ccs.core.states import MESIState
+from ccs.core.exceptions import (
+    EFFECT_BASIS_STALE_REASON,
+    CoherenceError,
+    CommitNotAllowed,
+    GiverFenced,
+    OtherHolder,
+)
+from ccs.core.states import MESIState, TransientState
 from ccs.core.types import Artifact, EffectBeginRefused
 from ccs.testing.backend_conformance import kit
 from tests import test_effect_records as _effect_records
@@ -780,6 +786,39 @@ _BEFORE_A_WRITE = (
     "a reads, a hands to b, writer writes, b writes, b commits",
 )
 
+# What happened to the file before the writer commits. A read after a write is
+# one that was answered while the write was in flight. An agent loses its grant
+# to the sweep, and is marked by a commit of its own that did not finish.
+_BEFORE_A_COMMIT = (
+    "",
+    "writer reads",
+    "a writes",
+    "writer writes",
+    "writer writes, a reads",
+    "writer writes, a reads, b reads",
+    "a reads, b reads, writer writes, b reads",
+    "writer writes, writer commits",
+    "writer writes, writer commits, a reads",
+    "writer writes, writer marked",
+    "writer writes, writer loses",
+    "writer writes, writer loses, a writes, a commits",
+    "writer writes, writer loses, writer reads",
+    "writer writes, a writes",
+    "writer writes, a writes, a commits",
+    "writer writes, a writes, writer reads",
+    "writer reads, writer hands to a",
+    "writer writes, writer hands to a",
+    "writer writes, writer hands to a, a writes",
+    "writer writes, writer hands to a, b writes",
+    "writer writes, writer hands to a, a declines",
+    "writer writes, writer hands to a, a declines, writer writes",
+    "writer writes, writer hands to a, a writes, a commits",
+    "a writes, a hands to writer",
+    "a writes, a hands to writer, writer writes",
+    "a writes, a hands to writer, writer writes, a reads",
+    "a reads, a hands to b, writer writes, b reads",
+)
+
 
 class _Cast:
     """The sessions and agents of one case, by name, and one path."""
@@ -805,6 +844,10 @@ class _Cast:
                 giver=session, successor=self.sessions[rest[-1]], holders={self.path: agent}, successor_known=True
             )
             assert outcome.transferred, outcome
+        elif verb == "loses":
+            self.registry.set_agent_state(self.path, agent, MESIState.INVALID, trigger="reclaim_heartbeat", tick=3)
+        elif verb == "marked":
+            self.registry.set_agent_transient(self.path, agent, TransientState.MWB, entered_tick=2)
         else:
             assert verb == "declines"
             self.service.decline_transfer(artifact_id=self.path, caller=session)
@@ -823,6 +866,9 @@ class _Cast:
             return "held by", self.named(refused.holder_agent_id)
         except GiverFenced as refused:
             return "handed to", self.named(refused.successor), refused.version_at_transfer
+        return self._told(signals)
+
+    def _told(self, signals: list[Any]) -> list[tuple[Any, ...]]:
         assert {signal.artifact_id for signal in signals} <= {self.path}
         return sorted(
             (self.named(signal.victim_agent_id), signal.victim_state.name, signal.new_version,
@@ -830,12 +876,34 @@ class _Cast:
             for signal in signals
         )
 
+    def commit_and_tell(self) -> Any:
+        """The answer to the writer's commit: the version it wrote and every
+        signal, or the refusal in its own words, with what it carries."""
+        try:
+            landed, signals = self.service.commit(
+                agent_id=self.agents["writer"], artifact_id=self.path, content="new", size_tokens=9,
+                caller=self.sessions["writer"], issued_at_tick=7,
+            )
+        except GiverFenced as refused:
+            return "handed to", self.named(refused.successor), refused.version_at_transfer
+        except CommitNotAllowed as refused:
+            return self._in_names(str(refused)), refused.captured_generation, refused.owner_generation
+        return replace(landed, id=UUID(int=0)), self._told(signals)
+
+    def _in_names(self, words: str) -> str:
+        """A refusal's words, free of what differs between two registries: the
+        ids, and the time of the reclaim that each registry recorded."""
+        _, reclaimed_at = self.registry.get_last_reclamation(self.agents["writer"], self.path) or ("", None)
+        for theirs, name in ((self.agents["writer"], "writer"), (self.path, "path"), (f"at_tick={reclaimed_at}", "then")):
+            words = words.replace(str(theirs), name)
+        return words
+
     def left(self) -> dict[str, Any]:
         """What the registry holds for the path once the writer was answered."""
         artifact, generation = self.registry.get_artifact_and_generation(self.path)
         record, live = self.registry.get_transfer_record(self.path) or (None, False)
         return {
-            "version": (artifact.version, generation),
+            "version": (artifact.version, generation, artifact.content_hash, artifact.size_tokens),
             "states": {self.named(who): state.name for who, state in self.registry.get_state_map(self.path).items()},
             "marks": {self.named(who): mark.name for who, mark in self.registry.get_transient_map(self.path).items()},
             "seen": {who: self.registry.last_observed_version_for(self.path, agent) for who, agent in self.agents.items()},
@@ -885,6 +953,36 @@ def test_a_write_ends_as_it_does_on_the_in_memory_registry(
     refusals = {answer[0] for answer in answers if isinstance(answer, tuple)}
     assert refusals == ({"handed to", "held by"} if if_unheld else {"handed to"})
     assert {signal[1] for answer in answers if isinstance(answer, list) for signal in answer} >= {"SHARED"}
+
+
+def _commits_after(registry: Any) -> dict[str, tuple[Any, ...]]:
+    """Every case on a path of its own: the answer to the writer's commit, what
+    is left, and how its next commit ends."""
+    ended = {}
+    for number, before in enumerate(_BEFORE_A_COMMIT):
+        cast = _Cast(registry, f"commit-{number}.md")
+        for step in filter(None, before.split(", ")):
+            cast.act(step)
+        ended[before] = (cast.commit_and_tell(), cast.left(), cast.commit())
+    return ended
+
+
+def test_a_commit_ends_as_it_does_on_the_in_memory_registry(
+    registry: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The store of the Postgres binding takes a commit under a write grant in
+    one call. Its answer, the version it writes, the copies it ends and their
+    marks are those of the sequence the coordinator runs on the other
+    registries."""
+    monkeypatch.setattr(time, "time", lambda: 1000.5)
+    ended, expected = _commits_after(registry), _commits_after(ArtifactRegistry())
+
+    assert ended == expected
+    answers = [answer for answer, _, _ in ended.values()]
+    refusals = {answer[0].split(" ")[0] for answer in answers if isinstance(answer[0], str)}
+    assert refusals == {"handed", "commit_not_allowed"}
+    assert any(answer[0].endswith("reclaimed_by=reclaim_heartbeat then") for answer in answers if isinstance(answer[0], str))
+    assert max(len(answer[1]) for answer in answers if isinstance(answer[0], Artifact)) == 2
 
 
 # --- heartbeats, reclamation records and holders ---------------------------------

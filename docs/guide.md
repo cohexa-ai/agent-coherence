@@ -5148,7 +5148,9 @@ further.
 - **A lost store answer on a grant can leave a file held.** When the answer to
   a store call is lost, the call may or may not have landed. The commit routes
   answer that as outcome unknown, which every library client raises as
-  `CommitUnconfirmed`. A `pre-edit` answers it as a refusal, which a
+  `CommitUnconfirmed`; each commit is one call, so its version, the end of every
+  other session's copy and the writer's own state landed together or not at all.
+  A `pre-edit` answers it as a refusal, which a
   `CoherentVolume` raises as `StaleView`; its grant is one call, so it landed
   whole or not at all. In a Claude Code session that refusal
   carries no `permissionDecision`, so Claude Code decides the edit as it

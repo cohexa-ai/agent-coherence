@@ -1,34 +1,63 @@
 # Copyright (c) 2026 agent-coherence contributors.
 # The Coherence Protocol for AI Agents
 
-"""The binding's write grant: the call by which the store checks who may take
-an artifact for writing and gives it to them, in one transaction."""
+"""The binding's write grant and the commit under it: the call by which the
+store checks who may take an artifact for writing and gives it to them, and the
+call that commits what they wrote, each in one transaction."""
 
 from __future__ import annotations
 
 import time
+from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
+from ccs.coordinator.postgres._arbitration import _stale_read_generation
 from ccs.coordinator.postgres._connection import _ConnectionMixin
-from ccs.coordinator.postgres._vocab import OUTCOME_HANDED_OFF, OUTCOME_OTHER_HOLDER, OUTCOME_WIN
+from ccs.coordinator.postgres._vocab import (
+    OUTCOME_HANDED_OFF,
+    OUTCOME_NOT_HELD,
+    OUTCOME_OTHER_HOLDER,
+    OUTCOME_STALE_READ_GENERATION,
+    OUTCOME_VERSION_MISMATCH,
+    OUTCOME_WIN,
+)
 from ccs.coordinator.postgres._wire import _key, _require_int, _unknown_outcome
-from ccs.coordinator.registry_protocol import WriteGrant, WriteRequest
-from ccs.core.exceptions import GiverFenced, OtherHolder
+from ccs.coordinator.registry_protocol import (
+    GrantNotHeld,
+    HeldCommitRequest,
+    WriteGrant,
+    WriteRequest,
+)
+from ccs.core.exceptions import CasRetryable, GiverFenced, OtherHolder
 from ccs.core.states import MESIState
 
 _CALL_ACQUIRE_WRITE = (
     "SELECT outcome, current_version, holder, successor, version_at_transfer, ended_agents, ended_states "
     "FROM {sch}.acquire_write(%s, %s, %s, %s, %s, %s)"
 )
+_CALL_COMMIT_HELD = (
+    "SELECT outcome, captured_generation, owner_gen, successor, version_at_transfer, held_state, "
+    "reclaim_trigger, reclaim_tick, ended_agents, ended_states "
+    "FROM {sch}.commit_held(%s, %s, %s, %s, %s, %s, %s, %s)"
+)
+
+# The cause of a commit refused because the artifact is at another version than
+# the one its coordinator read, while its agent still holds the write grant.
+_COMMIT_VERSION_MOVED = "commit_version_moved"
+
+
+def _ended_copies(agents: Sequence[str], states: Sequence[str]) -> tuple[tuple[UUID, MESIState], ...]:
+    """Each agent whose copy a call ended, with the state that copy had."""
+    return tuple((UUID(hex=agent), MESIState[state]) for agent, state in zip(agents, states, strict=True))
 
 
 def _write_grant(artifact_id: UUID, row: tuple[Any, ...]) -> WriteGrant:
     """The grant one row answers, or its typed refusal raised."""
     outcome, version, holder, successor, version_at_transfer, agents, states = row
     if outcome == OUTCOME_WIN:
-        ended = tuple((UUID(hex=agent), MESIState[state]) for agent, state in zip(agents, states, strict=True))
-        return WriteGrant(version=version, ended=ended)
+        return WriteGrant(version=version, ended=_ended_copies(agents, states))
     if outcome == OUTCOME_HANDED_OFF:
         raise GiverFenced(artifact_id, UUID(hex=successor), version_at_transfer)
     if outcome == OUTCOME_OTHER_HOLDER:
@@ -36,8 +65,49 @@ def _write_grant(artifact_id: UUID, row: tuple[Any, ...]) -> WriteGrant:
     raise _unknown_outcome(outcome)
 
 
+@dataclass(frozen=True)
+class _HeldCommitAnswer:
+    """One row of the store's answer to a commit under a write grant."""
+
+    outcome: str
+    captured_generation: int | None
+    owner_generation: int
+    successor: str | None
+    version_at_transfer: int | None
+    held_state: str | None
+    reclaim_trigger: str | None
+    reclaim_tick: int | None
+    ended_agents: Sequence[str] | None
+    ended_states: Sequence[str] | None
+
+    def refusal(self, request: HeldCommitRequest) -> Exception | None:
+        """The typed refusal, or None when the commit landed."""
+        if self.outcome == OUTCOME_WIN:
+            return None
+        if self.outcome == OUTCOME_HANDED_OFF:
+            return GiverFenced(request.artifact_id, UUID(hex=self.successor), self.version_at_transfer)
+        if self.outcome == OUTCOME_NOT_HELD:
+            return self._not_held(request)
+        if self.outcome == OUTCOME_STALE_READ_GENERATION:
+            pair = self.captured_generation, self.owner_generation
+            return _stale_read_generation(request.artifact_id, request.agent_id, pair)
+        if self.outcome == OUTCOME_VERSION_MISMATCH:
+            return CasRetryable(request.artifact_id, _COMMIT_VERSION_MOVED)
+        return _unknown_outcome(self.outcome)
+
+    def _not_held(self, request: HeldCommitRequest) -> Exception:
+        reclaimed = None if self.reclaim_trigger is None else (self.reclaim_trigger, self.reclaim_tick)
+        return GrantNotHeld(
+            artifact_id=request.artifact_id,
+            agent_id=request.agent_id,
+            state=None if self.held_state is None else MESIState[self.held_state],
+            reclamation=reclaimed,
+            generation_pair=(self.captured_generation, self.owner_generation),
+        ).refusal()
+
+
 class _WriteMixin(_ConnectionMixin):
-    """The member of ``WriteAcquireStore``."""
+    """The members of ``WriteAcquireStore`` and ``HeldCommitStore``."""
 
     def acquire_write(self, request: WriteRequest) -> WriteGrant:
         """Take the artifact for writing in one call to the store, as
@@ -57,3 +127,28 @@ class _WriteMixin(_ConnectionMixin):
         )
         (row,) = self._mutate(_CALL_ACQUIRE_WRITE, request.artifact_id, params)
         return _write_grant(request.artifact_id, row)
+
+    def commit_held(self, request: HeldCommitRequest) -> tuple[tuple[UUID, MESIState], ...]:
+        """Commit under a write grant in one call to the store, as
+        :class:`~ccs.coordinator.registry_protocol.HeldCommitStore` states;
+        ``issued_at_tick`` is checked and not stored. When the answer is lost
+        it raises
+        :class:`~ccs.core.exceptions.CasIndeterminate`: the whole commit
+        landed, or none of it."""
+        _require_int("issued_at_tick", request.issued_at_tick)
+        size = None if request.size_tokens is None else _require_int("size_tokens", request.size_tokens)
+        params = (
+            _key(request.artifact_id),
+            _key(request.agent_id),
+            _key(request.identity),
+            _require_int("expected_version", request.expected_version),
+            request.content_hash,
+            size,
+            uuid4().hex,
+        )
+        (row,) = self._mutate(_CALL_COMMIT_HELD, request.artifact_id, params)
+        answer = _HeldCommitAnswer(*row)
+        refusal = answer.refusal(request)
+        if refusal is not None:
+            raise refusal
+        return _ended_copies(answer.ended_agents, answer.ended_states)

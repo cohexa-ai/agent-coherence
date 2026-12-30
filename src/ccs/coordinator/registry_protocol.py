@@ -76,6 +76,7 @@ from ccs.core.exceptions import (
     HANDOFF_SUCCESSOR_UNKNOWN_REASON,
     HANDOFF_VERSION_UNCONFIRMED_REASON,
     CheckpointRegistrationRefused,
+    CommitNotAllowed,
     EffectInputInvalid,
     ForgetRefused,
     RegistryLockTimeout,
@@ -424,6 +425,10 @@ RELEASE_TRIGGER: str = "invalidate"
 # EXCLUSIVE and every copy it ends to INVALID. In none of the sets below; the
 # note under EPOCH_BUMP_TRIGGERS says why.
 WRITE_TRIGGER: str = "write"
+# COMMIT_TRIGGER: the trigger a commit under a write grant moves agents under:
+# its committer to MODIFIED, every copy it ends to INVALID. In none of the sets
+# below either.
+COMMIT_TRIGGER: str = "commit"
 # EPOCH_BUMP_TRIGGERS: the triggers under which LEAVING M/E moves the ownership
 # epoch, whatever state the agent lands in: INVALID, or SHARED on the holder's
 # own release. The rule is not "the sweep did it" but "a write-claim was
@@ -637,6 +642,53 @@ class WriteGrant:
 
     version: int
     ended: tuple[tuple[UUID, MESIState], ...]
+
+
+@dataclass(frozen=True, kw_only=True)
+class HeldCommitRequest:
+    """One agent's commit of an artifact it holds for writing, as
+    :meth:`HeldCommitStore.commit_held` decides it.
+
+    - ``agent_id`` -- the agent that holds the write grant.
+    - ``identity`` -- the session-level identity the handoff rules compare, as
+      in :class:`WriteRequest`.
+    - ``expected_version`` -- the version the coordinator read. The commit
+      writes the one after it.
+    - ``content_hash`` and ``size_tokens`` -- what the new version records.
+    - ``issued_at_tick`` -- the caller's tick, as in :class:`WriteRequest`.
+    """
+
+    artifact_id: UUID
+    agent_id: UUID
+    identity: UUID
+    expected_version: int
+    content_hash: str
+    size_tokens: int | None = None
+    issued_at_tick: int = 0
+
+
+@dataclass(frozen=True, kw_only=True)
+class GrantNotHeld:
+    """What a commit under a write grant found when its agent held none: the
+    state the agent has, the last sweep reclaim of its grant as (trigger,
+    tick), and the generation pair, all read in the decision."""
+
+    artifact_id: UUID
+    agent_id: UUID
+    state: MESIState | None
+    reclamation: tuple[str, int] | None
+    generation_pair: tuple[int | None, int]
+
+    def refusal(self) -> CommitNotAllowed:
+        """The refusal every registry's commit is told, in the same words."""
+        found = f"commit_not_allowed agent={self.agent_id} artifact={self.artifact_id} state={self.state}"
+        if self.reclamation is not None:
+            # On the clock the registry's stamps are on: the store's own where
+            # the store keeps the time.
+            trigger, reclaimed_at_tick = self.reclamation
+            found += f" reclaimed_by={trigger} at_tick={reclaimed_at_tick}"
+        captured, owner = self.generation_pair
+        return CommitNotAllowed(found, captured_generation=captured, owner_generation=owner)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -1998,6 +2050,39 @@ class WriteAcquireStore(Protocol):
         completed when its successor writes, overtaken when anyone else does.
         A refusal changes no state, mark or label. A missing artifact raises
         ``KeyError``."""
+        ...
+
+
+@runtime_checkable
+class HeldCommitStore(Protocol):
+    """A commit under a write grant decided and applied by the store in one
+    step. A separate capability for :class:`WriteAcquireStore`'s reason, and
+    offered the same way: a registry names ``commit_held`` in its
+    ``one_step_operations``.
+
+    On the in-memory and SQLite registries the coordinator writes the new
+    version and then ends the readers and marks the writer in later calls,
+    under the registry's lock. On a store other processes write to, another
+    agent could take the file or read the new version in between, and a call
+    that failed would leave the rest undone. The request carries the content's
+    hash and not the content, so a registry that keeps the bodies does not
+    offer it. It acts on one artifact, so it may be offered whatever names the
+    registry folds.
+    """
+
+    def commit_held(self, request: HeldCommitRequest) -> tuple[tuple[UUID, MESIState], ...]:
+        """Decide and apply one commit under a write grant, in one atomic step
+        and in this order: the giver of a live handoff is refused with
+        ``GiverFenced``; an agent that does not hold the artifact for writing
+        with ``CommitNotAllowed``; one whose claim is behind the owner
+        generation with ``StaleReadGeneration``; and an artifact at another
+        version than ``expected_version`` with ``CasRetryable``, cause
+        ``commit_version_moved``, the grant untouched. Then the next version is
+        written, every other agent's copy goes INVALID, marked as
+        :data:`INVALIDATION_MARKS` says, and the agent goes MODIFIED, having
+        observed the version it wrote. Returns each agent it ended with the
+        state that copy had. A refusal changes no version, state or mark. A
+        missing artifact raises ``KeyError``."""
         ...
 
 
