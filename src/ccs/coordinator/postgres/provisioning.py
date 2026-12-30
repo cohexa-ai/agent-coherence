@@ -20,8 +20,9 @@ checkpoint writes, the transfer-record functions, ``register_artifact``,
 ``record_foreign_write`` and ``clear_detection_edges``, and the effect-record
 functions ``effect_read``, ``effect_basis_view``, ``effect_begin_apply`` and
 ``effect_settle_apply``, the coordinator epoch's ``start_epoch``,
-``current_epoch`` and ``advance_epoch``, and ``acquire_write``, which checks
-and gives a write grant in one call), the commit decision
+``current_epoch`` and ``advance_epoch``, and ``acquire_write`` and
+``commit_held``, a write grant and the commit under it in one call each), the
+commit decision
 ``decide_commit_cas`` that ``commit_cas`` calls, and their privileges.
 This module only emits text, as
 :func:`ccs.adapters.coherent_row.provisioning_sql` does: it imports no
@@ -385,6 +386,7 @@ from ccs.coordinator.postgres._vocab import (
     _CLEAR_EDGES_ARG_TYPES,
     _CLEAR_TRANSIENT_ARG_TYPES,
     _COMMIT_ALL_ARG_TYPES,
+    _COMMIT_HELD_ARG_TYPES,
     _CREATE_CHECKPOINT_ARG_TYPES,
     _CURRENT_EPOCH_ARG_TYPES,
     _EFFECT_BASIS_ARG_TYPES,
@@ -611,6 +613,7 @@ def _signatures(sch: str) -> list[str]:
         f"{sch}.current_epoch({_CURRENT_EPOCH_ARG_TYPES})",
         f"{sch}.advance_epoch({_ADVANCE_EPOCH_ARG_TYPES})",
         f"{sch}.acquire_write({_ACQUIRE_WRITE_ARG_TYPES})",
+        f"{sch}.commit_held({_COMMIT_HELD_ARG_TYPES})",
         _SCHEMA_VERSION_SIG.format(sch=sch),
     ]
 

@@ -59,14 +59,6 @@ _THROUGHPUT = ThroughputBudget(
 
 _EXEMPTIONS = (
     Exemption(
-        "a commit under a write grant, as one step",
-        "It is several calls: one writes the new version, others end the readers' copies, and the last marks its "
-        "writer. The first refuses a writer whose claim is out of date or whose row is INVALID, admits one left "
-        "with a read copy or with no row, and compares no version. If a later call is refused or its answer is "
-        "lost, the version has moved. The coordinator tells its clients that the write may have landed; the "
-        "registry's own error speaks only for the call that failed.",
-    ),
-    Exemption(
         "session leases",
         "When a session was last heard from is kept in the coordinator's memory. The store keeps its owner, its "
         "start and its pins.",
@@ -74,8 +66,8 @@ _EXEMPTIONS = (
     Exemption(
         "more than one coordinator on a tenant",
         "Not supported. Each call is decided in the store, and what a coordinator does in several calls is not. "
-        "A write grant is one call. A read that takes a grant, a commit under a write grant and a release are "
-        "several, and so is a commit's check that its writer has not handed the file off.",
+        "A write grant is one call, and so is a commit under it. A read that takes a grant and a release are "
+        "several, and so is a compare-and-swap commit's check that its writer has not handed the file off.",
     ),
     Exemption(
         "another server version",

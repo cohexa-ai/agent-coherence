@@ -26,6 +26,7 @@ from ccs.coordinator.postgres._vocab import (
 from ccs.coordinator.postgres._wire import _key, _require_int, _unknown_outcome
 from ccs.coordinator.registry_protocol import (
     CLAIM_CAPTURE_TRIGGERS,
+    COMMIT_TRIGGER,
     EPOCH_BUMP_TRIGGERS,
     SWEEP_RECLAIM_TRIGGERS,
     BasisCasResult,
@@ -127,15 +128,12 @@ def _cas_result(artifact_id: UUID, row: tuple[Any, ...], content_hash: str) -> C
     raise _unknown_outcome(outcome)
 
 
-_COMMIT_TRIGGER = "commit"
-
-
 @dataclass(frozen=True)
 class _TransitionFlags:
     """What a transition's trigger means, decided here from the shipped
     trigger sets and passed with each call, so the store keeps no copy of
-    them. A sweep and a write grant are the exceptions: each is decided in the
-    store, which holds what its own triggers mean
+    them. A sweep, a write grant and the commit under one are the exceptions:
+    each is decided in the store, which holds what its own triggers mean
     (``_vocab._sweep_trigger_rows``, ``_ddl_writes``)."""
 
     bumps_epoch: bool
@@ -149,7 +147,7 @@ class _TransitionFlags:
             bumps_epoch=trigger in EPOCH_BUMP_TRIGGERS,
             reclaims=trigger in SWEEP_RECLAIM_TRIGGERS,
             captures_claim=trigger in CLAIM_CAPTURE_TRIGGERS,
-            promotes_commit=trigger == _COMMIT_TRIGGER,
+            promotes_commit=trigger == COMMIT_TRIGGER,
         )
 
 
@@ -161,13 +159,25 @@ def _transition_refusal(artifact_id: UUID, agent_id: UUID, row: tuple[Any, ...])
     if outcome == OUTCOME_OTHER_HOLDER:
         return OtherHolder(artifact_id, UUID(hex=holder) if holder else None)
     if outcome == OUTCOME_NOT_HELD:
-        # Only a commit's promotion is refused this way, and the coordinator
-        # promotes after its persist landed: "nothing landed" would be false.
+        # Only a commit's promotion is refused this way, and a caller that
+        # commits in several calls promotes after its persist landed: "nothing
+        # landed" would be false.
         return CommitUnconfirmed(
             f"{COMMIT_UNCONFIRMED_REASON} agent={agent_id} artifact={artifact_id} "
             "(the write grant changed before the promotion)"
         )
     return _unknown_outcome(outcome)
+
+
+def _stale_read_generation(artifact_id: UUID, agent_id: UUID | None, pair: tuple[int, int]) -> StaleReadGeneration:
+    """The fence's refusal of a commit, with the pair the store compared."""
+    captured, owner = pair
+    return StaleReadGeneration(
+        f"{STALE_READ_GENERATION_REASON} agent={agent_id} artifact={artifact_id} "
+        f"read_gen={captured} owner_gen={owner}",
+        captured_generation=captured,
+        owner_generation=owner,
+    )
 
 
 def _persist_refusal(artifact_id: UUID, agent_id: UUID | None, row: tuple[Any, ...]) -> Exception | None:
@@ -176,12 +186,7 @@ def _persist_refusal(artifact_id: UUID, agent_id: UUID | None, row: tuple[Any, .
     if outcome == OUTCOME_WIN:
         return None
     if outcome == OUTCOME_STALE_READ_GENERATION:
-        return StaleReadGeneration(
-            f"{STALE_READ_GENERATION_REASON} agent={agent_id} artifact={artifact_id} "
-            f"read_gen={captured} owner_gen={owner}",
-            captured_generation=captured,
-            owner_generation=owner,
-        )
+        return _stale_read_generation(artifact_id, agent_id, (captured, owner))
     if outcome == OUTCOME_NOT_HELD:
         return CommitNotAllowed(
             f"commit_not_allowed agent={agent_id} artifact={artifact_id} (write grant revoked)",

@@ -45,6 +45,8 @@ from ccs.coordinator.registry import ArtifactRegistry
 from ccs.coordinator.registry_protocol import (
     CoordinatorEpochStore,
     ForeignWriteDetection,
+    HeldCommitRequest,
+    HeldCommitStore,
     LivenessSweepStore,
     RegistryBase,
     SqliteExtended,
@@ -58,11 +60,13 @@ from ccs.core.exceptions import (
     CasIndeterminate,
     CasRetryable,
     CoherenceError,
+    CommitNotAllowed,
     ForgetRefused,
     GiverFenced,
     OtherHolder,
     RegistryLockTimeout,
     RetentionNotDeclared,
+    StaleReadGeneration,
     WatchdogAbandoned,
 )
 from ccs.core.states import MESIState, TransientState
@@ -844,6 +848,7 @@ def test_the_mutation_scan_sees_a_direct_write(source: str) -> None:
         | {name for name in dir(LivenessSweepStore) if not name.startswith("_")}
         | {name for name in dir(CoordinatorEpochStore) if not name.startswith("_")}
         | {name for name in dir(WriteAcquireStore) if not name.startswith("_")}
+        | {name for name in dir(HeldCommitStore) if not name.startswith("_")}
     ),
 )
 def test_hosted_members_take_the_registry_lock(member: str) -> None:
@@ -964,6 +969,126 @@ def test_the_stores_write_moves_agents_with_the_flags_the_binding_would_send() -
     meant = tuple(str(flag).lower() for flag in (flags.bumps_epoch, flags.reclaims, flags.captures_claim))
     assert moves == [("INVALID", *meant), ("EXCLUSIVE", *meant)] and flags.promotes_commit is False
     assert ddl.index("UPDATE anchor ") < ddl.index("SELECT a.version") < ddl.index("set_agent_transient(")
+
+
+# --- the commit under it -------------------------------------------------------------
+
+
+def _commit_row(outcome: str, **fields: object) -> tuple:
+    """One row of the store's answer to a commit under a write grant."""
+    names = ("captured_generation", "owner_gen", "successor", "version_at_transfer", "held_state",
+             "reclaim_trigger", "reclaim_tick", "ended_agents", "ended_states")
+    return (outcome, *(fields.pop(name, None) for name in names), *fields)
+
+
+def _held_commit(artifact: UUID, agent: UUID, **fields: Any) -> HeldCommitRequest:
+    asked = {"identity": agent, "expected_version": 3, "content_hash": "h4", **fields}
+    return HeldCommitRequest(artifact_id=artifact, agent_id=agent, **asked)
+
+
+def test_a_commit_under_a_grant_is_one_call_whose_row_names_what_it_ended(monkeypatch: pytest.MonkeyPatch) -> None:
+    artifact, agent, identity, reader = (uuid4() for _ in range(4))
+    row = _commit_row("win", captured_generation=1, owner_gen=1, ended_agents=[reader.hex], ended_states=["SHARED"])
+    reg, sent = _asking(row, monkeypatch)
+
+    assert reg.commit_held(_held_commit(artifact, agent, identity=identity, size_tokens=9)) == (
+        (reader, MESIState.SHARED),
+    )
+    reg.commit_held(_held_commit(artifact, agent))
+
+    (statement, about, params), (_, _, second) = sent
+    assert "{sch}.commit_held(" in statement and about == artifact
+    *asked, token = params
+    assert asked == [artifact.hex, agent.hex, identity.hex, 3, "h4", 9]
+    assert statement.count("%s") == 1 + len(params)
+    assert UUID(hex=token).hex == token and second[-1] != token
+
+
+@pytest.mark.parametrize("value", ["3", True])
+@pytest.mark.parametrize("field", ["expected_version", "size_tokens", "issued_at_tick"])
+def test_a_commit_under_a_grant_refuses_a_number_that_is_none_before_it_is_sent(
+    monkeypatch: pytest.MonkeyPatch, field: str, value: object
+) -> None:
+    reg, sent = _asking(_commit_row("win", ended_agents=[], ended_states=[]), monkeypatch)
+    with pytest.raises(ValueError, match=f"^{field} must be an int"):
+        reg.commit_held(_held_commit(uuid4(), uuid4(), **{field: value}))
+    assert sent == []
+
+
+def test_a_refused_commit_under_a_grant_names_what_refused_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    artifact, agent, successor = uuid4(), uuid4(), uuid4()
+
+    def refused(outcome: str, **fields: object) -> Exception:
+        reg, _ = _asking(_commit_row(outcome, **fields), monkeypatch)
+        with pytest.raises(CoherenceError) as raised:
+            reg.commit_held(_held_commit(artifact, agent))
+        return raised.value
+
+    fenced = refused("handed_off", owner_gen=1, successor=successor.hex, version_at_transfer=3)
+    assert isinstance(fenced, GiverFenced)
+    assert (fenced.artifact_id, fenced.successor, fenced.version_at_transfer) == (artifact, successor, 3)
+
+    behind = refused("stale_read_generation", captured_generation=1, owner_gen=2, held_state="EXCLUSIVE")
+    assert isinstance(behind, StaleReadGeneration)
+    assert (behind.captured_generation, behind.owner_generation) == (1, 2)
+
+    moved = refused("version_mismatch", captured_generation=1, owner_gen=1, held_state="EXCLUSIVE")
+    assert isinstance(moved, CasRetryable) and (moved.artifact_id, moved.cause) == (artifact, "commit_version_moved")
+
+
+@pytest.mark.parametrize(
+    ("row", "told"),
+    [
+        ({"owner_gen": 2}, "state=None"),
+        ({"captured_generation": 1, "owner_gen": 2, "held_state": "INVALID"}, "state=MESIState.INVALID"),
+        (
+            {"captured_generation": 1, "owner_gen": 2, "held_state": "SHARED",
+             "reclaim_trigger": "reclaim_heartbeat", "reclaim_tick": 77},
+            "state=MESIState.SHARED reclaimed_by=reclaim_heartbeat at_tick=77",
+        ),
+    ],
+    ids=["no-row", "ended", "reclaimed-then-read"],
+)
+def test_a_commit_without_the_grant_is_told_the_state_and_the_reclaim(
+    monkeypatch: pytest.MonkeyPatch, row: dict[str, object], told: str
+) -> None:
+    artifact, agent = uuid4(), uuid4()
+    reg, _ = _asking(_commit_row("not_held", **row), monkeypatch)
+    with pytest.raises(CommitNotAllowed) as refused:
+        reg.commit_held(_held_commit(artifact, agent))
+    assert str(refused.value) == f"commit_not_allowed agent={agent} artifact={artifact} {told}"
+    pair = (1, 2) if "captured_generation" in row else (None, None)
+    assert (refused.value.captured_generation, refused.value.owner_generation) == pair
+
+
+def test_a_commit_answer_this_registry_does_not_know_is_neither_landed_nor_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reg, _ = _asking(_commit_row("perhaps"), monkeypatch)
+    with pytest.raises(pg_registry.PostgresBindingError, match="perhaps") as raised:
+        reg.commit_held(_held_commit(uuid4(), uuid4()))
+    assert not isinstance(raised.value, CoherenceError)
+
+
+def test_a_commit_under_a_grant_whose_answer_was_lost_is_reported_as_unknown() -> None:
+    reg = _bound_registry(_RecordingDriver(row=_bind_row()))
+    reg._conn = _DroppingConnection()  # noqa: SLF001
+    with pytest.raises(CasIndeterminate):
+        reg.commit_held(_held_commit(uuid4(), uuid4()))
+
+
+def test_the_stores_commit_moves_agents_with_the_flags_the_binding_would_send() -> None:
+    """The promotion's own check is not asked for: the function has made it
+    under the same anchor, before it wrote the version."""
+    from tests.coordinator.test_postgres_provisioning import _function_ddl  # noqa: PLC0415
+
+    ddl = _function_ddl(provisioning.render_provisioning_sql(_SCHEMA, provisioning._PROVISIONING_ROLE), "commit_held")
+    flags = pg_registry._TransitionFlags.for_trigger("commit")
+    moves = re.findall(r"set_agent_state\(p_tenant_id, p_artifact_id, \w+, '(\w+)', 'commit', 0, (\w+), (\w+), (\w+)\)", ddl)
+    meant = tuple(str(flag).lower() for flag in (flags.bumps_epoch, flags.reclaims, flags.captures_claim))
+    assert moves == [("INVALID", *meant), ("MODIFIED", *meant)]
+    steps = ("UPDATE anchor ", "SELECT a.name", "'not_held'", "PERFORM set_artifact_and_content(", "'INVALID', 'commit'", "'MODIFIED', 'commit'")
+    assert sorted(steps, key=ddl.index) == list(steps)
 
 
 class _FailingConnection:
@@ -3052,6 +3177,26 @@ def test_a_write_grant_neither_sees_nor_ends_what_another_tenant_holds(store) ->
 
     assert (reg.get_state_map(artifact), reg.get_transient_map(artifact)) == ({writer: MESIState.EXCLUSIVE}, {})
     assert reg.get_transfer_record(artifact) is None
+    with store.owner() as conn, conn.cursor() as cur:
+        assert _tenant_rows(cur, _OTHER_TENANT) == before
+
+
+@pytest.mark.real_substrate
+def test_a_commit_under_a_grant_neither_sees_nor_ends_what_another_tenant_holds(store) -> None:
+    """The committer is the giver of the other tenant's live handoff, and that
+    tenant's writer holds the same artifact there."""
+    writer, reader = uuid4(), uuid4()
+    artifact = _busy_elsewhere(store, writer)
+    with store.owner() as conn, conn.cursor() as cur:
+        before = _tenant_rows(cur, _OTHER_TENANT)
+
+    reg = store.registry()
+    reg.set_agent_state(artifact, writer, MESIState.EXCLUSIVE, trigger="write")
+    reg.set_agent_state(artifact, reader, MESIState.SHARED, trigger="fetch")
+    assert reg.commit_held(_held_commit(artifact, writer, expected_version=1)) == ((reader, MESIState.SHARED),)
+
+    assert (reg.get_artifact(artifact).version, reg.get_artifact(artifact).content_hash) == (2, "h4")
+    assert reg.get_state_map(artifact) == {writer: MESIState.MODIFIED, reader: MESIState.INVALID}
     with store.owner() as conn, conn.cursor() as cur:
         assert _tenant_rows(cur, _OTHER_TENANT) == before
 

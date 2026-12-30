@@ -158,6 +158,18 @@ gives each command.
   attribute `one_step_operations`, and need not. One that names it and does not
   have it, or whose attribute cannot be read, has every request to take a file
   for writing refused with `StoreStepUnavailable` (new in `ccs.core.exceptions`).
+- **On Postgres, a commit under a write grant is one call to the store.** This is
+  the commit a file edit makes. The coordinator sent several: the new version,
+  then two for each reader's copy, then the writer's own state. The store now does
+  all of it in one transaction, so a commit that fails partway records nothing,
+  and none ends a copy or a write grant taken after its version landed. The order
+  of the refusals and what each one says are unchanged. One is new: when the file
+  moved to another version after the coordinator read it and the writer still
+  holds the grant, the commit is refused with `CasRetryable`, cause
+  `commit_version_moved`, and nothing is recorded. The writer's next commit needs
+  no new read. On SQLite nothing changes. A registry of your own may offer the
+  same as the `HeldCommitStore` capability, by naming `commit_held` in
+  `one_step_operations`, and need not.
 - **The backend contract names two constructions that look like the one atomic
   step and are not:** one `UPDATE` guarded by the version, and a merge. They are
   in `R9_ATOMIC_BOUNDARY.anti_patterns`. It also says that a Tier 1 backend

@@ -203,6 +203,7 @@ _START_EPOCH_ARG_TYPES = "text"
 _CURRENT_EPOCH_ARG_TYPES = "text"
 _ADVANCE_EPOCH_ARG_TYPES = "text, text"
 _ACQUIRE_WRITE_ARG_TYPES = "text, text, text, text, boolean, double precision"
+_COMMIT_HELD_ARG_TYPES = "text, text, text, text, bigint, text, bigint, text"
 _SCHEMA_VERSION_SIG = "{sch}." + SCHEMA_VERSION_FUNCTION + "()"
 
 

@@ -86,6 +86,7 @@ _REGISTRY_PROTOCOLS = (
         "LivenessSweepStore",
         "CoordinatorEpochStore",
         "WriteAcquireStore",
+        "HeldCommitStore",
     ),
 )
 _WRITE_EVIDENCE_ATTRIBUTES = frozenset({"_guard_writable", "_durable_txn"})

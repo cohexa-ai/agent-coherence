@@ -16,14 +16,16 @@ and only then does the transaction commit. A contender that returns while the
 lock is held refutes the test, and one never seen waiting cannot tell; both
 fail.
 
-:func:`weaken` removes one leg of the shipped commit decision from a store.
-The shipped binding runs on it unchanged, so a test can show that the leg, and
-not something else, refuses a write.
+:func:`weaken` removes one leg of the shipped commit decision from a store, and
+:func:`weaken_held_commit` one check of the commit under a write grant. The
+shipped binding runs on it unchanged, so a test can show that the leg, and not
+something else, refuses a write.
 """
 
 from __future__ import annotations
 
 import os
+import re
 import time
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -89,10 +91,13 @@ def shipped_decision(schema: str) -> str:
 def decision_without(leg: str, schema: str) -> str:
     """The shipped decision with ``leg`` removed and nothing else changed,
     replacing the one in the schema."""
-    shipped = shipped_decision(schema)
+    return _without(leg, shipped_decision(schema))
+
+
+def _without(leg: str, shipped: str) -> str:
     found = shipped.count(leg)
     if found != 1:
-        raise ValueError(f"the leg is in the shipped decision {found} times, not once")
+        raise ValueError(f"the leg is in the shipped function {found} times, not once")
     return shipped.replace(leg, "").replace("CREATE FUNCTION", "CREATE OR REPLACE FUNCTION", 1)
 
 
@@ -225,6 +230,16 @@ def weaken(store: RaceStore, leg: str) -> None:
         conn.execute(decision_without(leg, store.roles.schema))
 
 
+def weaken_held_commit(store: RaceStore, refusal: str) -> None:
+    """Remove from the store's commit under a write grant the one check that
+    answers ``refusal``."""
+    shipped = shipped_function("commit_held", store.roles.schema)
+    check = rf"    IF [^;]* THEN\n        outcome := '{refusal}'; RETURN;\n    END IF;\n"
+    (found,) = re.findall(check, shipped)
+    with store.owner() as conn:
+        conn.execute(_without(found, shipped))
+
+
 # --- contenders ------------------------------------------------------------------------
 
 
@@ -318,6 +333,14 @@ def anchor_of(store: RaceStore, artifact: UUID) -> Hold:
     """The artifact's anchor row, which every write to the artifact takes first."""
     return Hold(
         f"SELECT 1 FROM {store.roles.schema}.anchor WHERE tenant_id = %s AND artifact_id = %s FOR UPDATE",
+        (TENANT, artifact.hex),
+    )
+
+
+def version_row_of(store: RaceStore, artifact: UUID) -> Hold:
+    """The artifact's own row, which a commit writes when it writes its version."""
+    return Hold(
+        f"SELECT 1 FROM {store.roles.schema}.artifacts WHERE tenant_id = %s AND artifact_id = %s FOR UPDATE",
         (TENANT, artifact.hex),
     )
 

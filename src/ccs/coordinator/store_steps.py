@@ -18,13 +18,19 @@ from __future__ import annotations
 
 from ccs.core.exceptions import StoreStepUnavailable
 
-from .registry_protocol import WriteAcquireStore
+from .registry_protocol import HeldCommitStore, WriteAcquireStore
 
 
 def write_acquire_store(registry: object) -> WriteAcquireStore | None:
     """The registry as a store that takes a write in one call, or ``None``
     when it declares no such call."""
     return registry if _takes(registry, "acquire_write") else None
+
+
+def held_commit_store(registry: object) -> HeldCommitStore | None:
+    """The registry as a store that takes a commit under a write grant in one
+    call, or ``None`` when it declares no such call."""
+    return registry if _takes(registry, "commit_held") else None
 
 
 def _takes(registry: object, operation: str) -> bool:

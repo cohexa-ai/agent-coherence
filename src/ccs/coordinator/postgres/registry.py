@@ -102,26 +102,13 @@ generation WINS. Only a PRESENT and superseded read-generation is REJECTED. A
 reclaim-zombie is never absent, so admit-on-absent removes no coverage.
 
 Across hosts, each call is atomic, not each sequence of calls. The
-coordinator's own multi-call paths (fetch, invalidate, release, and the
-not-held refusal's generation pair) were atomic only because one process
-held its registry lock across them. ``abort_guard`` still takes this
-registry's in-process lock, with its deadline and abort semantics, but a
-writer on another host does not wait for it. The store keeps the single
-writer and refuses a stale persist; what remains is reported, not silently
-lost:
+coordinator's own multi-call paths (fetch, invalidate and release) were atomic
+only because one process held its registry lock across them. ``abort_guard``
+still takes this registry's in-process lock, with its deadline and abort
+semantics, but a writer in another process does not wait for it. The store
+keeps the single writer and refuses a stale commit; what remains is reported,
+not silently lost:
 
-- A persist can land and a later call in the same commit (the peer
-  invalidation, or the committer's promotion) then fail on a timeout or a
-  lost connection; the version has moved and the error describes only the
-  call that raised it.
-- A peer on another host can revoke or downgrade the committer's grant
-  between its persist and its promotion. The store then refuses the
-  promotion, and since the coordinator persists before it promotes, the
-  refusal raises :class:`~ccs.core.exceptions.CommitUnconfirmed`: the write
-  may have landed, so the caller re-reads.
-- A commit the store refuses after the coordinator marked the committer's
-  transient (the persist's write-grant refusal, or a refused promotion)
-  leaves that transient for the transient sweep to clear.
 - A read that takes a grant (``CoordinatorService.fetch``) looks at the
   holders and then grants in later calls. When one of those is refused with
   ``OtherHolder``, the reader's own transient is left for the transient sweep
@@ -133,6 +120,11 @@ lost:
   one and the caller is told its write landed. No status write is conditioned
   on the record read.
 
+The coordinator does not commit by the persist and the promotion here. A caller
+that does can have its persist land and a later call fail, or be refused once
+another writer has taken the grant. The version has then moved, and the refused
+promotion raises :class:`~ccs.core.exceptions.CommitUnconfirmed`.
+
 A write grant is one call. ``one_step_operations`` names ``acquire_write``, so
 the coordinator sends a write whole, and the store does the rest in one
 transaction under the artifact's anchor. It refuses the giver of a handoff that
@@ -143,6 +135,17 @@ anchor's count, and a call that fails leaves nothing at all, unless its answer
 was lost: then the grant may stand. What it does not see is a commit that was
 recorded through another process and whose bytes are not on disk yet: that mark
 is in the memory of the process that recorded the commit.
+
+A commit under a write grant is one call too. ``one_step_operations`` names
+``commit_held``. Under the artifact's anchor the store refuses the giver of a
+live handoff, an agent that does not hold the artifact for writing, one whose
+claim is out of date, and a commit whose coordinator read another version than
+the one there is. Else it writes the version, ends every other agent's copy and
+marks the writer MODIFIED. So a commit that fails partway leaves nothing behind,
+and one that landed ends no copy and no grant taken after it. The last of those
+refusals is :class:`~ccs.core.exceptions.CasRetryable` with the cause
+``commit_version_moved``: the grant stands, and nothing retries for the caller.
+A lost answer leaves the whole commit in doubt, never a part of it.
 
 Registration. Registering, resolving and removing an artifact each take a
 lock on its name in the store, so two coordinators resolving one new name get
@@ -456,7 +459,7 @@ class PostgresArtifactRegistry(
     liveness_record = BACKEND_SOURCED_LIVENESS
     # The coordinator's sequences this store takes in one call, each a method of
     # that name; the service runs the others itself (ccs.coordinator.store_steps).
-    one_step_operations = frozenset({"acquire_write"})
+    one_step_operations = frozenset({"acquire_write", "commit_held"})
     # What this binding declares at its tier. A plain class attribute, so it is
     # read without a store.
     tier_record = POSTGRES_TIER_RECORD

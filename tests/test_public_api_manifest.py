@@ -308,6 +308,9 @@ _PROTOCOL = """\
     class WriteAcquireStore(Protocol):
         def _private_member(self): ...
 
+    class HeldCommitStore(Protocol):
+        def _private_member(self): ...
+
     class Unrelated(Protocol):
         def not_a_registry_member(self): ...
     """

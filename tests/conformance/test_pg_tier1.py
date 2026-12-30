@@ -5,10 +5,11 @@
 
 In a race every contender is a process with its own registry, bound as the
 coordinator's own role, and the server shows all of them waiting before any may
-go on. Three groups differ. The timeout tests and the tests of one write
-grant, whole or not at all, make their calls in this process. The tests that
-put one coordinator's step inside another's run each in a process of its own
-and order the steps with a barrier.
+go on. Three groups differ. The timeout tests, the tests of one write grant or
+one commit, whole or not at all, and the tests that queue one call behind
+another make their calls in this process. The tests that put one coordinator's
+step inside another's run each in a process of its own and order the steps with
+a barrier.
 
 The scenarios both registries share run in ``tests/coordinator/test_registry_parity.py``;
 there the two writers of a race are threads of one process, each with a
@@ -20,15 +21,19 @@ The tests need ``CCS_TEST_PG_DSN`` and the ``coherent-row`` extra.
 from __future__ import annotations
 
 import os
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from dataclasses import dataclass, replace
+from functools import partial
+from types import SimpleNamespace
 from typing import Any, NamedTuple
 from uuid import UUID, uuid4
 
 import pytest
 
 from ccs.coordinator.postgres.registry import PostgresArtifactRegistry
+from ccs.coordinator.registry_protocol import HeldCommitRequest
 from ccs.coordinator.service import CoordinatorService
 from ccs.core.exceptions import (
     CasRetryable,
@@ -37,6 +42,7 @@ from ccs.core.exceptions import (
     CommitUnconfirmed,
     GiverFenced,
     OtherHolder,
+    StaleReadGeneration,
 )
 from ccs.core.states import MESIState
 from ccs.core.types import Artifact, ConflictDetail
@@ -193,9 +199,10 @@ def test_a_commit_cancelled_after_it_wrote_the_anchor_takes_that_write_back(stor
 
 # --- a call that waited behind the write that preempted its writer -------------------------
 #
-# A commit under a write grant is several calls. The persist writes the new
-# version, and the promotion, a later one, marks its writer MODIFIED. Once another
-# writer has taken the grant, the store refuses whichever has not been made.
+# A coordinator that commits in several calls sends the persist, which writes the
+# new version, and later the promotion, which marks its writer MODIFIED. The
+# shipped one sends neither: its commit is one call. The store still has both, and
+# once another writer has taken the grant it refuses whichever has not been made.
 
 
 def _refusal(call: Callable[[], object]) -> type[Exception] | None:
@@ -278,12 +285,12 @@ def test_a_call_that_waited_for_a_preemption_is_judged_after_it(store: races.Rac
 
 # --- two coordinators on one tenant -----------------------------------------------------
 #
-# More than one coordinator per tenant is not supported. These tests record two
+# More than one coordinator per tenant is not supported. These tests record three
 # cases that the store decides however many there are: which writer gets a free
-# file, and what a giver may write once its handoff has landed. The store checks
-# and grants in one call, so nothing lands in between. Each case has a control
-# in which the coordinator checks in one call and grants in a later one, as it
-# does on the registries whose own lock spans both.
+# file, what a giver may write once its handoff has landed, and what a commit may
+# end. The store takes a write, and a commit under it, in one call each, so
+# nothing lands in between. Each case has a control in which the coordinator makes
+# several calls, as it does on the registries whose own lock spans them.
 
 
 class _AsksInSteps(PostgresArtifactRegistry):
@@ -316,13 +323,46 @@ class _Write:
 
 
 @dataclass(frozen=True)
-class _LateWrite(_Write):
-    """A write whose first call to ``held`` is sent only once the other
-    coordinator's whole step has landed."""
+class _WriteAndCommit:
+    """One coordinator, asked for a write and then for the commit under it."""
 
-    held: str = "acquire_write"
+    artifact: UUID
+    agent: UUID
 
-    def __call__(self, ctx: Any, registry: PostgresArtifactRegistry) -> UUID | type[CoherenceError] | None:
+    def __call__(self, _ctx: Any, registry: PostgresArtifactRegistry) -> None:
+        _write_and_commit(CoordinatorService(registry), self.artifact, self.agent)
+
+
+@dataclass(frozen=True)
+class _HeldCommit:
+    """One coordinator, asked to commit under the agent's write grant. Answers
+    the version it landed, a retry's cause, or the type of any other refusal."""
+
+    artifact: UUID
+    agent: UUID
+    content_hash: str = "new"
+
+    def __call__(self, _ctx: Any, registry: PostgresArtifactRegistry) -> int | str | type[CoherenceError]:
+        try:
+            landed, _ = CoordinatorService(registry).commit(
+                agent_id=self.agent, artifact_id=self.artifact, content="", content_hash=self.content_hash
+            )
+        except CasRetryable as refused:
+            return refused.cause
+        except CoherenceError as refused:
+            return type(refused)
+        return landed.version
+
+
+@dataclass(frozen=True)
+class _SentLate:
+    """``call``, whose first use of the registry's ``held`` is sent only once
+    the other coordinator's whole step has landed."""
+
+    call: Callable[[Any, PostgresArtifactRegistry], Any]
+    held: str
+
+    def __call__(self, ctx: Any, registry: PostgresArtifactRegistry) -> Any:
         send = getattr(registry, self.held)
 
         def wait_then_send(*args: Any, **kwargs: Any) -> Any:
@@ -332,12 +372,12 @@ class _LateWrite(_Write):
             return send(*args, **kwargs)
 
         setattr(registry, self.held, wait_then_send)
-        return super().__call__(ctx, registry)
+        return self.call(ctx, registry)
 
 
 @dataclass(frozen=True)
 class _Meanwhile:
-    """The other coordinator, whose ``step`` runs while a late write waits."""
+    """The other coordinator, whose ``step`` runs while a late call waits."""
 
     step: Callable[[Any, PostgresArtifactRegistry], Any]
 
@@ -363,8 +403,8 @@ class _HandOff:
         assert outcome.transferred, outcome
 
 
-def _across(store: races.RaceStore, late: _LateWrite, step: Callable[..., Any]) -> tuple[Any, Any]:
-    """What the late write and the step that landed in front of it answered."""
+def _across(store: races.RaceStore, late: _SentLate, step: Callable[..., Any]) -> tuple[Any, Any]:
+    """What the late call and the step that landed in front of it answered."""
     late_answer, step_answer = races.run([
         ContenderSpec(races.contend, (store.opener(), call)) for call in (late, _Meanwhile(step))
     ])
@@ -388,7 +428,8 @@ def test_two_coordinators_asked_at_once_give_a_free_file_to_one_writer(store: ra
 def test_a_write_that_arrives_after_another_coordinators_is_refused_naming_its_writer(store: races.RaceStore) -> None:
     artifact, late, first = store.seed(), uuid4(), uuid4()
 
-    assert _across(store, _LateWrite(artifact, late), _Write(artifact, first)) == (first, None)
+    write = _SentLate(_Write(artifact, late), held="acquire_write")
+    assert _across(store, write, _Write(artifact, first)) == (first, None)
 
     assert store.rows(artifact).states == {first: "EXCLUSIVE"}
     with store.registry() as registry:
@@ -403,9 +444,9 @@ def test_a_holder_check_in_a_call_of_its_own_admits_both_writers(store: races.Ra
     artifact, late, first = store.seed(), uuid4(), uuid4()
     in_steps = replace(store, binding=_AsksInSteps)
 
-    answers = _across(in_steps, _LateWrite(artifact, late, held="set_agent_transient"), _Write(artifact, first))
+    write = _SentLate(_Write(artifact, late), held="set_agent_transient")
+    assert _across(in_steps, write, _Write(artifact, first)) == (None, None)
 
-    assert answers == (None, None)
     assert store.rows(artifact).states == {late: "EXCLUSIVE", first: "INVALID"}
 
 
@@ -421,7 +462,7 @@ def test_a_giver_is_refused_when_its_handoff_landed_through_another_coordinator(
     giver, successor = uuid4(), uuid4()
     artifact = store.seed(MESIState.EXCLUSIVE, [giver])
 
-    late = _LateWrite(artifact, giver, if_unheld=False)
+    late = _SentLate(_Write(artifact, giver, if_unheld=False), held="acquire_write")
     assert _across(store, late, _HandOff(artifact, giver, successor)) == (GiverFenced, None)
 
     assert (store.rows(artifact).states, _handoff_label(store, artifact)) == ({giver: "INVALID"}, ("pending", None))
@@ -440,7 +481,7 @@ def test_a_giver_check_in_a_call_of_its_own_admits_the_giver_after_its_handoff(s
     artifact = store.seed(MESIState.EXCLUSIVE, [giver])
     in_steps = replace(store, binding=_AsksInSteps)
 
-    late = _LateWrite(artifact, giver, if_unheld=False, held="set_agent_transient")
+    late = _SentLate(_Write(artifact, giver, if_unheld=False), held="set_agent_transient")
     assert _across(in_steps, late, _HandOff(artifact, giver, successor)) == (None, None)
 
     assert store.rows(artifact).states == {giver: "EXCLUSIVE"}
@@ -449,6 +490,167 @@ def test_a_giver_check_in_a_call_of_its_own_admits_the_giver_after_its_handoff(s
         for agent, refusal in ((giver, GiverFenced), (successor, CommitNotAllowed)):
             assert _refusal(lambda who=agent: service.commit(agent_id=who, artifact_id=artifact, content="x")) is refusal
     assert store.rows(artifact).version == 1
+
+
+@dataclass(frozen=True)
+class _Read:
+    """The other coordinator, which reads the artifact for ``agent``."""
+
+    artifact: UUID
+    agent: UUID
+
+    def __call__(self, _ctx: Any, registry: PostgresArtifactRegistry) -> int:
+        with registry.abort_guard():
+            registry.set_agent_state(self.artifact, self.agent, MESIState.SHARED, trigger="fetch")
+            return registry.get_artifact(self.artifact).version
+
+
+def _a_write_with_a_reader(store: races.RaceStore) -> tuple[UUID, UUID, UUID]:
+    """An artifact, the agent that holds it for writing, and one admitted to
+    read version 1 while that write is in flight."""
+    writer, reader = uuid4(), uuid4()
+    artifact = store.seed(MESIState.EXCLUSIVE, [writer])
+    with store.registry() as registry:
+        registry.set_agent_state(artifact, reader, MESIState.SHARED, trigger="fetch")
+    return artifact, writer, reader
+
+
+_AT_ONCE = SimpleNamespace(delay=lambda: None)
+
+
+def _in_turn(store: races.RaceStore, lock: races.Hold, calls: Sequence[Callable[..., Any]]) -> list[Any]:
+    """What each call answered. The calls go to coordinators of their own, each
+    sent once the one before it waits, and the first waits for ``lock``."""
+    names = [f"turn{place}_{uuid4().hex[:12]}" for place in range(len(calls))]
+    with ExitStack() as opened, ThreadPoolExecutor(len(calls)) as pool, store.owner(autocommit=False) as holder:
+        registries = [opened.enter_context(store.registry(name)) for name in names]
+        holder.execute(*lock)
+        sent = []
+        for place, (call, registry) in enumerate(zip(calls, registries, strict=True), start=1):
+            sent.append(pool.submit(call, _AT_ONCE, registry))
+            races.require_waiting_behind(store, holder, names[:place], sent[-1])
+        holder.commit()
+        return [answer.result() for answer in sent]
+
+
+# What another coordinator does while a commit is on its way: the step, what it
+# answers, and the state it leaves its own agent.
+_OTHERS_STEPS = {
+    "write": (partial(_Write, if_unheld=False), None, "EXCLUSIVE"),
+    "read": (_Read, 2, "SHARED"),
+}
+
+# Where the commit waits when that step arrives: to end the reader, or to mark its
+# writer. At each, a commit in several calls would let the step land in between.
+_ARRIVES_AT = {"write": "reader", "read": "writer"}
+
+
+@pytest.mark.parametrize("step", _OTHERS_STEPS)
+def test_a_step_that_arrives_during_a_commit_waits_for_all_of_it(store: races.RaceStore, step: str) -> None:
+    """The commit has written its version and waits for a row it has yet to
+    change when the other step arrives. The step is made only after the whole
+    commit, so what it took is still there at the end."""
+    artifact, writer, reader = _a_write_with_a_reader(store)
+    call, answer, state = _OTHERS_STEPS[step]
+    other = uuid4()
+
+    row = races.agent_row_of(store, artifact, reader if _ARRIVES_AT[step] == "reader" else writer)
+    assert _in_turn(store, row, [_HeldCommit(artifact, writer), call(artifact, other)]) == [2, answer]
+
+    rows = store.rows(artifact)
+    assert (rows.version, rows.content_hash, rows.writer, rows.won_versions) == (2, "new", writer, [2])
+    assert (rows.states[reader], rows.states[other]) == ("INVALID", state)
+
+
+@pytest.mark.parametrize("step", _OTHERS_STEPS)
+def test_a_commit_in_several_calls_ends_what_was_taken_after_its_version_landed(
+    store: races.RaceStore, step: str
+) -> None:
+    """The control: the version has landed when the other step does, and the
+    commit then ends every copy it finds. A writer that took the file loses it
+    unasked, and a reader of the new version is told it is out of date."""
+    artifact, writer, _ = _a_write_with_a_reader(store)
+    call, answer, _ = _OTHERS_STEPS[step]
+    other = uuid4()
+
+    late = _SentLate(_HeldCommit(artifact, writer), held="get_state_map")
+    told = _across(replace(store, binding=_AsksInSteps), late, call(artifact, other))
+
+    assert told == (CommitUnconfirmed if step == "write" else 2, answer)
+    assert (store.rows(artifact).version, store.rows(artifact).states[other]) == (2, "INVALID")
+    with store.registry() as registry:
+        assert _HeldCommit(artifact, other)(None, registry) is CommitNotAllowed
+
+
+# What another writer did before a commit arrived, and what it left: the version
+# and its own state.
+_OTHER_WRITERS = {
+    "took-it": (partial(_Write, if_unheld=False), 1, "EXCLUSIVE"),
+    "committed": (_WriteAndCommit, 2, "MODIFIED"),
+}
+
+
+@pytest.mark.parametrize("before", _OTHER_WRITERS)
+def test_a_commit_that_arrives_after_another_writer_is_refused_and_ends_nothing(
+    store: races.RaceStore, before: str
+) -> None:
+    """The writer is told that it lost its grant, also when the version it
+    read has moved as well."""
+    artifact, writer, _ = _a_write_with_a_reader(store)
+    call, version, state = _OTHER_WRITERS[before]
+    other = uuid4()
+
+    late = _SentLate(_HeldCommit(artifact, writer), held="commit_held")
+    assert _across(store, late, call(artifact, other)) == (CommitNotAllowed, None)
+
+    assert (store.rows(artifact).version, store.rows(artifact).states[other]) == (version, state)
+    with store.registry() as registry:
+        assert _HeldCommit(artifact, other)(None, registry) == version + 1
+
+
+def test_a_commit_that_waited_for_another_writer_is_judged_after_it(store: races.RaceStore) -> None:
+    """The commit is sent while its writer still holds the file, and waits
+    behind the write that takes it away."""
+    artifact, writer, _ = _a_write_with_a_reader(store)
+    other = uuid4()
+
+    calls = [_Write(artifact, other, if_unheld=False), _HeldCommit(artifact, writer)]
+    assert _in_turn(store, races.anchor_of(store, artifact), calls) == [None, CommitNotAllowed]
+
+    assert (store.rows(artifact).version, store.rows(artifact).states[other]) == (1, "EXCLUSIVE")
+
+
+@pytest.mark.parametrize("read", [3, None], ids=["above", "none"])
+def test_a_commit_from_a_version_the_store_never_had_is_refused(store: races.RaceStore, read: int | None) -> None:
+    """The store is asked directly: the binding sends no commit without a
+    version, and the coordinator reads the one it sends from the same store."""
+    agent = uuid4()
+    artifact = store.seed(MESIState.EXCLUSIVE, [agent])
+    before = _besides_the_anchor(store)
+
+    with store.owner() as conn:
+        answer = conn.execute(
+            f"SELECT outcome, current_version FROM {store.roles.schema}.commit_held(%s, %s, %s, %s, %s, 'late', 1, %s)",
+            (races.TENANT, artifact.hex, agent.hex, agent.hex, read, uuid4().hex),
+        ).fetchone()
+
+    assert answer == ("version_mismatch", 1)
+    assert _besides_the_anchor(store) == before
+
+
+def test_an_agents_second_commit_from_one_version_lands_once_it_is_sent_again(store: races.RaceStore) -> None:
+    """Two commits of one agent read the same version, and the grant stands
+    for both. The later one is told that the version moved and is not sent
+    again for the agent. Its next commit needs no new read."""
+    artifact, writer, _ = _a_write_with_a_reader(store)
+
+    late = _SentLate(_HeldCommit(artifact, writer, "second"), held="commit_held")
+    assert _across(store, late, _HeldCommit(artifact, writer, "first")) == ("commit_version_moved", 2)
+
+    assert (store.rows(artifact).content_hash, store.rows(artifact).states[writer]) == ("first", "MODIFIED")
+    with store.registry() as registry:
+        assert _HeldCommit(artifact, writer, "second")(None, registry) == 3
+    assert (store.rows(artifact).content_hash, store.rows(artifact).won_versions) == ("second", [2, 3])
 
 
 # --- one write grant, whole or not at all -----------------------------------------------
@@ -496,3 +698,96 @@ def test_a_write_cut_off_at_its_last_step_changes_nothing(store: races.RaceStore
         service.write(agent_id=successor, artifact_id=artifact)
     assert store.rows(artifact).states[successor] == "EXCLUSIVE"
     assert _handoff_label(store, artifact) == ("completed", None)
+
+
+# --- one commit under a grant, whole or not at all ----------------------------------------
+
+
+@pytest.mark.parametrize("blocked", ["reader", "writer"])
+def test_a_commit_cut_off_after_its_version_was_written_changes_nothing(store: races.RaceStore, blocked: str) -> None:
+    """The commit is cancelled where it waits to end the reader's copy, or once
+    it has ended that copy and waits to mark its writer. It takes back the
+    version with the rest, and the same commit lands when it is sent again."""
+    artifact, writer, reader = _a_write_with_a_reader(store)
+    before, name = store.everything(), f"cut_{artifact.hex[:12]}"
+    with store.registry(name) as registry, ThreadPoolExecutor(1) as pool:
+        with store.owner(autocommit=False) as holder:
+            holder.execute(*races.agent_row_of(store, artifact, reader if blocked == "reader" else writer))
+            commit = pool.submit(_HeldCommit(artifact, writer), None, registry)
+            races.require_waiting_behind(store, holder, [name], commit)
+            assert races.is_locked(store, races.version_row_of(store, artifact)), "it waits before its version"
+            if blocked == "writer":
+                assert races.is_locked(store, races.agent_row_of(store, artifact, reader)), "the copy has not ended"
+            holder.execute("SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE application_name = %s", (name,))
+            assert commit.result() == "57014"
+        assert store.everything() == before
+        assert _HeldCommit(artifact, writer)(None, registry) == 2
+    assert store.rows(artifact).states == {writer: "MODIFIED", reader: "INVALID"}
+
+
+# Each check of the commit, by its refusal. The setup leaves only that check to
+# refuse the commit, and answers the version the commit names as the one read.
+
+
+def _handed_off(store: races.RaceStore, artifact: UUID, agent: UUID) -> int:
+    """The agent handed the file on, and holds it for writing all the same."""
+    with store.registry() as registry:
+        _HandOff(artifact, agent, uuid4())(None, registry)
+        registry.set_agent_state(artifact, agent, MESIState.EXCLUSIVE, trigger="write")
+    return 1
+
+
+def _taken(store: races.RaceStore, artifact: UUID, agent: UUID) -> int:
+    """Another agent took the file, and the agent has read it since."""
+    with store.registry() as registry:
+        CoordinatorService(registry).write(agent_id=uuid4(), artifact_id=artifact)
+        return _Read(artifact, agent)(None, registry)
+
+
+def _behind(store: races.RaceStore, artifact: UUID, _agent: UUID) -> int:
+    """The generation moved past the agent's claim, whose row still stands."""
+    with store.owner() as conn:
+        conn.execute(
+            f"UPDATE {store.roles.schema}.artifacts SET owner_generation = owner_generation + 1 "
+            "WHERE artifact_id = %s", (artifact.hex,)
+        )
+    return 1
+
+
+def _moved(store: races.RaceStore, artifact: UUID, agent: UUID) -> int:
+    """The agent committed since it read the version, and another read it."""
+    with store.registry() as registry:
+        assert _HeldCommit(artifact, agent)(None, registry) == 2
+        assert _Read(artifact, uuid4())(None, registry) == 2
+    return 1
+
+
+_CHECKS = {
+    "handed_off": (_handed_off, GiverFenced),
+    "not_held": (_taken, CommitNotAllowed),
+    "stale_read_generation": (_behind, StaleReadGeneration),
+    "version_mismatch": (_moved, CasRetryable),
+}
+
+
+@pytest.mark.parametrize("check", _CHECKS)
+def test_each_check_of_a_commit_refuses_what_a_store_without_it_admits(store: races.RaceStore, check: str) -> None:
+    """The refusal changes nothing, so the copy another agent holds stands."""
+    set_up, refused_with = _CHECKS[check]
+    artifact, agent, _ = _a_write_with_a_reader(store)
+    request = HeldCommitRequest(
+        artifact_id=artifact, agent_id=agent, identity=agent,
+        expected_version=set_up(store, artifact, agent), content_hash="late",
+    )
+    before, held = _besides_the_anchor(store), store.rows(artifact)
+    assert {"EXCLUSIVE", "SHARED"} & {state for who, state in held.states.items() if who != agent}
+    with store.registry() as registry:
+        with pytest.raises(refused_with):
+            registry.commit_held(request)
+        assert _besides_the_anchor(store) == before
+
+        races.weaken_held_commit(store, check)
+        registry.commit_held(request)
+    landed = store.rows(artifact)
+    assert (landed.version, landed.content_hash) == (held.version + 1, "late")
+    assert landed.states == {**dict.fromkeys(held.states, "INVALID"), agent: "MODIFIED"}

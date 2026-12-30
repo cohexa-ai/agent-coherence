@@ -1012,9 +1012,9 @@ class CommitNotAllowed(_CarriesGenerationPair, CoherenceError):
 
     Raised by ``CoordinatorService.commit``. The message is the refusal's
     prose, ``commit_not_allowed ...`` (naming the reclaim trigger and tick
-    when a sweep reclaimed the grant). A registry whose writers run in
-    several processes raises it too, from the persist, when another process
-    preempted the committer after the service's own check; the pair then
+    when a sweep reclaimed the grant). A registry whose store takes the
+    commit in one call raises it from that call, and a registry's fenced
+    persist raises it when another writer took the grant first; the pair then
     comes from the store's deciding read.
 
     :attr:`captured_generation` is the read_generation the coordinator
@@ -1844,6 +1844,12 @@ class CasRetryable(CoherenceError):
     changed nothing: a serialization failure, a deadlock, a lock or statement
     timeout, a connection that could not be opened, or a lost connection
     during a read. Re-read, then retry now, as a version conflict asks.
+
+    The cause ``commit_version_moved`` is a commit under a write grant that
+    found the artifact at another version than the one its coordinator read,
+    in a store that takes such a commit in one call. Its agent still holds the
+    grant, so nothing need be read again: its next commit of the artifact is
+    decided on the version there is.
 
     It speaks for the call that raised it only. A caller that composes several
     registry calls must not read it as "the whole operation landed nothing":

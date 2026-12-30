@@ -76,7 +76,6 @@ from ccs.core.exceptions import (
     CheckpointUnknown,
     CoherenceError,
     CommitLanding,
-    CommitNotAllowed,
     EffectRecordUnsupported,
     ForgetRefused,
     GiverFenced,
@@ -139,6 +138,9 @@ from .registry_protocol import (
     CheckpointMember,
     CheckpointRecord,
     EffectRecordStore,
+    GrantNotHeld,
+    HeldCommitRequest,
+    HeldCommitStore,
     LivenessSweepStore,
     LivenessThresholds,
     RegistryBase,
@@ -149,7 +151,7 @@ from .registry_protocol import (
     WriteRequest,
 )
 from .sqlite_registry import row_registration
-from .store_steps import write_acquire_store
+from .store_steps import held_commit_store, write_acquire_store
 
 # The write-claim states, as one membership set (mirrors the registries' _M_OR_E_STATES).
 _M_OR_E_STATES: frozenset[MESIState] = frozenset({MESIState.MODIFIED, MESIState.EXCLUSIVE})
@@ -2806,20 +2808,8 @@ class CoordinatorService:
         except KeyError:
             raise CoherenceError(f"artifact_not_found artifact={request.artifact_id}") from None
         self._drop_lifted_marks(landing)
-        return WriteSignals(
-            (
-                InvalidationSignal(
-                    artifact_id=request.artifact_id,
-                    new_version=grant.version,
-                    issued_at_tick=request.issued_at_tick,
-                    issuer_agent_id=request.agent_id,
-                    victim_agent_id=ended_id,
-                    victim_state=state,
-                )
-                for ended_id, state in grant.ended
-            ),
-            commit_landing_expired_admit=landing.expired,
-        )
+        signals = _signals_of_ended(request, grant.ended, new_version=grant.version)
+        return WriteSignals(signals, commit_landing_expired_admit=landing.expired)
 
     def upgrade(
         self,
@@ -2850,7 +2840,12 @@ class CoordinatorService:
         body must pass the hash of the bytes it committed.
 
         ``caller`` is the caller's session-level identity; ``None``
-        compares ``agent_id`` itself."""
+        compares ``agent_id`` itself.
+
+        On a registry whose store takes such a commit in one call
+        (:class:`~ccs.coordinator.registry_protocol.HeldCommitStore`) the
+        store checks the grant, writes the version, ends the readers and marks
+        the writer together, so all of it landed or none did."""
         with self.registry.abort_guard(abort):
             return self._commit_impl(
                 agent_id=agent_id,
@@ -2890,52 +2885,52 @@ class CoordinatorService:
                 Retry-eligible: ``reacquire()`` / re-acquire, take a fresh read,
                 and re-commit; there is no built-in retry loop on this path
                 (unlike ``write_cas``).
+            CasRetryable: the store refused one call. Where it takes the
+                commit in one call, nothing landed; where the commit is several
+                calls, an earlier one may have. With the cause
+                ``commit_version_moved`` the version moved after this method
+                read it and the grant still stands; the caller may commit
+                again, and this method does not do it for the caller.
         """
         artifact = self._require_artifact(artifact_id)
-        self._refuse_handed_off_giver(artifact_id, caller if caller is not None else agent_id)
+        identity = caller if caller is not None else agent_id
+        store = held_commit_store(self.registry)
+        if store is not None:
+            updated = _next_version_of(artifact, _written_hash(content, content_hash), size_tokens)
+            request = HeldCommitRequest(
+                artifact_id=artifact_id,
+                agent_id=agent_id,
+                identity=identity,
+                expected_version=artifact.version,
+                content_hash=updated.content_hash,
+                size_tokens=updated.size_tokens,
+                issued_at_tick=issued_at_tick,
+            )
+            return updated, self._commit_in_the_store(store, request)
+        self._refuse_handed_off_giver(artifact_id, identity)
         agent_state = self.registry.get_agent_state(artifact_id, agent_id)
         if agent_state not in {MESIState.EXCLUSIVE, MESIState.MODIFIED}:
             # Read under commit()'s abort_guard hold, the one this refusal is
             # decided in, so no reclaim or release can land between the state
             # check and the pair the refusal reports: the store has no other
             # writer, since a second read-write open is refused (#453, #364).
-            pair = {
-                "captured_generation": self.registry.get_read_generation(
-                    artifact_id, agent_id
+            raise GrantNotHeld(
+                artifact_id=artifact_id,
+                agent_id=agent_id,
+                state=agent_state,
+                generation_pair=(
+                    self.registry.get_read_generation(artifact_id, agent_id),
+                    self.registry.get_owner_generation(artifact_id),
                 ),
-                "owner_generation": self.registry.get_owner_generation(artifact_id),
-            }
-            reclamation = self.registry.get_last_reclamation(agent_id, artifact_id)
-            if reclamation is not None:
-                # On the clock the registry's stamps are on: the store's own
-                # where the store keeps the time.
-                trigger, reclaimed_at_tick = reclamation
-                raise CommitNotAllowed(
-                    f"commit_not_allowed agent={agent_id} artifact={artifact_id} "
-                    f"state={agent_state} reclaimed_by={trigger} at_tick={reclaimed_at_tick}",
-                    **pair,
-                )
-            raise CommitNotAllowed(
-                f"commit_not_allowed agent={agent_id} artifact={artifact_id} state={agent_state}",
-                **pair,
-            )
+                reclamation=self.registry.get_last_reclamation(agent_id, artifact_id),
+            ).refusal()
 
-        commit_hash = content_hash if content_hash is not None else compute_content_hash(content)
+        updated = _next_version_of(artifact, _written_hash(content, content_hash), size_tokens)
         self.registry.set_agent_transient(
             artifact_id,
             agent_id,
             TransientState.MWB,
             entered_tick=issued_at_tick,
-        )
-        next_version = artifact.version + 1
-        check_monotonic_version(artifact.version, next_version)
-        updated = Artifact(
-            id=artifact.id,
-            name=artifact.name,
-            version=next_version,
-            content_hash=commit_hash,
-            size_tokens=size_tokens if size_tokens is not None else artifact.size_tokens,
-            depends_on=artifact.depends_on,
         )
         try:
             self.registry.set_artifact_and_content(
@@ -2975,7 +2970,7 @@ class CoordinatorService:
             signals.append(
                 InvalidationSignal(
                     artifact_id=artifact_id,
-                    new_version=next_version,
+                    new_version=updated.version,
                     issued_at_tick=issued_at_tick,
                     issuer_agent_id=agent_id,
                     victim_agent_id=peer_id,
@@ -2984,11 +2979,23 @@ class CoordinatorService:
             )
         self.registry.set_agent_state(
             artifact_id, agent_id, MESIState.MODIFIED,
-            trigger="commit", tick=issued_at_tick, content_hash=commit_hash,
+            trigger="commit", tick=issued_at_tick, content_hash=updated.content_hash,
         )
         self.registry.clear_agent_transient(artifact_id, agent_id)
         self._validate_single_writer(artifact_id)
         return updated, signals
+
+    def _commit_in_the_store(
+        self, store: HeldCommitStore, request: HeldCommitRequest
+    ) -> list[InvalidationSignal]:
+        """Commit under a write grant by the store's one call. Reads nothing
+        afterwards, so no fault can follow a commit that landed. Caller holds
+        the abort guard."""
+        try:
+            ended = store.commit_held(request)
+        except KeyError:
+            raise CoherenceError(f"artifact_not_found artifact={request.artifact_id}") from None
+        return _signals_of_ended(request, ended, new_version=request.expected_version + 1)
 
     def commit_cas(
         self,
@@ -4194,9 +4201,9 @@ class CoordinatorService:
     def live_handoff_given_by(self, artifact_id: UUID, identity: UUID) -> TransferRecord | None:
         """The giver predicate, the one read the write paths of this service
         consult: the live transfer record of ``artifact_id`` whose giver is
-        ``identity``, or ``None``. A registry whose store takes a write in one
-        call (``WriteAcquireStore``) applies the same rule there itself, so a
-        change here is made there too.
+        ``identity``, or ``None``. A registry whose store takes a write or the
+        commit under it in one call (``WriteAcquireStore``, ``HeldCommitStore``)
+        applies the same rule there itself, so a change here is made there too.
 
         Present-record, like the read-generation fence's admit-on-absent: a path
         with NO record fences nobody, so a plain optimistic writer is never
@@ -5130,6 +5137,41 @@ def _with_target(
             "registration or content hash"
         )
     return members
+
+
+def _written_hash(content: str, content_hash: str | None) -> str:
+    """The hash a commit under a write grant records: the one it was given,
+    else that of its content."""
+    return content_hash if content_hash is not None else compute_content_hash(content)
+
+
+def _next_version_of(artifact: Artifact, content_hash: str, size_tokens: int | None) -> Artifact:
+    """The artifact as a commit on top of it leaves it. Its size stays when
+    the commit names none."""
+    next_version = artifact.version + 1
+    check_monotonic_version(artifact.version, next_version)
+    size = size_tokens if size_tokens is not None else artifact.size_tokens
+    return replace(artifact, version=next_version, content_hash=content_hash, size_tokens=size)
+
+
+def _signals_of_ended(
+    request: WriteRequest | HeldCommitRequest,
+    ended: Iterable[tuple[UUID, MESIState]],
+    *,
+    new_version: int,
+) -> list[InvalidationSignal]:
+    """One signal for each copy the store ended for ``request``."""
+    return [
+        InvalidationSignal(
+            artifact_id=request.artifact_id,
+            new_version=new_version,
+            issued_at_tick=request.issued_at_tick,
+            issuer_agent_id=request.agent_id,
+            victim_agent_id=ended_id,
+            victim_state=state,
+        )
+        for ended_id, state in ended
+    ]
 
 
 def _commit_hash(content: bytes | str | None, content_hash: str | None) -> str:
