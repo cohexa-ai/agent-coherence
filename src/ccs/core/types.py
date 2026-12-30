@@ -72,8 +72,9 @@ class ConflictDetail:
       (a plain OCC writer is arbitrated by version-CAS).
     - ``"epoch_stale"`` / ``"epoch_required"`` — the coordinator epoch the
       commit names is behind the store's, or it names none where one is
-      required. No registry in this package compares it, so none returns
-      either; a registry that does declares it (``compares_coordinator_epoch``).
+      required. Decided last, when every other check has passed. Only a
+      registry that declares that it compares the number returns either
+      (``compares_coordinator_epoch``): the Postgres registry does.
 
     All are retry-eligible (re-read → recompute → retry). ``current_version``
     is the registry's authoritative version at the point the conflict was
@@ -91,6 +92,10 @@ class ConflictDetail:
     Keyword-only so positional construction is unchanged; out of repr so a
     message that embeds one is unchanged; compared, so an exact assertion
     sees a dropped or over-filled pair.
+
+    ``named_epoch`` and ``store_epoch`` are the coordinator epoch the commit
+    named, ``None`` when it named none, and the store's own, both in decimal.
+    Only the two epoch reasons carry them, in the same way.
     """
 
     reason: Literal[
@@ -99,6 +104,8 @@ class ConflictDetail:
     current_version: int
     captured_generation: Optional[int] = field(default=None, kw_only=True, repr=False)
     owner_generation: Optional[int] = field(default=None, kw_only=True, repr=False)
+    named_epoch: Optional[str] = field(default=None, kw_only=True, repr=False)
+    store_epoch: Optional[str] = field(default=None, kw_only=True, repr=False)
 
 
 @dataclass(frozen=True)
@@ -182,12 +189,18 @@ class CommitAllEntry:
     commit_all). The per-artifact analog of ``commit_cas``'s keyword args —
     a single-shot version-checked comparand the caller supplies; the primitive
     NEVER re-reads or re-derives it (the split-comparand discipline).
+
+    ``must_be_new`` says that the artifact may have no recorded content yet. A
+    version cannot say it: a path is registered at version 1 without content,
+    and the first content recorded for it leaves the version at 1. The member
+    is refused as a ``version_mismatch`` once the row has any.
     """
 
     expected_version: int
     content_hash: str
     size_tokens: int | None = None
     content: bytes | str | None = None
+    must_be_new: bool = False
 
 
 @dataclass(frozen=True)

@@ -10,8 +10,8 @@ as the plugin's TERMINAL_DENIAL_CLASSES lock.
 A commit may name the coordinator epoch its view was read under, and a volume
 fills that in itself. Beside a ``BasisMember``, which carries the number of the
 read that made it, the one place that takes it from a caller is the service, for
-the route that read it off a request: ``epoch_claim``, which no registry in this
-package compares.
+the route that read it off a request: ``epoch_claim``, which it hands to a
+registry that compares it.
 """
 
 from __future__ import annotations

@@ -159,6 +159,7 @@ required. It starts a Postgres server pinned by image digest and runs the
 `real_substrate` tests in `tests/adapters/test_coherent_row.py`,
 `tests/conformance/test_cross_process_coordinator.py`,
 `tests/conformance/test_pg_epoch.py`,
+`tests/conformance/test_pg_epoch_compare.py`,
 `tests/conformance/test_pg_fan_in.py`,
 `tests/conformance/test_pg_three_leg_negative_controls.py`,
 `tests/conformance/test_pg_tier1.py`,
@@ -186,7 +187,7 @@ and fail unless each is version 17, the server's own:
 docker run -d --name ccs-pg-local -p 127.0.0.1:55432:5432 -e POSTGRES_HOST_AUTH_METHOD=trust postgres:17.12-trixie
 until docker exec ccs-pg-local pg_isready -h 127.0.0.1 -U postgres; do sleep 1; done
 python3 -m venv /tmp/ccs-pg-venv && /tmp/ccs-pg-venv/bin/pip install -e ".[dev,coherent-row]"
-CCS_TEST_PG_DSN=postgresql://postgres@127.0.0.1:55432/postgres /tmp/ccs-pg-venv/bin/pytest -m real_substrate -n 0 --junitxml=/tmp/real-postgres.xml tests/adapters/test_coherent_row.py tests/conformance/test_cross_process_coordinator.py tests/conformance/test_pg_epoch.py tests/conformance/test_pg_fan_in.py tests/conformance/test_pg_three_leg_negative_controls.py tests/conformance/test_pg_tier1.py tests/conformance/test_tier_honesty.py tests/coordinator/test_postgres_liveness.py tests/coordinator/test_postgres_provisioning.py tests/coordinator/test_postgres_registry.py tests/coordinator/test_registry_parity.py tests/test_registry_selection.py tests/two_host/test_one_machine.py
+CCS_TEST_PG_DSN=postgresql://postgres@127.0.0.1:55432/postgres /tmp/ccs-pg-venv/bin/pytest -m real_substrate -n 0 --junitxml=/tmp/real-postgres.xml tests/adapters/test_coherent_row.py tests/conformance/test_cross_process_coordinator.py tests/conformance/test_pg_epoch.py tests/conformance/test_pg_epoch_compare.py tests/conformance/test_pg_fan_in.py tests/conformance/test_pg_three_leg_negative_controls.py tests/conformance/test_pg_tier1.py tests/conformance/test_tier_honesty.py tests/coordinator/test_postgres_liveness.py tests/coordinator/test_postgres_provisioning.py tests/coordinator/test_postgres_registry.py tests/coordinator/test_registry_parity.py tests/test_registry_selection.py tests/two_host/test_one_machine.py
 python3 tools/real_postgres_guard.py --junit-xml /tmp/real-postgres.xml
 docker rm -f ccs-pg-local
 ```

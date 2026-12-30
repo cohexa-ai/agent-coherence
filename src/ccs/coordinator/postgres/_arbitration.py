@@ -4,19 +4,24 @@
 """The binding's arbitration family: the optimistic commits (one artifact,
 one artifact under a basis, a batch), the pessimistic persist, and the state
 transitions, each one call to one of the store's functions. A commit the store
-refused fires this process's conflict callbacks once its answer is back."""
+refused fires this process's conflict callbacks once its answer is back. Every
+commit takes the coordinator epoch it names as ``epoch_claim``; without one it
+names none and none is required of it."""
 
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 from uuid import UUID, uuid4
 
 from ccs.coordinator.postgres._counters import _CounterMixin
 from ccs.coordinator.postgres._vocab import (
     OUTCOME_BASIS_MOVED,
+    OUTCOME_CAS_UNISSUABLE,
     OUTCOME_CORRUPTION,
+    OUTCOME_EPOCH_REQUIRED,
+    OUTCOME_EPOCH_STALE,
     OUTCOME_NOT_HELD,
     OUTCOME_OTHER_HOLDER,
     OUTCOME_STALE_READ_GENERATION,
@@ -42,6 +47,7 @@ from ccs.core.basis import canonical_registration
 from ccs.core.exceptions import (
     COMMIT_UNCONFIRMED_REASON,
     STALE_READ_GENERATION_REASON,
+    CasUnissuable,
     CommitNotAllowed,
     CommitUnconfirmed,
     OtherHolder,
@@ -53,6 +59,7 @@ from ccs.core.types import (
     CasCorruption,
     CommitAllEntry,
     ConflictDetail,
+    EpochClaim,
     MultiCommitConflict,
     MultiCommitResult,
 )
@@ -74,20 +81,35 @@ _CALL_PERSIST = (
 _CALL_CLEAR_TRANSIENT = "SELECT {sch}.clear_agent_transient(%s, %s, %s)"
 _CALL_COMMIT_IF_BASIS = (
     "SELECT outcome, current_version, captured_generation, owner_gen, invalidated, "
-    "artifact_name, artifact_size_tokens, moved_ids, moved_versions "
+    "artifact_name, artifact_size_tokens, store_epoch, moved_ids, moved_versions "
     "FROM {sch}.commit_cas_if_basis(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
 )
 _CALL_COMMIT_ALL = (
-    "SELECT member, outcome, current_version, captured_generation, owner_gen, invalidated "
+    "SELECT member, outcome, current_version, captured_generation, owner_gen, invalidated, store_epoch "
     "FROM {sch}.commit_all(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
 )
 _CALL_COMMIT_CAS = (
     "SELECT outcome, current_version, captured_generation, owner_gen, invalidated, "
-    "artifact_name, artifact_size_tokens FROM {sch}.commit_cas(%s, %s, %s, %s, %s, %s, %s, %s, %s)"
+    "artifact_name, artifact_size_tokens, store_epoch "
+    "FROM {sch}.commit_cas(%s, %s, %s, %s, %s, %s, %s, %s, %s)"
 )
 
-# What a commit sends for the coordinator epoch: no number, and none needed.
-_NO_EPOCH = (None, False)
+# The field a refused coordinator epoch is named by, and what is sent for a text
+# the driver cannot send, which is no number either.
+_EPOCH_COMPARAND = "epoch_token"
+_NO_NUMBER = "not a number"
+
+
+def _epoch_params(claim: EpochClaim | None) -> tuple[str | None, bool]:
+    """What a commit sends for the coordinator epoch it names and for whether
+    one is required. The text goes as it is: the store says what is a number,
+    after its other checks."""
+    if claim is None:
+        return None, False
+    token = claim.token
+    if token is not None and not (isinstance(token, str) and token.isascii() and "\0" not in token):
+        token = _NO_NUMBER
+    return token, claim.required is not False
 
 
 @dataclass(frozen=True)
@@ -97,6 +119,7 @@ class _CasWrite:
     expected_version: int
     content_hash: str
     size_tokens: int | None
+    epoch_claim: EpochClaim | None = None
 
     def __post_init__(self) -> None:
         _require_int("expected_version", self.expected_version)
@@ -106,28 +129,50 @@ class _CasWrite:
             raise ValueError(f"content_hash must be a string, not {self.content_hash!r}")
 
 
-_REFUSALS = frozenset(
-    {OUTCOME_VERSION_MISMATCH, OUTCOME_OTHER_HOLDER, OUTCOME_STALE_READ_GENERATION}
-)
+_EPOCH_REFUSALS = frozenset({OUTCOME_EPOCH_REQUIRED, OUTCOME_EPOCH_STALE})
+_REFUSALS = _EPOCH_REFUSALS | {OUTCOME_VERSION_MISMATCH, OUTCOME_OTHER_HOLDER, OUTCOME_STALE_READ_GENERATION}
 
 
-def _cas_result(artifact_id: UUID, row: tuple[Any, ...], content_hash: str) -> CasResult:
+@dataclass(frozen=True)
+class _Seen:
+    """What the store read of an artifact when it refused a commit of it."""
+
+    version: int
+    captured_generation: int | None
+    owner_generation: int
+    epoch: int | None
+
+
+def _conflict(outcome: str, seen: _Seen, claim: EpochClaim | None) -> ConflictDetail:
+    """A refusal with the pair it was decided on and, when the coordinator
+    epoch decided it, the two numbers."""
+    pair = seen.captured_generation, seen.owner_generation
+    refusal = refusal_with_generation_pair(outcome, seen.version, pair)
+    if outcome not in _EPOCH_REFUSALS:
+        return refusal
+    return replace(refusal, named_epoch=claim.token if claim else None, store_epoch=str(seen.epoch))
+
+
+def _cas_result(artifact_id: UUID, row: tuple[Any, ...], write: _CasWrite) -> CasResult:
     """The shipped outcome of one arbitration row: the won artifact and the
-    agents it invalidated, a refusal carrying its deciding pair, or corruption."""
-    outcome, current, captured, owner, invalidated, name, size_tokens = row
+    agents it invalidated, a refusal carrying what decided it, or corruption.
+    A number the store cannot have given out raises."""
+    outcome, current, captured, owner, invalidated, name, size_tokens, epoch = row
     if outcome == OUTCOME_WIN:
         artifact = Artifact(
             id=UUID(hex=_key(artifact_id)),
             name=name,
             version=current,
-            content_hash=content_hash,
+            content_hash=write.content_hash,
             size_tokens=size_tokens,
         )
         return artifact, [UUID(hex=agent) for agent in invalidated]
     if outcome == OUTCOME_CORRUPTION:
         return CasCorruption(current)
     if outcome in _REFUSALS:
-        return refusal_with_generation_pair(outcome, current, (captured, owner))
+        return _conflict(outcome, _Seen(current, captured, owner, epoch), write.epoch_claim)
+    if outcome == OUTCOME_CAS_UNISSUABLE:
+        raise CasUnissuable(artifact_id, _EPOCH_COMPARAND)
     raise _unknown_outcome(outcome)
 
 
@@ -199,12 +244,15 @@ def _persist_refusal(artifact_id: UUID, agent_id: UUID | None, row: tuple[Any, .
     return _unknown_outcome(outcome)
 
 
-def _multi_result(members: Mapping[str, UUID], rows: list[tuple[Any, ...]]) -> MultiCasResult:
+def _multi_result(
+    members: Mapping[str, UUID], rows: list[tuple[Any, ...]], claim: EpochClaim | None
+) -> MultiCasResult:
     """The shipped outcome of a batch: corruption outranks every refusal, any
-    refusal refuses the batch, and otherwise every member won."""
+    refusal refuses the batch, and otherwise every member won. A coordinator
+    epoch the store cannot have given out raises, for all of them."""
     refusals = {}
     versions, invalidated = {}, {}
-    for member, outcome, current, captured, owner, peers in rows:
+    for member, outcome, current, captured, owner, peers, epoch in rows:
         artifact_id = members[member]
         if outcome == OUTCOME_CORRUPTION:
             return CasCorruption(current)
@@ -213,7 +261,9 @@ def _multi_result(members: Mapping[str, UUID], rows: list[tuple[Any, ...]]) -> M
             if peers:
                 invalidated[artifact_id] = tuple(UUID(hex=agent) for agent in peers)
         elif outcome in _REFUSALS:
-            refusals[artifact_id] = refusal_with_generation_pair(outcome, current, (captured, owner))
+            refusals[artifact_id] = _conflict(outcome, _Seen(current, captured, owner, epoch), claim)
+        elif outcome == OUTCOME_CAS_UNISSUABLE:
+            raise CasUnissuable(tuple(members.values()), _EPOCH_COMPARAND)
         else:
             raise _unknown_outcome(outcome)
     if refusals:
@@ -237,16 +287,18 @@ class _ArbitrationMixin(_CounterMixin):
         content: bytes | str | None = None,
         tick: int = 0,
         trigger: str = "commit_cas",
+        epoch_claim: EpochClaim | None = None,
     ) -> CasResult:
         """One optimistic commit, arbitrated by the store in one call: the
-        version, another agent's write grant and the committer's fence claim,
-        in that order after corruption. A win invalidates every other copy and
-        leaves the committer SHARED; a refusal carries the pair that decided
-        it. The store counts a refusal in the same call, and the conflict
-        callbacks fire once it is back. ``content``, ``tick`` and ``trigger``
-        are accepted and unused: the store keeps hashes, not bodies, and keeps
-        no state log."""
-        write = _CasWrite(expected_version, content_hash, size_tokens)
+        version, another agent's write grant, the committer's fence claim and
+        the coordinator epoch it names, in that order after corruption. A win
+        invalidates every other copy and leaves the committer SHARED; a refusal
+        carries the pair that decided it, or the two numbers. An epoch the
+        store cannot have given out raises ``CasUnissuable``. The store counts
+        a refusal in the same call, and the conflict callbacks fire once it is
+        back. ``content``, ``tick`` and ``trigger`` are accepted and unused:
+        the store keeps hashes, not bodies, and keeps no state log."""
+        write = _CasWrite(expected_version, content_hash, size_tokens, epoch_claim)
         params = (
             _key(artifact_id),
             _key(agent_id),
@@ -254,10 +306,10 @@ class _ArbitrationMixin(_CounterMixin):
             content_hash,
             uuid4().hex,
             size_tokens,
-            *_NO_EPOCH,
+            *_epoch_params(epoch_claim),
         )
         (row,) = self._mutate(_CALL_COMMIT_CAS, artifact_id, params)
-        return self._fire_if_refused(artifact_id, agent_id, _cas_result(artifact_id, row, content_hash))
+        return self._fire_if_refused(artifact_id, agent_id, _cas_result(artifact_id, row, write))
 
     def _fire_if_refused(self, artifact_id: UUID, agent_id: UUID, result: CasResult) -> CasResult:
         """``result``, after firing this process's conflict callbacks when it is
@@ -278,14 +330,16 @@ class _ArbitrationMixin(_CounterMixin):
         content: bytes | str | None = None,
         tick: int = 0,
         trigger: str = "commit_cas",
+        epoch_claim: EpochClaim | None = None,
     ) -> BasisCasResult:
         """``commit_cas`` on the target only while every basis id, and the
         target at ``expected_version``, is unchanged, compared in the same
         call under the anchors of all of them. Any moved or vanished id
         returns ``BasisMoved`` naming every one, and nothing is written or
-        counted; otherwise the target's refusal is counted and fires the
-        conflict callbacks as ``commit_cas``'s does."""
-        write = _CasWrite(expected_version, content_hash, size_tokens)
+        counted, whatever epoch the commit names; otherwise the target's
+        refusal is counted and fires the conflict callbacks as
+        ``commit_cas``'s does."""
+        write = _CasWrite(expected_version, content_hash, size_tokens, epoch_claim)
         comparands = basis_comparands(basis, artifact_id, write.expected_version)
         keyed = {_key(member): _require_int("basis version", version) for member, version in comparands.items()}
         params = (
@@ -297,12 +351,12 @@ class _ArbitrationMixin(_CounterMixin):
             size_tokens,
             list(keyed),
             list(keyed.values()),
-            *_NO_EPOCH,
+            *_epoch_params(epoch_claim),
         )
         (row,) = self._mutate(_CALL_COMMIT_IF_BASIS, artifact_id, params)
         if row[0] == OUTCOME_BASIS_MOVED:
-            return BasisMoved(moved={UUID(hex=member): version for member, version in zip(row[7], row[8])})
-        return self._fire_if_refused(artifact_id, agent_id, _cas_result(artifact_id, row[:7], content_hash))
+            return BasisMoved(moved={UUID(hex=member): version for member, version in zip(row[8], row[9])})
+        return self._fire_if_refused(artifact_id, agent_id, _cas_result(artifact_id, row[:8], write))
 
     def basis_rows(self, registrations: Iterable[str | UUID], names: Iterable[str]) -> list[BasisRow]:
         """Every row whose registration (its id, dashed) or exact name is
@@ -331,13 +385,16 @@ class _ArbitrationMixin(_CounterMixin):
         *,
         tick: int = 0,
         trigger: str = "commit_all",
+        epoch_claim: EpochClaim | None = None,
     ) -> MultiCasResult:
         """Commit every member or none, in one call: the store takes the
         members' anchors in one shared order, decides each member as
         ``commit_cas`` does, and applies all of them only when none was
-        refused. A refused batch counts each refused member, and fires the
-        conflict callbacks for each once it is back; a corrupt one counts
-        nothing. ``tick`` and ``trigger`` are accepted and unused."""
+        refused. The batch names one coordinator epoch, compared once every
+        member has passed its own checks, and all of them carry that refusal.
+        A refused batch counts each refused member, and fires the conflict
+        callbacks for each once it is back; a corrupt one counts nothing.
+        ``tick`` and ``trigger`` are accepted and unused."""
         if not writes:
             raise ValueError("commit_all needs at least one write")
         members = {_key(artifact_id): UUID(hex=_key(artifact_id)) for artifact_id in writes}
@@ -351,11 +408,11 @@ class _ArbitrationMixin(_CounterMixin):
             [write.content_hash for write in checked],
             [write.size_tokens for write in checked],
             [uuid4().hex for _ in checked],
-            [False for _ in checked],
-            *_NO_EPOCH,
+            [bool(entry.must_be_new) for entry in writes.values()],
+            *_epoch_params(epoch_claim),
         )
         rows = self._mutate(_CALL_COMMIT_ALL, sorted(members.values()), params)
-        result = _multi_result(members, rows)
+        result = _multi_result(members, rows, epoch_claim)
         if isinstance(result, MultiCommitConflict):
             refused = result.per_artifact.items()
             self._fire_conflict_callbacks((member, agent_id, detail.reason) for member, detail in refused)

@@ -59,8 +59,10 @@ from ccs.core.basis import EffectBasisMember
 from ccs.core.exceptions import (
     CasIndeterminate,
     CasRetryable,
+    CasUnissuable,
     CoherenceError,
     CommitNotAllowed,
+    EpochRefused,
     ForgetRefused,
     GiverFenced,
     OtherHolder,
@@ -70,6 +72,7 @@ from ccs.core.exceptions import (
     WatchdogAbandoned,
 )
 from ccs.core.states import MESIState, TransientState
+from ccs.core.types import EpochClaim, MultiCommitConflict
 from tests.coordinator._liveness_stamps import stamped
 from tests.coordinator._pg_app_role import AppRoleStore, app_role_store, owner_dsn
 from tests.coordinator.test_postgres_provisioning import _from_each_start, _kept_script
@@ -1038,7 +1041,7 @@ def test_the_stores_write_moves_agents_with_the_flags_the_binding_would_send() -
 def _commit_row(outcome: str, **fields: object) -> tuple:
     """One row of the store's answer to a commit under a write grant."""
     names = ("captured_generation", "owner_gen", "successor", "version_at_transfer", "held_state",
-             "reclaim_trigger", "reclaim_tick", "ended_agents", "ended_states")
+             "reclaim_trigger", "reclaim_tick", "ended_agents", "ended_states", "store_epoch")
     return (outcome, *(fields.pop(name, None) for name in names), *fields)
 
 
@@ -1121,6 +1124,129 @@ def test_a_commit_without_the_grant_is_told_the_state_and_the_reclaim(
     assert str(refused.value) == f"commit_not_allowed agent={agent} artifact={artifact} {told}"
     pair = (1, 2) if "captured_generation" in row else (None, None)
     assert (refused.value.captured_generation, refused.value.owner_generation) == pair
+
+
+def _swap_row(outcome: str, **fields: object) -> tuple:
+    """One row of the store's answer to a compare-and-swap commit."""
+    names = ("current_version", "captured_generation", "owner_gen", "invalidated", "artifact_name",
+             "artifact_size_tokens", "store_epoch")
+    return (outcome, *(fields.pop(name, None) for name in names), *fields)
+
+
+def _batch_row(artifact: UUID, outcome: str, epoch: int | None) -> tuple:
+    return (artifact.hex, outcome, 1, None, 0, None, epoch)
+
+
+# Each commit, the row its store answers with, and the call that asks for it.
+_COMMIT_CALLS: dict[str, tuple[Callable[..., tuple], Callable[..., Any]]] = {
+    "commit_cas": (
+        lambda _artifact, outcome, epoch: _swap_row(outcome, current_version=1, owner_gen=0, store_epoch=epoch),
+        lambda reg, artifact, agent, **claim: reg.commit_cas(
+            artifact, agent, expected_version=1, content_hash="h2", **claim
+        ),
+    ),
+    "commit_cas_if_basis": (
+        lambda _artifact, outcome, epoch: (
+            *_swap_row(outcome, current_version=1, owner_gen=0, store_epoch=epoch), None, None
+        ),
+        lambda reg, artifact, agent, **claim: reg.commit_cas_if_basis(
+            {artifact: 1}, artifact, agent, expected_version=1, content_hash="h2", **claim
+        ),
+    ),
+    "commit_all": (
+        _batch_row, lambda reg, artifact, agent, **claim: reg.commit_all(agent, {artifact: _entry(1)}, **claim)
+    ),
+    "commit_held": (
+        lambda _artifact, outcome, epoch: _commit_row(outcome, store_epoch=epoch),
+        lambda reg, artifact, agent, **claim: reg.commit_held(_held_commit(artifact, agent), **claim),
+    ),
+}
+_EACH_COMMIT_CALL = pytest.mark.parametrize(("row", "commit"), _COMMIT_CALLS.values(), ids=_COMMIT_CALLS)
+
+
+def _sent_epoch(
+    monkeypatch: pytest.MonkeyPatch, row: Callable[..., tuple], commit: Callable[..., Any], **claim: object
+) -> tuple[object, object]:
+    """What ``commit`` sends for the number and for whether one is required,
+    read off a store that then refuses it."""
+    artifact = uuid4()
+    reg, sent = _asking(row(artifact, "cas_unissuable", 7), monkeypatch)
+    with pytest.raises(CasUnissuable):
+        commit(reg, artifact, uuid4(), **claim)
+    ((statement, _, params),) = sent
+    assert statement.count("%s") == 1 + len(params)
+    return params[-2:]
+
+
+@_EACH_COMMIT_CALL
+@pytest.mark.parametrize(
+    ("claim", "sent"),
+    [
+        ({}, (None, False)),
+        ({"epoch_claim": None}, (None, False)),
+        ({"epoch_claim": EpochClaim()}, (None, False)),
+        ({"epoch_claim": EpochClaim("5")}, ("5", False)),
+        ({"epoch_claim": EpochClaim(None, True)}, (None, True)),
+        # Neither True nor False is no word, so one is required.
+        ({"epoch_claim": EpochClaim("5", None)}, ("5", True)),
+        # What is a number is the store's to say, so these go as they are.
+        ({"epoch_claim": EpochClaim("", True)}, ("", True)),
+        ({"epoch_claim": EpochClaim(" 5", True)}, (" 5", True)),
+    ],
+    ids=["no-claim", "none", "empty", "named", "needed", "neither-word", "blank", "padded"],
+)
+def test_each_commit_sends_the_epoch_it_names_and_whether_one_is_required(
+    monkeypatch: pytest.MonkeyPatch, row: Callable[..., tuple], commit: Callable[..., Any],
+    claim: dict[str, object], sent: tuple[object, object],
+) -> None:
+    assert _sent_epoch(monkeypatch, row, commit, **claim) == sent
+
+
+@_EACH_COMMIT_CALL
+@pytest.mark.parametrize("token", ["5\x00", "\ud800", "\u0665", "5\u00a0", 5], ids=ascii)
+def test_a_text_the_driver_cannot_send_reaches_the_store_as_no_number(
+    monkeypatch: pytest.MonkeyPatch, row: Callable[..., tuple], commit: Callable[..., Any], token: object
+) -> None:
+    """So the store refuses it in its own order, after its other checks."""
+    named, needed = _sent_epoch(monkeypatch, row, commit, epoch_claim=EpochClaim(token, True))
+    assert needed is True and isinstance(named, str) and named.isascii() and not any(map(str.isdigit, named))
+
+
+def _refusal(commit: Callable[..., Any], reg: PostgresArtifactRegistry, artifact: UUID, agent: UUID) -> Any:
+    """What the commit was refused with, raised or answered."""
+    try:
+        answer = commit(reg, artifact, agent, epoch_claim=EpochClaim("5", True))
+    except EpochRefused as refused:
+        return refused
+    return answer.per_artifact[artifact] if isinstance(answer, MultiCommitConflict) else answer
+
+
+@_EACH_COMMIT_CALL
+@pytest.mark.parametrize("reason", ["epoch_stale", "epoch_required"])
+def test_each_commit_refused_over_the_epoch_carries_both_numbers_and_is_told_to_the_observers(
+    monkeypatch: pytest.MonkeyPatch, row: Callable[..., tuple], commit: Callable[..., Any], reason: str
+) -> None:
+    artifact, agent = uuid4(), uuid4()
+    reg, _ = _asking(row(artifact, reason, 7), monkeypatch)
+    reg.conflict_callbacks = []
+    fired = _recorded(reg)
+    refused = _refusal(commit, reg, artifact, agent)
+    assert (refused.reason, refused.named_epoch, refused.store_epoch) == (reason, "5", "7")
+    assert fired == [(artifact, agent, reason)]
+
+
+@_EACH_COMMIT_CALL
+def test_a_number_the_store_never_gave_out_raises_and_no_observer_hears_of_it(
+    monkeypatch: pytest.MonkeyPatch, row: Callable[..., tuple], commit: Callable[..., Any]
+) -> None:
+    artifact = uuid4()
+    reg, _ = _asking(row(artifact, "cas_unissuable", 7), monkeypatch)
+    reg.conflict_callbacks = []
+    fired = _recorded(reg)
+    with pytest.raises(CasUnissuable) as refused:
+        commit(reg, artifact, uuid4(), epoch_claim=EpochClaim("8", True))
+    assert refused.value.comparand == "epoch_token" and refused.value.artifact_id in (artifact, (artifact,))
+    assert fired == []
 
 
 def test_a_commit_answer_this_registry_does_not_know_is_neither_landed_nor_refused(

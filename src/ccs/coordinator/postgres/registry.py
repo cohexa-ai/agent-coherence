@@ -82,9 +82,13 @@ clock; a restart, a reconnect and an upgrade leave it as it is.
 ``advance_epoch(reason)`` raises it to one above the last or to the clock,
 whichever is higher, and records the reason, the login and the store's time in
 the same step, with ``synchronous_commit`` on. The three methods are the
-``CoordinatorEpochStore`` capability. No commit compares the number, so an
-advance ends no grant, session or record, and a coordinator that was serving
-goes on serving. A store whose number is below one this registry read, or that
+``CoordinatorEpochStore`` capability. An advance ends no grant, session or
+record, and a coordinator that was serving goes on serving. What it ends is
+what was read before it: a commit that names the number it read under, or has
+to name one, is compared with the store's inside the call that decides it and
+refused when the number is below. A commit that names none, and of which none
+is required, is not compared: that is every commit made in this process and
+every one of a client on the coordinator's own machine. A store whose number is below one this registry read, or that
 lost it, went back to an earlier state: a reconnect and every call that reads
 the number then raise :class:`PostgresBindingError`. After a restore, advance
 the number once before a coordinator serves from the store: a registry that
@@ -461,6 +465,9 @@ class PostgresArtifactRegistry(
     # The coordinator's sequences this store takes in one call, each a method of
     # that name; the service runs the others itself (ccs.coordinator.store_steps).
     one_step_operations = frozenset({"acquire_write", "commit_held"})
+    # Every commit call takes the coordinator epoch the commit names and
+    # compares it in the store (ccs.coordinator.store_steps).
+    compares_coordinator_epoch = True
     # What this binding declares at its tier. A plain class attribute, so it is
     # read without a store.
     tier_record = POSTGRES_TIER_RECORD

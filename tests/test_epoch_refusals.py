@@ -58,6 +58,24 @@ def test_a_basis_commit_names_each_as_its_targets_refusal(word: str) -> None:
     assert refusal.to_wire()["reason"] == word
 
 
+@pytest.mark.parametrize("named", ["5", None])
+def test_a_basis_commits_refusal_carries_the_two_numbers_under_one_key(named: str | None) -> None:
+    """Under a key of its own, so a client cannot take the store's number for
+    the number of what it read."""
+    refusal = TargetRefusal("plan.md", "epoch_stale", 4, named_epoch=named, store_epoch="7")
+    assert refusal.to_wire() == {
+        "path": "plan.md", "reason": "epoch_stale", "current_version": 4, "epochs": {"named": named, "store": "7"},
+    }
+    assert TargetRefusal.from_wire(refusal.to_wire()) == refusal
+
+
+@pytest.mark.parametrize("epochs", [None, "7", ["5", "7"], {}, {"named": 5, "store": 7}], ids=repr)
+def test_numbers_that_are_no_text_are_left_out_of_a_basis_commits_refusal(epochs: object) -> None:
+    """They explain the refusal and decide nothing."""
+    body = {"path": "plan.md", "reason": "epoch_stale", "current_version": 4, "epochs": epochs}
+    assert TargetRefusal.from_wire(body) == TargetRefusal("plan.md", "epoch_stale", 4)
+
+
 @pytest.mark.parametrize(
     ("reason", "says"),
     [("epoch_stale", "has advanced since"), ("epoch_required", "names no coordinator epoch")],
@@ -77,6 +95,28 @@ def test_a_refused_commit_under_a_grant_names_its_reason(reason: str) -> None:
     assert not isinstance(refused, (StaleReadGeneration, CommitNotAllowed, CommitUnconfirmed, CasRetryable))
     rebuilt = pickle.loads(pickle.dumps(refused))  # noqa: S301 - our own bytes
     assert (type(rebuilt), rebuilt.reason, str(rebuilt)) == (EpochRefused, reason, str(refused))
+
+
+@pytest.mark.parametrize("named", ["5", None])
+def test_a_refusal_carries_the_two_numbers_and_never_says_them(named: str | None) -> None:
+    refused = EpochRefused("epoch_stale", named_epoch=named, store_epoch="7654321")
+    conflict = ConflictDetail("epoch_stale", 4, named_epoch=named, store_epoch="7654321")
+    for one in (refused, conflict):
+        rebuilt = pickle.loads(pickle.dumps(one))  # noqa: S301 - our own bytes
+        assert (rebuilt.named_epoch, rebuilt.store_epoch) == (one.named_epoch, one.store_epoch) == (named, "7654321")
+        assert "7654321" not in str(one) and "7654321" not in repr(one)
+        assert exc._epoch_fields(one) == {"epochs": {"named": named, "store": "7654321"}}  # noqa: SLF001
+    assert conflict != ConflictDetail("epoch_stale", 4)
+
+
+def test_any_other_refusal_says_nothing_about_an_epoch() -> None:
+    for one in (ConflictDetail("version_mismatch", 4), TargetRefusal("plan.md", "other_holder", 4)):
+        assert exc._epoch_fields(one) == {}  # noqa: SLF001 - the one place that builds the key
+
+
+def test_a_commit_that_names_none_is_told_what_helps_when_reading_again_does_not() -> None:
+    assert "upgrade this client" in str(EpochRefused("epoch_required"))
+    assert "https address" in str(EpochRefused("epoch_required"))
 
 
 def test_an_epoch_refusal_takes_no_other_reason() -> None:

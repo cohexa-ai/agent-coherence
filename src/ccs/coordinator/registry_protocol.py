@@ -1464,7 +1464,9 @@ class RegistryBase(Protocol):
         all-or-nothing — every member advances to its next version or none do and
         the batch is HELD. A genuinely new atomic multi-row op, never a loop of
         :meth:`commit_cas`. Implemented on BOTH backends with identical outcomes
-        (parity)."""
+        (parity). A member whose entry says ``must_be_new`` is refused as a
+        ``version_mismatch`` once its row has recorded content, decided in the
+        same step as its version."""
         ...
 
     def create_checkpoint(

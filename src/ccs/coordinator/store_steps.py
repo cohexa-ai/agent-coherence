@@ -18,8 +18,9 @@ A registry whose commits compare the coordinator epoch a commit names with the
 store's own says so with ``compares_coordinator_epoch = True``. Every commit
 call it takes then gets the keyword ``epoch_claim``, an
 :class:`~ccs.core.types.EpochClaim`, and a call that does not accept it fails
-before it reaches the store. No registry in this package declares it, so each
-gets the calls its protocol names.
+before it reaches the store. The Postgres registry declares it. The in-memory
+and the SQLite one keep a label that no advance raises, so they get the calls
+their protocol names.
 """
 
 from __future__ import annotations

@@ -404,7 +404,7 @@ def _synth_value(param: inspect.Parameter):
         return []
     if name == "writes":
         return {uuid4(): SimpleNamespace(
-            expected_version=1, content_hash="h", size_tokens=None, content=None
+            expected_version=1, content_hash="h", size_tokens=None, content=None, must_be_new=False
         )}
     if name == "read_set":
         return [uuid4()]

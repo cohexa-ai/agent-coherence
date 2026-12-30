@@ -36,8 +36,8 @@ STALE_READ_GENERATION_REASON = "stale_read_generation"
 # The coordinator epoch a commit names: the number the coordinator answered the
 # view with that the commit rests on. ``epoch_stale``: the store's number has
 # advanced since. ``epoch_required``: the commit names none, and the coordinator
-# takes none without. No registry in this package compares the number, so none
-# answers with either; the words are fixed here for every surface at once.
+# takes none without. The Postgres registry compares the number and answers with
+# either; the words are fixed here for every surface at once.
 EPOCH_STALE_REASON = "epoch_stale"
 EPOCH_REQUIRED_REASON = "epoch_required"
 EPOCH_REFUSAL_REASONS: frozenset[str] = frozenset({EPOCH_STALE_REASON, EPOCH_REQUIRED_REASON})
@@ -974,6 +974,26 @@ def _generation_pair_fields(refusal: _PairCarrier) -> dict[str, int]:
     return {"captured_generation": captured, "owner_generation": owner}
 
 
+class _EpochCarrier(Protocol):
+    """A refusal that may say which coordinator epochs it compared."""
+
+    @property
+    def named_epoch(self) -> str | None: ...
+
+    @property
+    def store_epoch(self) -> str | None: ...
+
+
+def _epoch_fields(refusal: _EpochCarrier) -> dict[str, dict[str, str | None]]:
+    """The two numbers of an epoch refusal as one body key, the one the commit
+    named and the store's, or nothing for any other refusal. The key is not the
+    one a view's number is answered under, so a client cannot take the store's
+    number here for the number of what it read."""
+    if refusal.store_epoch is None:
+        return {}
+    return {"epochs": {"named": refusal.named_epoch, "store": refusal.store_epoch}}
+
+
 class _CarriesGenerationPair:
     """The keyword-only ``captured_generation`` / ``owner_generation`` a commit
     refusal carries, kept or dropped whole by :func:`_generation_pair` and
@@ -1027,7 +1047,8 @@ _EPOCH_ADVICE: dict[str, str] = {
     EPOCH_REQUIRED_REASON: (
         "(no write landed; the commit names no coordinator epoch, and this "
         "coordinator takes none without — reacquire and re-read, then make the "
-        "change on what that returns)"
+        "change on what that returns; if that is refused too, upgrade this client "
+        "and give it the coordinator's https address)"
     ),
 }
 
@@ -1039,17 +1060,20 @@ class EpochRefused(CoherenceError):
     The form of the refusal for a commit that raises; a compare-and-swap
     returns a :class:`~ccs.core.types.ConflictDetail` with the same reason.
     ``reason`` is one of :data:`EPOCH_REFUSAL_REASONS`; any other is a
-    ``ValueError``. Rebuilds from it, so it pickles whole. No registry in this
-    package raises it."""
+    ``ValueError``. :attr:`named_epoch` and :attr:`store_epoch` are the two
+    numbers compared, as on :class:`~ccs.core.types.ConflictDetail`,
+    keyword-only and never in the message. Pickles whole."""
 
-    def __init__(self, reason: str) -> None:
+    def __init__(self, reason: str, *, named_epoch: str | None = None, store_epoch: str | None = None) -> None:
         if reason not in EPOCH_REFUSAL_REASONS:
             raise ValueError(f"not a coordinator epoch refusal: {reason!r}")
         super().__init__(f"{reason} {_EPOCH_ADVICE[reason]}")
         self.reason = reason
+        self.named_epoch = named_epoch
+        self.store_epoch = store_epoch
 
-    def __reduce__(self) -> tuple[type[EpochRefused], tuple[str]]:
-        return (type(self), (self.reason,))
+    def __reduce__(self) -> tuple[type[EpochRefused], tuple[str], dict[str, str | None]]:
+        return type(self), (self.reason,), {"named_epoch": self.named_epoch, "store_epoch": self.store_epoch}
 
 
 class CommitNotAllowed(_CarriesGenerationPair, CoherenceError):
@@ -1929,8 +1953,7 @@ class CasUnissuable(CoherenceError):
 
     ``artifact_id`` names what the commit was about (one id, several, or
     ``None``); ``comparand`` names the refused value's field, never the value.
-    Rebuilds from those two, so it pickles whole. No registry in this package
-    raises it."""
+    Rebuilds from those two, so it pickles whole."""
 
     reason = CAS_UNISSUABLE_REASON
 
@@ -2402,7 +2425,7 @@ class CasVersionConflict(_CarriesGenerationPair, CoherenceError):
     ``caller_in_transient_state`` means a peer invalidated this session between
     its read and its CAS: recover with a fresh identity. ``epoch_stale`` and
     ``epoch_required`` are about the coordinator epoch the commit names, which
-    no registry in this package compares: reacquire, then re-read.
+    the Postgres registry compares: reacquire, then re-read.
 
     ``current_version`` is authoritative when the coordinator itself reported it
     (a volume's refused compare-and-swap). On a substrate-side CAS loss — where

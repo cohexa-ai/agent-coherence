@@ -5,10 +5,9 @@
 
 It hands the claim to a registry that declares that it compares it
 (``compares_coordinator_epoch``), as the ``epoch_claim`` keyword of the commit
-call.
-No registry in this package declares that. Each gets the call it always got, so
-nothing suggests a comparison that does not happen, and a commit is admitted
-whatever it names.
+call. The Postgres registry declares that. The in-memory and the SQLite one do
+not: each gets the call it always got, so nothing suggests a comparison that
+does not happen, and a commit there is admitted whatever it names.
 """
 
 from __future__ import annotations
@@ -137,9 +136,10 @@ def _file(service: CoordinatorService) -> UUID:
 # --- who gets the claim ------------------------------------------------------------
 
 
-def test_no_registry_in_this_package_says_that_it_compares_the_epoch(shipped: CoordinatorService) -> None:
-    for registry in (shipped.registry, PostgresArtifactRegistry):
-        assert not hasattr(registry, "compares_coordinator_epoch"), registry
+def test_only_the_registry_on_a_shared_store_says_that_it_compares_the_epoch(shipped: CoordinatorService) -> None:
+    """As a plain class attribute, which is read without a store."""
+    assert not hasattr(shipped.registry, "compares_coordinator_epoch"), shipped.registry
+    assert vars(PostgresArtifactRegistry)["compares_coordinator_epoch"] is True
 
 
 def test_the_declaration_is_no_part_of_the_registry_protocols() -> None:
