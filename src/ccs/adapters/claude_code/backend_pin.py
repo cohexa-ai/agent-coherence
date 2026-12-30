@@ -304,6 +304,18 @@ def check_start(coordinator_root: Path, kind: str, feeds_state_log: bool) -> Sta
     return StartPlan(tenant=minted.tenant, pin_to_write=minted)
 
 
+def pinned_plan(coordinator_root: Path) -> StartPlan | None:
+    """The tenant and the store a pinned workspace is served from, for a
+    command that starts nothing, or ``None`` without a pin. It refuses a pin
+    written elsewhere, as a start does. It mints no tenant, and a coordinator
+    of either runtime may be running."""
+    pin = read_pin(coordinator_root)
+    if pin is None:
+        return None
+    _refuse_moved_pin(coordinator_root, pin)
+    return StartPlan(tenant=pin.tenant, pinned_store=pin.store)
+
+
 def settle_store(coordinator_root: Path, plan: StartPlan, bound_store: object) -> BackendPin | None:
     """Run once a start's store is bound, with ``bound_store`` the id the
     Postgres binding reports for it. A first start gets the pin it writes,

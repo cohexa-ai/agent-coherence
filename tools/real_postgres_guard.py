@@ -1088,7 +1088,7 @@ MUST_PASS = frozenset(
         (_EPOCH, "test_the_store_refuses_a_bad_reason_and_keeps_the_number[501-characters]"),
         (_EPOCH, "test_every_advance_raises_the_epoch_and_leaves_its_record"),
         (_EPOCH, "test_two_advances_at_once_give_two_numbers"),
-        (_EPOCH, "test_an_advance_is_seen_when_it_commits_and_nobody_waits_for_it"),
+        (_EPOCH, "test_an_advance_is_seen_when_it_commits_and_no_read_waits_for_it"),
         (_EPOCH, "test_a_session_carries_an_epoch_another_registry_advanced"),
         (_EPOCH, "test_a_reconnect_and_a_new_process_keep_the_epoch"),
         (_EPOCH, "test_a_store_that_lost_its_epoch_is_refused_and_a_fresh_bind_starts_it_again"),
@@ -1209,6 +1209,13 @@ MUST_PASS = frozenset(
         (_COMPARE, "test_a_member_that_must_be_new_sees_the_content_another_coordinator_records"),
         (_COMPARE, "test_first_content_is_not_recorded_over_a_batch_that_lands_it_new"),
         (_PAR, "test_a_member_that_must_be_new_is_refused_once_it_has_recorded_content[postgres]"),
+        # The operator's command on a real store.
+        (_EPOCH, "test_the_command_advances_the_pinned_tenant_while_its_coordinator_serves"),
+        (_EPOCH, "test_the_command_advances_nothing_in_a_store_the_workspace_is_not_pinned_to"),
+        (_EPOCH, "test_a_command_held_up_by_an_open_advance_says_so_and_its_query_names_the_holder"),
+        # A restore's registration under the number its status call answered.
+        (_COMPARE, "test_a_restore_from_before_an_advance_registers_nothing"),
+        (_COMPARE, "test_the_stores_commit_refuses_a_restore_that_an_advance_overtakes"),
     }
 )
 # Each value is a fragment the skip's message must contain: the variable whose

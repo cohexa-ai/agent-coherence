@@ -1700,8 +1700,9 @@ R12_EPOCH = EpochObligation(
     advancing_events=(
         (
             "an explicit advance",
-            "An operator, or a program acting for one, calls advance_epoch(reason) on "
-            "a PostgresArtifactRegistry.",
+            "An operator runs agent-coherence-coordinator --advance-epoch in a "
+            "workspace, which advances that workspace's tenant, or a program acting "
+            "for one calls advance_epoch(reason) on a PostgresArtifactRegistry.",
         ),
         (
             "a second coordinator taking over a tenant",

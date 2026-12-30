@@ -38,7 +38,7 @@ from uuid import UUID, uuid4
 import pytest
 
 from ccs.coordinator.backend_contract import MEMBER_CLASSIFICATION
-from ccs.coordinator.postgres import _vocab, provisioning
+from ccs.coordinator.postgres import _epoch, _vocab, provisioning
 from ccs.coordinator.postgres import registry as pg_registry
 from ccs.coordinator.postgres.registry import PostgresArtifactRegistry, PostgresRegistryConfig
 from ccs.coordinator.registry import ArtifactRegistry
@@ -726,6 +726,11 @@ def test_an_advance_whose_answer_was_lost_is_reported_as_unknown_and_not_sent_ag
     assert lost.closed and reg.coordinator_epoch == "100"
 
 
+def test_the_query_for_the_locks_holders_keeps_a_quoted_tenant_one_value() -> None:
+    query = _epoch.epoch_lock_holders_query("ccs", "o'neil")
+    assert "= hashtextextended('ccs:epoch:' || 'o''neil', 0);" in query
+
+
 def test_only_the_binding_offers_the_epoch_capability(tmp_path: Path) -> None:
     """The shipped registries keep a random label that never moves, so a
     caller finds nothing to advance on them."""
@@ -828,8 +833,8 @@ def test_session_members_refuse_an_unusable_token_before_sending(token: object) 
 
 def test_every_select_is_scoped_to_the_tenant() -> None:
     """Every read a binding module sends names the binding's tenant, except
-    the bind check, which reads the sentinel's reserved tenant, and the store's
-    clock, which reads nothing the store keeps; every function call passes the
+    the bind check, which reads the sentinel's reserved tenant, the store's
+    clock and names, which come from no table; every function call passes the
     tenant as its first argument."""
     constants = [(module.__name__, name, value) for module in _binding_modules() for name, value in vars(module).items()]
     statements = {f"{module}.{name}": (name, value) for module, name, value in constants if name.startswith("_SQL_")}
@@ -841,6 +846,9 @@ def test_every_select_is_scoped_to_the_tenant() -> None:
             continue
         if name == "_SQL_STORE_CLOCK":
             assert sql == f"SELECT {_vocab._STORE_CLOCK_SQL}"  # noqa: SLF001 - the vocabulary's own fragment
+            continue
+        if name == "_SQL_DESCRIBE_STORE":
+            assert " FROM " not in sql.replace(_vocab._STORE_CLOCK_SQL, "")  # noqa: SLF001 - as above
             continue
         assert re.search(r"\btenant_id = %s", sql), where
     for where, sql in calls.items():

@@ -24,13 +24,20 @@ from uuid import UUID, uuid4
 
 import pytest
 
+from ccs.adapters.claude_code.backend_pin import BackendPin, write_pin
+from ccs.cli import coherence_coordinator
 from ccs.coordinator.postgres import _epoch
-from ccs.coordinator.postgres.registry import PostgresArtifactRegistry, PostgresBindingError
+from ccs.coordinator.postgres.registry import (
+    PostgresArtifactRegistry,
+    PostgresBindingError,
+    PostgresRegistryConfig,
+)
 from ccs.coordinator.service import CoordinatorService
 from ccs.core.exceptions import CasRetryable
 from ccs.core.states import MESIState
 from ccs.testing.process_harness import ContenderSpec
 from tests.conformance import _pg_races as races
+from tests.workspace_pin_helpers import pin_for
 
 pytestmark = pytest.mark.real_substrate
 
@@ -164,7 +171,7 @@ def test_two_advances_at_once_give_two_numbers(store: races.RaceStore) -> None:
     ]
 
 
-def test_an_advance_is_seen_when_it_commits_and_nobody_waits_for_it(store: races.RaceStore) -> None:
+def test_an_advance_is_seen_when_it_commits_and_no_read_waits_for_it(store: races.RaceStore) -> None:
     """While one is in flight, a read, a new bind and a session's capture all
     answer the last committed number, under a wait too short to outlast it."""
     artifact = store.seed()
@@ -353,6 +360,91 @@ def test_a_burst_of_advances_outruns_the_clock_so_one_after_a_restore_can_fall_s
             registry.advance_epoch("again")
         ((kept,),) = _ask(store, "SELECT epoch FROM {sch}.epoch_advances WHERE reason = 'again'")
         assert fresh < kept < last and f"the advance to {kept} was" in str(refused.value)
+
+
+# --- the operator's command ---------------------------------------------------
+
+
+def _registry_for(store: races.RaceStore, tenant: str) -> PostgresArtifactRegistry:
+    config = PostgresRegistryConfig(
+        dsn=store.roles.url(), schema=store.roles.schema, tenant=tenant, require_app_role=True
+    )
+    return PostgresArtifactRegistry(config)
+
+
+def _pinned_workspace(store: races.RaceStore, root: Path) -> BackendPin:
+    """A workspace a coordinator has served from ``store``: its pin on disk,
+    and its tenant's number in the store."""
+    pin = pin_for(root)
+    registry = _registry_for(store, pin.tenant)
+    pin = pin_for(root, tenant=pin.tenant, store=registry.store_incarnation)
+    registry.close()
+    write_pin(root, pin)
+    return pin
+
+
+def _advance_command(monkeypatch: pytest.MonkeyPatch, store: races.RaceStore, root: Path) -> int:
+    """The command as an operator runs it, with ``store`` in its environment."""
+    monkeypatch.setenv("CCS_REGISTRY_URL", store.roles.url())
+    monkeypatch.setenv("CCS_REGISTRY_SCHEMA", store.roles.schema)
+    return coherence_coordinator.main(["--root", str(root), "--advance-epoch", "--reason", "put back from a dump"])
+
+
+def test_the_command_advances_the_pinned_tenant_while_its_coordinator_serves(
+    store: races.RaceStore, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    pin = _pinned_workspace(store, tmp_path)
+    serving = _registry_for(store, pin.tenant)
+    with store.registry() as bystander:
+        try:
+            before, other = serving.coordinator_epoch, bystander.coordinator_epoch
+            _until_the_clock_passes(store, int(before))
+            assert _advance_command(monkeypatch, store, tmp_path) == 0
+            after = serving.current_epoch()
+        finally:
+            serving.close()
+        assert bystander.current_epoch() == other, "another workspace's number moved"
+    out, err = capsys.readouterr()
+    assert int(after) > int(before)
+    assert f"from {before} to {after}" in out
+    ((database,),) = _ask(store, "SELECT current_database()::text")
+    assert f"database {database}, schema {store.roles.schema}, login {store.roles.app_role}, store clock " in out
+    assert err == ""
+    assert _ask(store, "SELECT tenant_id, epoch, reason, advanced_by FROM {sch}.epoch_advances") == [
+        (pin.tenant, int(after), "put back from a dump", store.roles.app_role)
+    ]
+
+
+def test_the_command_advances_nothing_in_a_store_the_workspace_is_not_pinned_to(
+    store: races.RaceStore, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    pin = _pinned_workspace(store, tmp_path)
+    ((before,),) = _ask(store, "SELECT epoch FROM {sch}.coordinator_epochs WHERE tenant_id = %s", pin.tenant)
+    with races.race_store() as another:
+        assert _advance_command(monkeypatch, another, tmp_path) == 2
+        assert _ask(another, "SELECT count(*) FROM {sch}.epoch_advances") == [(0,)]
+    assert "not advanced" in capsys.readouterr().err
+    assert _ask(store, "SELECT count(*) FROM {sch}.epoch_advances") == [(0,)]
+    assert _ask(store, "SELECT epoch FROM {sch}.coordinator_epochs WHERE tenant_id = %s", pin.tenant) == [(before,)]
+
+
+def test_a_command_held_up_by_an_open_advance_says_so_and_its_query_names_the_holder(
+    store: races.RaceStore, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    pin = _pinned_workspace(store, tmp_path)
+    with store.owner(autocommit=False) as advancing:
+        advancing.execute(f"SELECT {store.roles.schema}.advance_epoch(%s, 'left open')", (pin.tenant,))
+        assert _advance_command(monkeypatch, store, tmp_path) == 2
+        out, err = capsys.readouterr()
+        with store.owner() as administrator:
+            holders = administrator.execute(err.splitlines()[-1]).fetchall()
+        assert [pid for pid, *_ in holders] == [advancing.info.backend_pid]
+        advancing.rollback()
+        with store.owner() as administrator:
+            assert administrator.execute(err.splitlines()[-1]).fetchall() == []
+    assert out == ""
+    assert "not advanced" in err
+    assert _ask(store, "SELECT count(*) FROM {sch}.epoch_advances") == [(0,)]
 
 
 def test_an_advance_waits_for_its_commit_to_be_durable_whatever_the_session_asks(store: races.RaceStore) -> None:
