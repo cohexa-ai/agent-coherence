@@ -74,17 +74,8 @@ _EXEMPTIONS = (
     Exemption(
         "more than one coordinator on a tenant",
         "Not supported. Each call is decided in the store, and what a coordinator does in several calls is not. "
-        "The next two entries are cases a test records; there are others.",
-    ),
-    Exemption(
-        "two coordinators on one tenant, each asked for a free file",
-        "The holder check and the grant are separate calls, so both can admit a writer. The store keeps the later "
-        "grant and refuses the other writer's commit.",
-    ),
-    Exemption(
-        "two coordinators on one tenant, one of them handing a file off",
-        "The giver check and the grant are separate calls, so the giver can be admitted after its handoff. Neither "
-        "side can commit until that grant or the handoff ends.",
+        "A write grant is one call. A read that takes a grant, a commit under a write grant and a release are "
+        "several, and so is a commit's check that its writer has not handed the file off.",
     ),
     Exemption(
         "another server version",

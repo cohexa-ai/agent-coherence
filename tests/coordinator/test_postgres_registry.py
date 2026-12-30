@@ -48,13 +48,19 @@ from ccs.coordinator.registry_protocol import (
     LivenessSweepStore,
     RegistryBase,
     SqliteExtended,
+    WriteAcquireStore,
+    WriteGrant,
+    WriteRequest,
 )
 from ccs.coordinator.sqlite_registry import SqliteArtifactRegistry
 from ccs.core.basis import EffectBasisMember
 from ccs.core.exceptions import (
     CasIndeterminate,
     CasRetryable,
+    CoherenceError,
     ForgetRefused,
+    GiverFenced,
+    OtherHolder,
     RegistryLockTimeout,
     RetentionNotDeclared,
     WatchdogAbandoned,
@@ -837,6 +843,7 @@ def test_the_mutation_scan_sees_a_direct_write(source: str) -> None:
         set(MEMBER_CLASSIFICATION) - {"coordinator_epoch", "retention_meta"} - POSTGRES_STORELESS_MEMBERS
         | {name for name in dir(LivenessSweepStore) if not name.startswith("_")}
         | {name for name in dir(CoordinatorEpochStore) if not name.startswith("_")}
+        | {name for name in dir(WriteAcquireStore) if not name.startswith("_")}
     ),
 )
 def test_hosted_members_take_the_registry_lock(member: str) -> None:
@@ -849,8 +856,8 @@ def test_hosted_members_take_the_registry_lock(member: str) -> None:
 
 
 def test_transition_flags_follow_the_shipped_trigger_sets() -> None:
-    """The store never keeps its own copy of the trigger sets: the flags are
-    computed from the shipped ones, for every trigger they name."""
+    """The flags the binding sends are computed from the shipped trigger sets,
+    for every trigger they name."""
     from ccs.coordinator.registry_protocol import (  # noqa: PLC0415
         CLAIM_CAPTURE_TRIGGERS,
         EPOCH_BUMP_TRIGGERS,
@@ -864,6 +871,99 @@ def test_transition_flags_follow_the_shipped_trigger_sets() -> None:
         assert flags.reclaims is (trigger in SWEEP_RECLAIM_TRIGGERS), trigger
         assert flags.captures_claim is (trigger in CLAIM_CAPTURE_TRIGGERS), trigger
         assert flags.promotes_commit is (trigger == "commit"), trigger
+
+
+# --- the write grant ---------------------------------------------------------------
+
+
+def _asking(row: tuple, monkeypatch: pytest.MonkeyPatch) -> tuple[PostgresArtifactRegistry, list[tuple]]:
+    """A registry whose store answers ``row`` to every change it is asked for,
+    and those changes."""
+    reg, sent = _unbound(), []
+    monkeypatch.setattr(reg, "_mutate", lambda *call: (sent.append(call), [row])[1], raising=False)
+    return reg, sent
+
+
+def _write_row(outcome: str, **fields: object) -> tuple:
+    """One row of the store's answer to a write, the fields it does not name
+    left out as the store leaves them."""
+    names = ("current_version", "holder", "successor", "version_at_transfer", "ended_agents", "ended_states")
+    return (outcome, *(fields.pop(name, None) for name in names), *fields)
+
+
+@pytest.mark.parametrize("if_unheld", [False, True])
+def test_a_write_is_one_call_whose_row_is_the_grant(monkeypatch: pytest.MonkeyPatch, if_unheld: bool) -> None:
+    artifact, agent, identity, reader, writer = (uuid4() for _ in range(5))
+    row = _write_row(
+        "win", current_version=3, ended_agents=[reader.hex, writer.hex], ended_states=["SHARED", "MODIFIED"]
+    )
+    reg, sent = _asking(row, monkeypatch)
+    monkeypatch.setattr(time, "time", lambda: 1234.5)
+
+    granted = reg.acquire_write(
+        WriteRequest(artifact_id=artifact, agent_id=agent, identity=identity, if_unheld=if_unheld)
+    )
+
+    assert granted == WriteGrant(version=3, ended=((reader, MESIState.SHARED), (writer, MESIState.MODIFIED)))
+    ((statement, about, params),) = sent
+    assert "{sch}.acquire_write(" in statement and about == artifact
+    assert params == (artifact.hex, agent.hex, identity.hex, if_unheld, 1234.5)
+    assert statement.count("%s") == 1 + len(params)
+
+
+@pytest.mark.parametrize("tick", ["1", True, 1.0, None])
+def test_a_write_with_a_tick_that_is_no_int_asks_the_store_nothing(
+    monkeypatch: pytest.MonkeyPatch, tick: object
+) -> None:
+    """The store does not keep the tick, but the signals carry it."""
+    reg, sent = _asking(_write_row("win", current_version=1, ended_agents=[], ended_states=[]), monkeypatch)
+    asked = WriteRequest(artifact_id=uuid4(), agent_id=uuid4(), identity=uuid4(), issued_at_tick=tick)
+    with pytest.raises(ValueError, match="^issued_at_tick must be an int"):
+        reg.acquire_write(asked)
+    assert sent == []
+
+
+def test_a_refused_write_names_what_refused_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    artifact, other = uuid4(), uuid4()
+    asked = WriteRequest(artifact_id=artifact, agent_id=uuid4(), identity=uuid4())
+
+    given, _ = _asking(_write_row("handed_off", current_version=2, successor=other.hex, version_at_transfer=2), monkeypatch)
+    with pytest.raises(GiverFenced) as fenced:
+        given.acquire_write(asked)
+    assert (fenced.value.artifact_id, fenced.value.successor, fenced.value.version_at_transfer) == (artifact, other, 2)
+
+    held, _ = _asking(_write_row("other_holder", current_version=2, holder=other.hex), monkeypatch)
+    with pytest.raises(OtherHolder) as refused:
+        held.acquire_write(asked)
+    assert (refused.value.artifact_id, refused.value.holder_agent_id) == (artifact, other)
+
+
+def test_an_answer_this_registry_does_not_know_is_neither_a_grant_nor_a_refusal(monkeypatch: pytest.MonkeyPatch) -> None:
+    reg, _ = _asking(_write_row("perhaps"), monkeypatch)
+    with pytest.raises(pg_registry.PostgresBindingError, match="perhaps") as raised:
+        reg.acquire_write(WriteRequest(artifact_id=uuid4(), agent_id=uuid4(), identity=uuid4()))
+    assert not isinstance(raised.value, CoherenceError)
+
+
+def test_a_write_whose_answer_was_lost_is_reported_as_unknown() -> None:
+    """The grant may stand, with every other copy ended."""
+    reg = _bound_registry(_RecordingDriver(row=_bind_row()))
+    reg._conn = _DroppingConnection()  # noqa: SLF001
+    with pytest.raises(CasIndeterminate):
+        reg.acquire_write(WriteRequest(artifact_id=uuid4(), agent_id=uuid4(), identity=uuid4()))
+
+
+def test_the_stores_write_moves_agents_with_the_flags_the_binding_would_send() -> None:
+    """The function holds what a write's trigger means, since it moves every
+    agent itself. Each move is one call of the store's own transition."""
+    from tests.coordinator.test_postgres_provisioning import _function_ddl  # noqa: PLC0415
+
+    ddl = _function_ddl(provisioning.render_provisioning_sql(_SCHEMA, provisioning._PROVISIONING_ROLE), "acquire_write")
+    flags = pg_registry._TransitionFlags.for_trigger("write")
+    moves = re.findall(r"set_agent_state\(p_tenant_id, p_artifact_id, \w+, '(\w+)', 'write', 0, (\w+), (\w+), (\w+)\)", ddl)
+    meant = tuple(str(flag).lower() for flag in (flags.bumps_epoch, flags.reclaims, flags.captures_claim))
+    assert moves == [("INVALID", *meant), ("EXCLUSIVE", *meant)] and flags.promotes_commit is False
+    assert ddl.index("UPDATE anchor ") < ddl.index("SELECT a.version") < ddl.index("set_agent_transient(")
 
 
 class _FailingConnection:
@@ -2830,7 +2930,7 @@ def _tenant_rows(cur, tenant: str) -> tuple:
     tables = (
         "artifacts", "agent_states", "anchor", "session_pins", "session_meta", "commit_tokens", "removed_names",
         "retired_artifact_ids", "caller_principals", "heartbeats", "pending_notices", "foreign_write_counters",
-        "foreign_write_observations", "foreign_write_uncoverable", "conflict_counters",
+        "foreign_write_observations", "foreign_write_uncoverable", "conflict_counters", "transfer_records",
     )
     for table in tables:
         cur.execute(f"SELECT * FROM {_SCHEMA}.{table} WHERE tenant_id = %s", (tenant,))
@@ -2916,6 +3016,44 @@ def test_writes_in_one_tenant_leave_another_tenants_rows_alone(store) -> None:
     with store.owner() as conn, conn.cursor() as cur:
         assert _tenant_rows(cur, _OTHER_TENANT) == before
         assert reg.get_artifact(x).version == 5
+
+
+def _busy_elsewhere(store, giver: UUID) -> UUID:
+    """An artifact both tenants hold, free in this one. In the other, ``giver``
+    handed it on, the handoff is live, and an agent this tenant does not know
+    holds the write grant."""
+    from ccs.coordinator.registry_protocol import TransferRequest  # noqa: PLC0415
+
+    artifact = uuid4()
+    with store.owner() as conn, conn.cursor() as cur:
+        for tenant in (_TENANT, _OTHER_TENANT):
+            _seed(cur, artifact, tenant=tenant)
+        _seed_state(cur, artifact, giver, {"state": "SHARED", "read_generation": 0}, tenant=_OTHER_TENANT)
+    other = store.registry(_OTHER_TENANT)
+    handed = TransferRequest(giver=giver, successor=uuid4(), holders={artifact: giver}, successor_known=True)
+    assert [outcome.transferred for outcome in other.transfer_grants(handed, tick=2, now_unix=1000.0)] == [True]
+    other.set_agent_state(artifact, uuid4(), MESIState.EXCLUSIVE, trigger="write", tick=3)
+    assert other.get_transfer_record(artifact)[1] is True
+    return artifact
+
+
+@pytest.mark.real_substrate
+def test_a_write_grant_neither_sees_nor_ends_what_another_tenant_holds(store) -> None:
+    """Another tenant's writer does not refuse it, its handoff does not fence
+    the giver here, and its copies are neither ended nor named."""
+    writer = uuid4()
+    artifact = _busy_elsewhere(store, writer)
+    with store.owner() as conn, conn.cursor() as cur:
+        before = _tenant_rows(cur, _OTHER_TENANT)
+
+    reg = store.registry()
+    asked = WriteRequest(artifact_id=artifact, agent_id=writer, identity=writer, if_unheld=True)
+    assert reg.acquire_write(asked) == WriteGrant(version=1, ended=())
+
+    assert (reg.get_state_map(artifact), reg.get_transient_map(artifact)) == ({writer: MESIState.EXCLUSIVE}, {})
+    assert reg.get_transfer_record(artifact) is None
+    with store.owner() as conn, conn.cursor() as cur:
+        assert _tenant_rows(cur, _OTHER_TENANT) == before
 
 
 @pytest.mark.real_substrate

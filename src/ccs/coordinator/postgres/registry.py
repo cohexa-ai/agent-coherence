@@ -47,7 +47,7 @@ Layout. This module composes the class from one mixin per family, each in its
 own private module over the binding's leaf ``_wire``: the connection, the
 guard and the core reads (``_connection``), the conflict counts and callbacks
 (``_counters``), the commits and transitions (``_arbitration``, built on the
-counts), registration, removal and an artifact's body reads
+counts), the write grant (``_writes``), registration, removal and an artifact's body reads
 (``_lifecycle``), sessions, checkpoints, transfer records, caller
 principals, heartbeats, reclamation records and forgetting an agent
 (``_agents``), the sweep (``_liveness``), preemption notices (``_notices``), foreign-write detection
@@ -102,8 +102,8 @@ generation WINS. Only a PRESENT and superseded read-generation is REJECTED. A
 reclaim-zombie is never absent, so admit-on-absent removes no coverage.
 
 Across hosts, each call is atomic, not each sequence of calls. The
-coordinator's own multi-call paths (write, fetch, invalidate, release, and
-the not-held refusal's generation pair) were atomic only because one process
+coordinator's own multi-call paths (fetch, invalidate, release, and the
+not-held refusal's generation pair) were atomic only because one process
 held its registry lock across them. ``abort_guard`` still takes this
 registry's in-process lock, with its deadline and abort semantics, but a
 writer on another host does not wait for it. The store keeps the single
@@ -122,17 +122,27 @@ lost:
 - A commit the store refuses after the coordinator marked the committer's
   transient (the persist's write-grant refusal, or a refused promotion)
   leaves that transient for the transient sweep to clear.
-- Two writers on two hosts can both pass a write's holder check; the second
-  revokes the first's fresh grant, and the first writer's later persist or
-  commit is refused.
-- A grant refused with ``OtherHolder`` leaves the path's earlier writes
-  (transients, peers moved to INVALID) for the transient sweep to clear.
+- A read that takes a grant (``CoordinatorService.fetch``) looks at the
+  holders and then grants in later calls. When one of those is refused with
+  ``OtherHolder``, the reader's own transient is left for the transient sweep
+  to clear.
 - A transfer record's status write relabels whatever record the path holds
   when it runs. When another host supersedes the record between a caller's
-  read and its status write (settling a handoff, or labelling it after an
-  acquire), the new record takes the label meant for the old one and the
-  caller is told its write landed. A status write conditioned on the record
-  read is not offered yet.
+  read and its status write (settling a handoff, or labelling it after a won
+  compare-and-swap commit), the new record takes the label meant for the old
+  one and the caller is told its write landed. No status write is conditioned
+  on the record read.
+
+A write grant is one call. ``one_step_operations`` names ``acquire_write``, so
+the coordinator sends a write whole, and the store does the rest in one
+transaction under the artifact's anchor. It refuses the giver of a handoff that
+is still live, then, when the caller asked for it, a writer that would displace
+another holder. Else it ends every other agent's copy, gives the caller
+EXCLUSIVE and labels the live handoff. A refusal leaves nothing behind but the
+anchor's count, and a call that fails leaves nothing at all, unless its answer
+was lost: then the grant may stand. What it does not see is a commit that was
+recorded through another process and whose bytes are not on disk yet: that mark
+is in the memory of the process that recorded the commit.
 
 Registration. Registering, resolving and removing an artifact each take a
 lock on its name in the store, so two coordinators resolving one new name get
@@ -404,6 +414,7 @@ from ccs.coordinator.postgres._wire import _Kind as _Kind
 from ccs.coordinator.postgres._wire import _require_int as _require_int
 from ccs.coordinator.postgres._wire import _session_options as _session_options
 from ccs.coordinator.postgres._wire import _tcp_bounds as _tcp_bounds
+from ccs.coordinator.postgres._writes import _WriteMixin
 from ccs.coordinator.registry_protocol import TransferDecision, TransferPathView, TransferRequest, decide_transfer_grant
 from ccs.core.exceptions import RetentionNotDeclared
 
@@ -428,6 +439,7 @@ class PostgresArtifactRegistry(
     _DetectionMixin,
     _EffectMixin,
     _EpochMixin,
+    _WriteMixin,
     _SnapshotMixin,
 ):
     """The coordinator's registry on a shared Postgres store. See the module
@@ -442,6 +454,9 @@ class PostgresArtifactRegistry(
     # The store decides each reclaim by its own clock, so the service calls its
     # sweep and refuses the two passes that compare stamps with a caller's tick.
     liveness_record = BACKEND_SOURCED_LIVENESS
+    # The coordinator's sequences this store takes in one call, each a method of
+    # that name; the service runs the others itself (ccs.coordinator.store_steps).
+    one_step_operations = frozenset({"acquire_write"})
     # What this binding declares at its tier. A plain class attribute, so it is
     # read without a store.
     tier_record = POSTGRES_TIER_RECORD

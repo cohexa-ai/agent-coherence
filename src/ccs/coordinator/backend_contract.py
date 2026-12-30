@@ -305,12 +305,14 @@ _MEMBER_CONTRACTS: tuple[MemberContract, ...] = (
         "An opted-in write's holder check (write(..., if_unheld=True)) also "
         "reads it before the first state write: a service-layer precondition "
         "whose atomicity with the grant comes from the write path's abort_guard "
-        "hold, so it holds among the writers of one service. With a second "
-        "coordinator on one Postgres tenant, which is not supported, another "
-        "grant can land between the check and this one: both writers can be "
-        "admitted, and the store then keeps the later grant and refuses the "
-        "other writer's commit. A backend that is to serve several coordinators "
-        "must check and grant in one call.",
+        "hold, so it holds among the writers of one service. A backend that is "
+        "to serve several coordinators must check and grant in one call. A "
+        "registry whose store does names acquire_write in one_step_operations "
+        "(WriteAcquireStore), as the Postgres registry does: a write there is "
+        "that one call and does not read this member, so of two coordinators "
+        "asked for a free file one is refused, naming the other's writer. A "
+        "fetch still reads it and grants in a later call. More than one "
+        "coordinator on a tenant is not supported all the same.",
     ),
     # ---- INDEPENDENT (base) -----------------------------------------------
     MemberContract(
@@ -734,12 +736,13 @@ _MEMBER_CONTRACTS: tuple[MemberContract, ...] = (
         "The giver fence built on it is a service-layer precondition, not a "
         "registry leg: its atomicity with the write comes from the service "
         "reading it inside the write path's abort_guard hold, so it holds among "
-        "the writers of one service. With a second coordinator on one Postgres "
-        "tenant, which is not supported, a handoff can land between this read "
-        "and the giver's write grant: the giver is admitted, and neither it nor "
-        "its successor can commit until that grant or the handoff ends. A backend that is to "
-        "serve several coordinators must read the record in the call that "
-        "writes.",
+        "the writers of one service. A backend that is to serve several "
+        "coordinators must read the record in the call that writes. The "
+        "Postgres registry does so for a write grant, in the one call "
+        "acquire_write names (WriteAcquireStore), so a giver whose handoff "
+        "landed through another coordinator is refused. A commit still reads "
+        "the record first and lands in a later call. More than one coordinator "
+        "on a tenant is not supported all the same.",
     ),
     # ---- INDEPENDENT / READ_ONLY (sqlite_extended) ------------------------
     MemberContract(

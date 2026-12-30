@@ -42,6 +42,7 @@ import time
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
 from threading import Event
+from types import MappingProxyType
 from typing import (
     Any,
     Iterable,
@@ -419,6 +420,10 @@ HANDOFF_TRIGGER: str = "handoff"
 # one value: a site that spelled it differently would release without moving
 # the epoch. Wire-stable, as HANDOFF_TRIGGER is.
 RELEASE_TRIGGER: str = "invalidate"
+# WRITE_TRIGGER: the trigger a write's grant moves under, the writer's own to
+# EXCLUSIVE and every copy it ends to INVALID. In none of the sets below; the
+# note under EPOCH_BUMP_TRIGGERS says why.
+WRITE_TRIGGER: str = "write"
 # EPOCH_BUMP_TRIGGERS: the triggers under which LEAVING M/E moves the ownership
 # epoch, whatever state the agent lands in: INVALID, or SHARED on the holder's
 # own release. The rule is not "the sweep did it" but "a write-claim was
@@ -589,6 +594,49 @@ class TransferRecord:
     counterparty: UUID | None
     created_at: float
     updated_at: float
+
+
+# INVALIDATION_MARKS: the in-flight mark a write leaves on a copy it ends, by
+# the state the copy had. INVALID has none: such a copy is already ended.
+INVALIDATION_MARKS: Mapping[MESIState, TransientState] = MappingProxyType(
+    {
+        MESIState.SHARED: TransientState.SIA,
+        MESIState.EXCLUSIVE: TransientState.EIA,
+        MESIState.MODIFIED: TransientState.MSA,
+    }
+)
+
+
+@dataclass(frozen=True, kw_only=True)
+class WriteRequest:
+    """One agent's request to take an artifact for writing, as
+    :meth:`WriteAcquireStore.acquire_write` decides it.
+
+    - ``agent_id`` -- the agent that takes the grant. Any other agent is
+      another holder, a subagent's parent included.
+    - ``identity`` -- the session-level identity the handoff rules compare: a
+      handoff names a session, whichever of its agents writes.
+    - ``if_unheld`` -- take the artifact only if no other agent holds it for
+      writing.
+    - ``issued_at_tick`` -- the caller's tick, which the signals carry. A
+      registry whose store keeps the time refuses one it cannot take before it
+      asks the store, and does not store it.
+    """
+
+    artifact_id: UUID
+    agent_id: UUID
+    identity: UUID
+    if_unheld: bool = False
+    issued_at_tick: int = 0
+
+
+@dataclass(frozen=True)
+class WriteGrant:
+    """A write grant the store gave: the artifact's version, and every agent
+    whose copy it ended with the state that copy had."""
+
+    version: int
+    ended: tuple[tuple[UUID, MESIState], ...]
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -1920,6 +1968,36 @@ class LivenessSweepStore(Protocol):
 
     def store_clock(self) -> int:
         """The store's clock now, in the unit of its stamps."""
+        ...
+
+
+@runtime_checkable
+class WriteAcquireStore(Protocol):
+    """A write grant decided by the store in one step, deliberately NOT part
+    of :class:`RegistryBase` or :class:`SqliteExtended`, for the reason
+    :class:`EffectRecordStore` gives.
+
+    On the in-memory and SQLite registries the coordinator checks who may
+    write and then grants, in several calls under the registry's lock, which
+    every writer of theirs waits for. A store other processes write to has no
+    such lock, so another write or a handoff could land between the check and
+    the grant. A registry whose store does both in one call names
+    ``acquire_write`` in its ``one_step_operations``, and the service then
+    makes that call (:mod:`~ccs.coordinator.store_steps`). It acts on one
+    artifact, so only a registry that keeps names exact may offer it: with a
+    fold index one file can have several.
+    """
+
+    def acquire_write(self, request: WriteRequest) -> WriteGrant:
+        """Decide and apply one write grant, in one atomic step and in this
+        order: the giver of a live handoff is refused with ``GiverFenced``;
+        with ``if_unheld``, an artifact another agent holds for writing is
+        refused with ``OtherHolder`` naming that agent; every other agent's
+        copy goes INVALID, marked as :data:`INVALIDATION_MARKS` says; the
+        agent goes EXCLUSIVE; and a handoff that was live is labelled
+        completed when its successor writes, overtaken when anyone else does.
+        A refusal changes no state, mark or label. A missing artifact raises
+        ``KeyError``."""
         ...
 
 

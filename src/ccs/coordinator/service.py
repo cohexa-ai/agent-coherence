@@ -130,6 +130,7 @@ from ccs.core.types import (
 from .fold_merge import FOLD_MERGE_PREEMPTER_ID, FOLD_MERGE_TRIGGER, index_key_of
 from .liveness_clock import liveness_store, stamps_are_caller_ticks
 from .registry_protocol import (
+    INVALIDATION_MARKS,
     RELEASE_TRIGGER,
     SWEEP_NO_GRANT_TIME,
     SWEEP_RECLAIM_TRIGGERS,
@@ -144,8 +145,11 @@ from .registry_protocol import (
     SqliteExtended,
     TransferRecord,
     TransferRequest,
+    WriteAcquireStore,
+    WriteRequest,
 )
 from .sqlite_registry import row_registration
+from .store_steps import write_acquire_store
 
 # The write-claim states, as one membership set (mirrors the registries' _M_OR_E_STATES).
 _M_OR_E_STATES: frozenset[MESIState] = frozenset({MESIState.MODIFIED, MESIState.EXCLUSIVE})
@@ -2660,8 +2664,11 @@ class CoordinatorService:
         another composite holding it EXCLUSIVE or MODIFIED refuses the write
         with :class:`OtherHolder`, and nothing changes. The check runs inside
         the same hold as the grant, so two such writers never both win, among
-        the writers of this one service: a second read-write registry on the
-        same store is outside that hold.
+        the writers of this one service. On a registry whose store takes a
+        write in one call
+        (:class:`~ccs.coordinator.registry_protocol.WriteAcquireStore`) the
+        store makes every check but the commit-landing one, the grant and the
+        label together, so that also holds between services on one store.
 
         ``editor_probe`` is the writer's probe of its file, taken outside the
         hold, or :class:`ProbeFailed`; ``None`` (the default) skips the
@@ -2676,7 +2683,8 @@ class CoordinatorService:
         failed probe shows nothing, and a mark whose committer's probe failed
         is lifted by no probe); ``COMMIT_LANDING_TTL_SEC`` passes since it was
         set. The refusal's ``expires_in_sec`` is the whole-second ceiling of
-        the time left.
+        the time left. The marks are this service's own, so a commit that is
+        landing through another one is not seen.
 
         Returns the invalidation signals as a :class:`WriteSignals`, a list.
         Its ``commit_landing_expired_admit`` is True when this admit passed a
@@ -2706,8 +2714,16 @@ class CoordinatorService:
         if_unheld: bool = False,
         editor_probe: FileProbe | ProbeFailed | None = None,
     ) -> WriteSignals:
-        artifact = self._require_artifact(artifact_id)
         identity = caller if caller is not None else agent_id
+        store = write_acquire_store(self.registry)
+        if store is not None:
+            request = WriteRequest(
+                artifact_id=artifact_id, agent_id=agent_id, identity=identity, if_unheld=if_unheld,
+                issued_at_tick=issued_at_tick,
+            )
+            landing = self._check_landing_before_the_store(request, editor_probe)
+            return self._write_in_the_store(store, request, landing)
+        artifact = self._require_artifact(artifact_id)
         # Before the acquire: a giver's re-acquire must never invalidate
         # the successor's read and then meet it as another holder. Every row
         # of the fold bucket, since the acquire demotes the writers of all.
@@ -2723,11 +2739,8 @@ class CoordinatorService:
             # Before the first state write, so a refusal changes nothing,
             # transfer labels included.
             self._refuse_other_holder(artifact_id, agent_id)
-        # Every refusal has passed. Only an admit drops the lifted marks, so
-        # one the bound lifted is still there for the next admit to count if
-        # this write was refused.
-        for row_id in landing.lifted:
-            del self._commit_landing_marks[row_id]
+        # Every refusal has passed.
+        self._drop_lifted_marks(landing)
         self.registry.set_agent_transient(
             artifact_id,
             agent_id,
@@ -2742,7 +2755,7 @@ class CoordinatorService:
         for peer_id, state in self.registry.get_state_map(artifact_id).items():
             if peer_id == agent_id or state == MESIState.INVALID:
                 continue
-            transient = _invalidation_transient_for_state(state)
+            transient = INVALIDATION_MARKS.get(state)
             if transient is not None:
                 self.registry.set_agent_transient(
                     artifact_id,
@@ -2767,6 +2780,46 @@ class CoordinatorService:
         self._validate_single_writer(artifact_id)
         self._label_live_transfer(admitted, identity)
         return WriteSignals(signals, commit_landing_expired_admit=landing.expired)
+
+    def _check_landing_before_the_store(
+        self, request: WriteRequest, editor_probe: FileProbe | ProbeFailed | None
+    ) -> _LandingCheck:
+        """The commit-landing check ahead of a write the store decides. Its
+        marks are in this process, so the store cannot make it. With a mark to
+        check, the giver of a live handoff is refused here first, so it is told
+        so whichever refusal comes; the store judges it again. Changes nothing.
+        Caller holds the abort guard."""
+        if editor_probe is None or not self._commit_landing_marks:
+            return _LandingCheck()
+        artifact = self._require_artifact(request.artifact_id)
+        self._refuse_handed_off_giver(request.artifact_id, request.identity)
+        return self._refuse_commit_landing(artifact, request.identity, editor_probe)
+
+    def _write_in_the_store(
+        self, store: WriteAcquireStore, request: WriteRequest, landing: _LandingCheck
+    ) -> WriteSignals:
+        """Take the artifact by the store's one call. Caller holds the abort
+        guard, which keeps this process's calls apart; the store keeps every
+        other's."""
+        try:
+            grant = store.acquire_write(request)
+        except KeyError:
+            raise CoherenceError(f"artifact_not_found artifact={request.artifact_id}") from None
+        self._drop_lifted_marks(landing)
+        return WriteSignals(
+            (
+                InvalidationSignal(
+                    artifact_id=request.artifact_id,
+                    new_version=grant.version,
+                    issued_at_tick=request.issued_at_tick,
+                    issuer_agent_id=request.agent_id,
+                    victim_agent_id=ended_id,
+                    victim_state=state,
+                )
+                for ended_id, state in grant.ended
+            ),
+            commit_landing_expired_admit=landing.expired,
+        )
 
     def upgrade(
         self,
@@ -2908,7 +2961,7 @@ class CoordinatorService:
         for peer_id, state in self.registry.get_state_map(artifact_id).items():
             if peer_id == agent_id or state == MESIState.INVALID:
                 continue
-            transient = _invalidation_transient_for_state(state)
+            transient = INVALIDATION_MARKS.get(state)
             if transient is not None:
                 self.registry.set_agent_transient(
                     artifact_id,
@@ -4062,7 +4115,7 @@ class CoordinatorService:
 
     # ------------------------------------------------------------------
     # Targeted grant handoff (#185): transfer, accept, decline and
-    # withdraw; the giver fence every write path consults; and the
+    # withdraw; the giver fence the write paths here consult; and the
     # completion or overtake an admitted acquire or win records.
     # ------------------------------------------------------------------
 
@@ -4139,9 +4192,11 @@ class CoordinatorService:
         return self._settle_transfer(_WITHDRAW, artifact_id=artifact_id, caller=caller, abort=abort)
 
     def live_handoff_given_by(self, artifact_id: UUID, identity: UUID) -> TransferRecord | None:
-        """The giver predicate, the one read every write path consults: the
-        live transfer record of ``artifact_id`` whose giver is ``identity``, or
-        ``None``.
+        """The giver predicate, the one read the write paths of this service
+        consult: the live transfer record of ``artifact_id`` whose giver is
+        ``identity``, or ``None``. A registry whose store takes a write in one
+        call (``WriteAcquireStore``) applies the same rule there itself, so a
+        change here is made there too.
 
         Present-record, like the read-generation fence's admit-on-absent: a path
         with NO record fences nobody, so a plain optimistic writer is never
@@ -4238,6 +4293,13 @@ class CoordinatorService:
                 expires_in_sec = math.ceil(bound - (now - mark.set_at))
                 raise CommitLanding(artifact.name, mark.version, expires_in_sec)
         return _LandingCheck(tuple(lifted), expired)
+
+    def _drop_lifted_marks(self, landing: _LandingCheck) -> None:
+        """Drop the marks an admitted write passed. Only an admit drops them,
+        so one the bound lifted is still there for the next admit to count if a
+        write was refused."""
+        for row_id in landing.lifted:
+            del self._commit_landing_marks[row_id]
 
     def _fold_bucket_peers(self, artifact_id: UUID) -> list[UUID]:
         """The artifact's fold-bucket siblings; none on a registry that keeps
@@ -4992,16 +5054,6 @@ def _landing_shown(
         and probe.taken_at > mark.set_at
         and probe != mark.committer_probe
     )
-
-
-def _invalidation_transient_for_state(state: MESIState) -> TransientState | None:
-    if state == MESIState.SHARED:
-        return TransientState.SIA
-    if state == MESIState.EXCLUSIVE:
-        return TransientState.EIA
-    if state == MESIState.MODIFIED:
-        return TransientState.MSA
-    return None
 
 
 def _cas_corruption(

@@ -2164,6 +2164,14 @@ class LivenessSourceMismatch(CoherenceError):
     Message only, so it pickles whole across a process boundary."""
 
 
+class StoreStepUnavailable(CoherenceError):
+    """A registry declares that its store takes one of the coordinator's
+    sequences in one call and does not offer the call, or its declaration could
+    not be read. Nothing was changed. Never answered by running the sequence:
+    another process's write could then land in the middle of it.
+    Message only, so it pickles whole across a process boundary."""
+
+
 class EffectInputInvalid(CoherenceError, ValueError):
     """An effect verb's input is outside its bounds: the key, the payload
     digest, the basis members, an identity, the settled state, the evidence

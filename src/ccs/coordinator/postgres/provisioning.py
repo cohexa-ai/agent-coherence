@@ -19,8 +19,9 @@ checkpoint writes, the transfer-record functions, ``register_artifact``,
 ``record_detection_tick``, ``record_detection_uncoverable``,
 ``record_foreign_write`` and ``clear_detection_edges``, and the effect-record
 functions ``effect_read``, ``effect_basis_view``, ``effect_begin_apply`` and
-``effect_settle_apply``, and the coordinator epoch's ``start_epoch``,
-``current_epoch`` and ``advance_epoch``), the commit decision
+``effect_settle_apply``, the coordinator epoch's ``start_epoch``,
+``current_epoch`` and ``advance_epoch``, and ``acquire_write``, which checks
+and gives a write grant in one call), the commit decision
 ``decide_commit_cas`` that ``commit_cas`` calls, and their privileges.
 This module only emits text, as
 :func:`ccs.adapters.coherent_row.provisioning_sql` does: it imports no
@@ -325,7 +326,7 @@ Layout. This module assembles the script. Each family's tables and functions
 are rendered by its own private module (commits, sessions, checkpoints,
 transfers, the artifact lifecycle, caller principals, heartbeats and agent
 records, the sweep, notices, foreign-write detection, conflict counts, effect
-records, the coordinator epoch)
+records, the coordinator epoch, the write grant)
 over the shared names in ``_vocab``, and joined here in a fixed order;
 :func:`_signatures` lists every function once, in the order REVOKE and GRANT
 name them, and GRANT leaves out the owner's own.
@@ -370,8 +371,10 @@ from ccs.coordinator.postgres._ddl_notices import render_notice_functions, rende
 from ccs.coordinator.postgres._ddl_principals import render_principal_functions, render_principal_tables
 from ccs.coordinator.postgres._ddl_sessions import render_session_functions, render_session_tables
 from ccs.coordinator.postgres._ddl_transfers import render_transfer_functions, render_transfer_tables
+from ccs.coordinator.postgres._ddl_writes import render_write_functions
 from ccs.coordinator.postgres._upgrade_steps import UPGRADE_STEPS
 from ccs.coordinator.postgres._vocab import (
+    _ACQUIRE_WRITE_ARG_TYPES,
     _ADVANCE_EPOCH_ARG_TYPES,
     _ARBITRATION_ARG_TYPES,
     _BASIS_ARG_TYPES,
@@ -607,6 +610,7 @@ def _signatures(sch: str) -> list[str]:
         f"{sch}.start_epoch({_START_EPOCH_ARG_TYPES})",
         f"{sch}.current_epoch({_CURRENT_EPOCH_ARG_TYPES})",
         f"{sch}.advance_epoch({_ADVANCE_EPOCH_ARG_TYPES})",
+        f"{sch}.acquire_write({_ACQUIRE_WRITE_ARG_TYPES})",
         _SCHEMA_VERSION_SIG.format(sch=sch),
     ]
 
@@ -669,6 +673,7 @@ def _render_families(sch: str) -> str:
         render_notice_functions(sch),
         render_detection_functions(sch),
         render_epoch_functions(sch),
+        render_write_functions(sch),
     )
     return "\n\n".join(slices)
 
