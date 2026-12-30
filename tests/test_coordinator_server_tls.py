@@ -611,8 +611,18 @@ def test_the_example_gives_the_client_the_ca_certificate_and_no_key() -> None:
     script = (_EXAMPLE / "docker" / "coordinator_entry.sh").read_text(encoding="utf-8")
     into_the_shared_volume = [line.split()[-2:] for line in script.splitlines() if " /ca/" in line]
     assert into_the_shared_volume == [["/tls/ca.pem", "/ca/ca.pem"]]
-    assert _compose_service("client")["volumes"] == ["coordstate:/coord/.coherence:ro", "ca:/ca:ro"]
+    assert _compose_service("client")["volumes"] == ["coordstate:/coord:ro", "ca:/ca:ro"]
     assert "/tls" not in " ".join(_compose_service("coordinator")["volumes"])
+
+
+def test_the_example_keeps_its_state_in_a_store_only_the_coordinator_reaches() -> None:
+    store, coordinator, client = map(_compose_service, ("store", "coordinator", "client"))
+    socket = "storesocket:/var/run/postgresql"
+    assert store["network_mode"] == "none" and "ports" not in store
+    assert socket in store["volumes"] and socket in coordinator["volumes"]
+    assert "storesocket" not in " ".join(client["volumes"])
+    assert coordinator["environment"]["CCS_REGISTRY_URL"].endswith("host=/var/run/postgresql")
+    assert "CCS_REGISTRY_URL" not in client["environment"]
 
 
 def test_the_example_connects_over_https_with_that_certificate() -> None:

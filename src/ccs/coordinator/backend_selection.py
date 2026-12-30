@@ -342,6 +342,12 @@ _FOLD_MEMBERS = ("file_rows_for_fold", "build_fold_index", "merge_fold_group")
 _ABSENT = object()
 
 
+def backend_compares_epoch(kind: str) -> bool:
+    """Whether the commits of backend ``kind`` compare the coordinator epoch
+    they name, as its class declares it. Nothing is built or reached."""
+    return _declared(_BACKENDS[kind](), "compares_coordinator_epoch") is True
+
+
 def open_selected_registry(
     selection: BackendSelection, arguments: RegistryArguments, tenant: str | None = None
 ) -> SqliteExtended:

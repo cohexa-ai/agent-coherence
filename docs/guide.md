@@ -121,7 +121,7 @@ every coordinator on it stopped. See
 [Upgrade the store in Postgres](#upgrade-the-store-in-postgres).
 
 A coordinator on a non-loopback address (`--bind-host`) no longer starts without
-a certificate, and its clients need https. See
+a certificate or on a SQLite store, and its clients need https. See
 [Move a remote coordinator to https](#move-a-remote-coordinator-to-https), and
 start there if its store is in Postgres too. Nothing changes for a coordinator on
 the default loopback address whose clients are on the same machine. If clients
@@ -245,7 +245,17 @@ agent's next one, a grant time until that hold ends.
 `CCS_TLS_TERMINATED`, `CCS_SERVE_INSECURE` and `CCS_REMOTE_INSECURE` allowed an
 unencrypted connection to a coordinator on a non-loopback address. They no longer
 do: such a coordinator starts only with a certificate, and a client sends the
-secret to it only over https. Moving one takes these steps, in this order:
+secret to it only over https. It also starts only with its state in Postgres, since
+SQLite does not compare [the number a commit names](#the-number-a-commit-names).
+
+**A coordinator whose workspace is on a macOS disk cannot serve on a non-loopback
+address in this release.** Postgres needs a workspace disk that folds no file names
+([the disk rule](#the-disk-rule)), and a macOS disk folds them. Keep such a
+coordinator on loopback, on SQLite, behind
+[a TLS front on the same machine](#a-tls-front-on-the-same-machine): skip the store
+in step 4, and leave out `--bind-host` in step 5.
+
+Moving one takes these steps, in this order:
 
 1. **Stop the coordinator with the release you run now,** before you install this
    one on its machine:
@@ -269,12 +279,18 @@ secret to it only over https. Moving one takes these steps, in this order:
 
 4. **With a store in Postgres, upgrade it now;** see
    [Upgrade the store in Postgres](#upgrade-the-store-in-postgres). This workspace
-   is already drained; any other on the same store still has to be.
+   is already drained; any other on the same store still has to be. **With a SQLite
+   store,** [provision one in Postgres](#provisioning-the-store) and
+   [select it](#selecting-postgres). It starts empty. The versions, write grants,
+   handoffs, checkpoints and effect records stay behind in `state.db`, which is not
+   changed, and nothing copies them. Your files are not touched; each starts again at
+   version 1 when it is next read. [Switching stores](#switching-stores) says which effect
+   records to settle first.
 
 5. **Start the coordinator with a certificate and key,** as under
    [A coordinator that serves https](#a-coordinator-that-serves-https). One that
    already sits behind a TLS front on its own machine can instead stay on
-   loopback: drop `--bind-host`, and see
+   loopback, and on SQLite: drop `--bind-host`, and see
    [A TLS front on the same machine](#a-tls-front-on-the-same-machine). A front on
    another machine reached the coordinator over plain HTTP, which gets no answer
    now: move it to the coordinator's machine, or point the clients at the
@@ -1568,7 +1584,7 @@ A coordinator can also keep its state in a Postgres store you provision; that is
 
 0.17.0 built on 0.16.1: a strict-mode session that can read a stale file again and keep working, and an opt-in deny for edits of a held strict file.
 
-**Upgrading from 0.18.0.** A workspace on the default store needs no migration. A store in Postgres has to be upgraded by hand, with every coordinator on it stopped, and an earlier release then refuses it; [Upgrading from 0.18.0](#upgrading-from-0180) has the steps, which are the same for a store from 0.17.x. A coordinator on a non-loopback address (experimental) now starts only with a certificate, and its clients need https; [Move a remote coordinator to https](#move-a-remote-coordinator-to-https) has those steps.
+**Upgrading from 0.18.0.** A workspace on the default store, with its coordinator on loopback, needs no migration. A store in Postgres has to be upgraded by hand, with every coordinator on it stopped, and an earlier release then refuses it; [Upgrading from 0.18.0](#upgrading-from-0180) has the steps, which are the same for a store from 0.17.x. A coordinator on a non-loopback address (experimental) now starts only with a certificate and with its state in Postgres, and its clients need https; [Move a remote coordinator to https](#move-a-remote-coordinator-to-https) has those steps.
 
 **Upgrading from 0.16.x.** Back up `.coherence/` before the first start: the registry schema moves from 10 to 11, a writer of 0.17.0 or later migrates the store, and 0.16.x then refuses it. If you stop a 0.16.1 coordinator with `--prepare-for-migration` before upgrading, check that the process named in `.coherence/server.pid` has exited, and end it if not, before you back up and upgrade (after the upgrade, the `--prepare-for-migration` of 0.17.1 ends it once it confirms it); the guide's [Upgrading from 0.16.1](#upgrading-from-0161) has the steps. Upgrade the coordinator and its clients together. A plain write can now raise `CommitLanding`, a path into `.coherence` raises `WorkspacePathRefused`, `**/plan.md` no longer matches `myplan.md`, and in remote coordinator mode (experimental, demo-grade and off by default) the secret and CA files must be regular files; the guide's [Upgrading from 0.16.1](#upgrading-from-0161) lists the changes and the backup steps, and [CHANGELOG.md](../CHANGELOG.md) has the full upgrade note. Plugin 0.7.1 works with 0.17.0 and 0.17.1; pair them with plugin 0.8.0 or later for the same `**/` matching. From 0.16.0, read the 0.16.1 upgrade note in [CHANGELOG.md](../CHANGELOG.md), then [Upgrading from 0.16.1](#upgrading-from-0161). From 0.15.0, read [Upgrading from 0.15.0](#upgrading-from-0150) as well.
 
@@ -4573,8 +4589,8 @@ setting turns that off. Two setups give you that:
 
 | Setup | The coordinator | Who holds the certificate |
 |---|---|---|
-| [It serves https itself](#a-coordinator-that-serves-https) | binds a private-range address, `--bind-host` | the coordinator |
-| [A front on the same machine](#a-tls-front-on-the-same-machine) | stays on loopback | a TLS-terminating proxy ahead of it |
+| [It serves https itself](#a-coordinator-that-serves-https) | binds a private-range address, `--bind-host`, with its state in Postgres | the coordinator |
+| [A front on the same machine](#a-tls-front-on-the-same-machine) | stays on loopback, on either store | a TLS-terminating proxy ahead of it |
 
 Everyone who holds the secret can act as any agent, and no client shows a
 certificate of its own. So one coordinator serves one team whose members trust
@@ -4584,6 +4600,8 @@ each other.
 
 ```bash
 export CCS_REMOTE_COORDINATOR=1
+export CCS_REGISTRY_URL='postgresql://ccs_app@/coherence' CCS_REGISTRY_SCHEMA=ccs
+export CCS_REMOTE_CA_FILE=~/coordinator-tls/ca.pem
 agent-coherence-coordinator --root ~/coordinator --bind-host 10.0.0.1 \
   --tls-cert ~/coordinator-tls/server.pem --tls-key ~/coordinator-tls/server.key
 ```
@@ -4591,6 +4609,14 @@ agent-coherence-coordinator --root ~/coordinator --bind-host 10.0.0.1 \
 - **The address** must be a private-range IPv4 one (RFC 1918). The coordinator
   listens on that address alone, serves nothing but https there, and refuses to
   start on it without a certificate and key.
+- **The store** must be [in Postgres](#keeping-coordinator-state-in-postgres), which
+  you provision and select as for any coordinator. On the default SQLite store the
+  start is refused, with `BackendBindRefused` from Python: a coordinator there needs
+  [a number with every commit](#the-number-a-commit-names), and SQLite does not
+  compare it. Postgres needs a workspace disk that folds no file names
+  ([the disk rule](#the-disk-rule)), so a coordinator on a macOS disk cannot serve
+  here in this release; put it behind
+  [a TLS front on the same machine](#a-tls-front-on-the-same-machine) instead.
 - **The two files** can also come from `CCS_SERVE_TLS_CERT_FILE` and
   `CCS_SERVE_TLS_KEY_FILE`; a flag wins over its variable. Give both or neither.
   On loopback the flags are refused and the variables are not read.
@@ -4611,8 +4637,8 @@ agent-coherence-coordinator --root ~/coordinator --bind-host 10.0.0.1 \
   [The security guide](security.md#outbound-network-destinations) lists what
   Python 3.13 also asks of it, and `examples/cross_host/mint_certs.sh` mints a
   pair for trying this out.
-- **On Postgres** the start reads the coordinator's `/status` before it reports a
-  port, so the certificate must name the bind address, and
+- **The start is a client too.** It reads the coordinator's `/status` before it
+  reports a port, so the certificate must name the bind address, and
   `CCS_REMOTE_CA_FILE` must be set on this machine too when the CA is private.
 
 A start that cannot use a file says so on one line and exits `2`. So does one that
@@ -4715,7 +4741,7 @@ a number from before an [advance](#advance-the-coordinator-epoch) is refused, an
 is one that names none to a coordinator on a non-loopback address. The refused commit
 moves no version and ends no grant. This check comes last: a commit that is behind on
 the version too is refused for the version. On SQLite the number is a label, and
-nothing compares it.
+nothing compares it; a coordinator on a non-loopback address does not start there.
 
 | A commit by | names the number of |
 |---|---|
@@ -5025,6 +5051,9 @@ store, and a pin in a later release's format are refused `pin_unreadable`.
 | set | none, or written at this root on this host | folds names, or could not be classified | refused: `fold_profile`; no pin is written |
 | either | unreadable | any | refused: `pin_unreadable` |
 
+On a non-loopback address a start with `CCS_REGISTRY_URL` unset or empty is refused
+`config`, whatever the pin says.
+
 - **Never copy `.coherence` to another machine or another root, and never
   commit it.** A copy carries the pin, and a start from a copy at another root,
   or on a host with another machine id or hostname, is refused
@@ -5121,10 +5150,10 @@ Where the refusal reaches you:
 
 | `cause` | When | What to do |
 |---|---|---|
-| `config` | `CCS_REGISTRY_URL` is not a connection string libpq accepts, or carries a credential; `PGPASSWORD` or `PGSERVICE` is set; the store is on another host and neither `sslmode=verify-full` or `verify-ca` nor `CCS_REGISTRY_INSECURE` is set; `CCS_REGISTRY_SCHEMA` is missing or not a usable schema name; the password file breaks a rule; or the coordinator's settings leave no sweep to end the grant of an agent that went silent (`sweep_interval_sec` is `0`, or `transient_timeout_sec`, `grant_heartbeat_timeout_sec` or `grant_max_hold_sec` is below `1`, or one of the four is not finite) | Fix what the line names. For the sweep, in the `LifecycleConfig` of whatever starts the coordinator, set `sweep_interval_sec` above `0` and each of the three to `1` or more, all finite. |
+| `config` | `CCS_REGISTRY_URL` is not a connection string libpq accepts, or carries a credential; `PGPASSWORD` or `PGSERVICE` is set; the store is on another host and neither `sslmode=verify-full` or `verify-ca` nor `CCS_REGISTRY_INSECURE` is set; `CCS_REGISTRY_SCHEMA` is missing or not a usable schema name; the password file breaks a rule; the coordinator's settings leave no sweep to end the grant of an agent that went silent (`sweep_interval_sec` is `0`, or `transient_timeout_sec`, `grant_heartbeat_timeout_sec` or `grant_max_hold_sec` is below `1`, or one of the four is not finite); or no `CCS_REGISTRY_URL` is set for [a coordinator on a non-loopback address](#a-coordinator-that-serves-https) | Fix what the line names. For the sweep, in the `LifecycleConfig` of whatever starts the coordinator, set `sweep_interval_sec` above `0` and each of the three to `1` or more, all finite. |
 | `driver_missing` | Postgres is selected and the driver is not installed | `pip install "agent-coherence[coherent-row]"` |
 | `state_log` | A coordinator you build in your own process with a state-log sink while Postgres is selected: the Postgres store feeds no state log | Build it without the sink, or unset `CCS_REGISTRY_URL`. |
-| `backend_pinned` | `CCS_REGISTRY_URL` is unset on a workspace pinned to Postgres | Set the variables, or [switch back to SQLite](#switching-stores). |
+| `backend_pinned` | `CCS_REGISTRY_URL` is unset on a workspace pinned to Postgres, and the start is on loopback | Set the variables, or [switch back to SQLite](#switching-stores). |
 | `workspace_moved` | The pin was written at another root or on another host | Remove the pin after draining; the next Postgres start gets a new, empty tenant. |
 | `pin_unreadable` | The pin is not exactly what a start writes: a link, not a regular file, too large, not JSON, or other keys or values; or it is in an earlier pin format, written by a development build before pins recorded the store, or in a later release's format | Restore it, or remove it after draining. A later release's pin: start the workspace with that release. |
 | `other_runtime` | Postgres is selected and `.coherence/server.pid` names a running Node coordinator of the Claude Code plugin | Stop that coordinator first. |

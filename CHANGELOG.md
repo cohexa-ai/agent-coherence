@@ -31,7 +31,13 @@ start with `--tls-cert` and `--tls-key`; then give every client the new port, th
 secret, the CA file and `CCS_REMOTE_TLS=1`. A coordinator behind a TLS front on its
 own machine can stay on loopback instead; a front on another machine has to move
 there, or go. A client that already used https needs a CA's certificate in
-`CCS_REMOTE_CA_FILE`, not the server's own.
+`CCS_REMOTE_CA_FILE`, not the server's own. Such a coordinator also needs its state
+in Postgres now: one that kept it in SQLite starts on a store you provision, which is
+empty. The versions, write grants, handoffs, checkpoints and effect records stay behind
+in `state.db`, and the files on disk are not touched. Postgres needs a workspace disk
+that folds no file names, so a coordinator on a macOS disk cannot serve beyond loopback
+in this release. On loopback, behind a TLS front on the same machine too, SQLite serves
+as before.
 The guide's
 [Move a remote coordinator to https](docs/guide.md#move-a-remote-coordinator-to-https)
 gives each command.
@@ -159,6 +165,11 @@ gives each command.
   `CCS_REMOTE_TLS=1`, with `CCS_REMOTE_CA_FILE` for a private CA, replaces
   `CCS_REMOTE_INSECURE`. Each side's refusal names its own when they are still set;
   beside https, each gives one warning per process.
+- **A coordinator beyond loopback needs a store in Postgres.** On the default SQLite
+  store its start is refused before a store is opened, with exit `2`, or
+  `BackendBindRefused`, cause `config`, from Python: such a coordinator needs a
+  `coordinator_epoch` with every commit, and SQLite does not compare it. On loopback
+  either store serves.
 - **`CCS_REMOTE_CA_FILE` may hold only certificate-authority certificates**, and a
   server that presents one of them is refused before the bearer is sent. A client
   whose file holds the server's own certificate needs the CA's there instead.

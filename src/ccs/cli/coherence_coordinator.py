@@ -57,7 +57,8 @@ checks both files itself, before it spawns a worker, and the worker checks them
 again. This command's own requests to that coordinator trust the CA in
 ``CCS_REMOTE_CA_FILE``, as any client does, else the system trust store. With
 Postgres selected, a certificate those requests would refuse is refused before
-the spawn.
+the spawn. On SQLite, which does not compare the coordinator epoch a commit
+names, such a start is refused.
 
 ## Store check (#345)
 
@@ -171,7 +172,7 @@ from ccs.adapters.claude_code.auth import (
     is_loopback_host,
     validate_bind_host,
 )
-from ccs.adapters.claude_code.backend_pin import check_start
+from ccs.adapters.claude_code.backend_pin import check_start, refuse_uncompared_epoch
 from ccs.adapters.claude_code.effect_reconciler import read_effect_reconciler
 from ccs.adapters.claude_code.lifecycle import (
     LifecycleConfig,
@@ -311,9 +312,9 @@ def build_parser() -> argparse.ArgumentParser:
         default="127.0.0.1",
         help=(
             "Address to bind the coordinator to (default: 127.0.0.1). A non-loopback "
-            "private-range address (RFC-1918) requires CCS_REMOTE_COORDINATOR=1 and a "
-            "certificate and key (--tls-cert, --tls-key); wildcard / public / "
-            "loopback-alias are rejected."
+            "private-range address (RFC-1918) requires CCS_REMOTE_COORDINATOR=1, a "
+            "certificate and key (--tls-cert, --tls-key) and a store in Postgres "
+            "(CCS_REGISTRY_URL); wildcard / public / loopback-alias are rejected."
         ),
     )
     parser.add_argument(
@@ -480,7 +481,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     # can spawn + assert in the same Python process. Not for users.
     if args.no_detach:
         try:
-            _precheck_start(root)
+            _precheck_start(root, args.bind_host)
             port = ensure_coordinator(root, bind_host=args.bind_host, tls=tls)
         except (CoherenceDirRefused, StoreHeldError, BackendBindRefused, TlsConfigError) as exc:
             return _print_refusal(exc)
@@ -513,7 +514,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     # No live coordinator, so this invocation starts one: its start checks run
     # here, where their refusal reaches the user.
     try:
-        _precheck_start(root)
+        _precheck_start(root, args.bind_host)
         if tls is not None and selected_backend_kind() == POSTGRES_BACKEND:
             # The port is reported only once /status is read, over https.
             refuse_unverifiable_certificate(tls, args.bind_host)
@@ -545,18 +546,20 @@ def _print_refusal(exc: Exception) -> int:
     return 2
 
 
-def _precheck_start(root: Path) -> None:
-    """The start's own checks of the registry backend the environment selects,
-    of the workspace's backend pin and of its reconciler file, run where this
-    invocation would start a coordinator: a detached worker's refusal would
-    reach no one until the port wait ran out. Raises
-    :class:`BackendBindRefused`, or :class:`CoherenceDirRefused` for a
-    reconciler file the start cannot read as one reconciler.
+def _precheck_start(root: Path, bind_host: str) -> None:
+    """The start's own checks of the registry backend the environment selects
+    and whether it may serve ``bind_host``, of the workspace's backend pin and
+    of its reconciler file, run where this invocation would start a
+    coordinator: a detached worker's refusal would reach no one until the port
+    wait ran out. Raises :class:`BackendBindRefused`, or
+    :class:`CoherenceDirRefused` for a reconciler file the start cannot read as
+    one reconciler.
 
     A ``.coherence`` this user cannot search leaves the pin to the worker,
     which repairs the mode of its own directory before its start reads it,
     as the ``.coherence`` check leaves such a directory to the worker."""
     selection = read_backend_selection()
+    refuse_uncompared_epoch(selection.kind, bind_host)
     coherence_dir = root / ".coherence"
     if coherence_dir.is_dir() and not os.access(coherence_dir, os.X_OK):
         return

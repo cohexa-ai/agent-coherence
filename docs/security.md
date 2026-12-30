@@ -115,7 +115,8 @@ for no certificate. The key file must be a regular file that group and others
 cannot touch, without a passphrase; the certificate file must be a regular file that
 group and others cannot write; a symlink is refused for either. An error names the
 file or the setting, never what it holds. The files are read at a start only, so a
-renewed certificate, or one you no longer trust, needs a restart.
+renewed certificate, or one you no longer trust, needs a restart. Such a coordinator
+also keeps its state in Postgres; on SQLite it does not start.
 
 **What the certificate needs (read this before you provision one).** Coordinator
 endpoints are private-range addresses such as `10.0.0.5`, and that shapes the

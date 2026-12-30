@@ -102,7 +102,13 @@ from ccs.adapters.claude_code.auth import (
     verify_bearer,
     verify_host,
 )
-from ccs.adapters.claude_code.backend_pin import BackendPin, check_start, settle_store, write_pin
+from ccs.adapters.claude_code.backend_pin import (
+    BackendPin,
+    check_start,
+    refuse_uncompared_epoch,
+    settle_store,
+    write_pin,
+)
 from ccs.adapters.claude_code.bash_path_detector import detect_tracked_paths
 from ccs.adapters.claude_code.bash_write_detector import detect_tracked_writes
 from ccs.adapters.claude_code.disk_content import hash_regular_file
@@ -163,6 +169,7 @@ from ccs.coordinator.backend_selection import (
     RegistryArguments,
     open_selected_registry,
     read_backend_selection,
+    selected_backend_kind,
     store_faults,
     store_schema_version,
 )
@@ -1382,10 +1389,12 @@ class CoordinatorHTTPServer:
         # without the CCS_REMOTE_COORDINATOR opt-in) raises.
         self.host_allowlist = build_host_allowlist(bind_host)
         # The bearer secret crosses a non-loopback bind's link, so such a bind is
-        # admitted only by the transport guard. Both this and the load of the
-        # certificate and key run before the store opens and the socket binds: a
-        # refused start leaves nothing behind.
+        # admitted only by the transport guard, and only on a store that compares
+        # the coordinator epoch. Both checks and the load of the certificate and
+        # key run before the store opens and the socket binds: a refused start
+        # leaves nothing behind.
         assert_serve_transport_acknowledged(bind_host, has_tls=tls is not None)
+        refuse_uncompared_epoch(selected_backend_kind(), bind_host)
         self._tls_context = None if tls is None else load_server_context(tls)
         # Monotonic reference points (NOT wall-clock): idle/uptime deltas must
         # survive NTP steps and suspend/resume (finding L5). time.time() stays

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Cross-host demo client entrypoint: wait for the coordinator's port (written to
-# the shared .coherence volume), export CCS_REMOTE_PORT, then run the demo.
+# the shared volume of its workspace), export CCS_REMOTE_PORT, then run the demo.
 from __future__ import annotations
 
 import os
