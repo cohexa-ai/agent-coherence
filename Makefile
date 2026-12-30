@@ -32,10 +32,13 @@ TLC := java -XX:+UseParallelGC -cp $(TLA2TOOLS) tlc2.TLC -workers auto
 tla-java-check:  ## Fail unless Java 17+ is on PATH; every TLA+ target depends on this
 	@java -version 2>&1 | head -1 | grep -qE '"(1[7-9]|[2-9][0-9])\.' || { echo "ERROR: Java 17+ required for TLC model checker"; exit 1; }
 
-# CI runs the three bins as parallel jobs (about 4.5 min each on a slow
-# runner); together they are tla-check's ten specs, with the same configs.
-tla-check-1: tla-java-check  ## TLA+ bin 1: EffectGate
+# CI runs the three bins as parallel jobs (their times are in
+# formal/tla/README.md, CI time budget); together they are tla-check's eleven
+# specs, with the same configs.
+tla-check-1: tla-java-check  ## TLA+ bin 1: EffectGate, EpochFence
 	$(TLC) -config formal/tla/EffectGate_CI.cfg formal/tla/EffectGate.tla
+	$(TLC) -config formal/tla/EpochFence_CI.cfg formal/tla/EpochFence.tla
+	$(TLC) -config formal/tla/EpochFence_TwoArtifacts_CI.cfg formal/tla/EpochFence.tla
 
 tla-check-2: tla-java-check  ## TLA+ bin 2: Retention, Snapshot, OCC
 	$(TLC) -config formal/tla/Retention_CI.cfg formal/tla/Retention.tla
@@ -50,7 +53,7 @@ tla-check-3: tla-java-check  ## TLA+ bin 3: Fencing, ZombieRevoke, MESI_Standalo
 	$(TLC) -config formal/tla/WorkspaceVersion_CI.cfg formal/tla/WorkspaceVersion.tla
 	$(TLC) -config formal/tla/BasisGate_CI.cfg formal/tla/BasisGate.tla
 
-tla-check: tla-check-1 tla-check-2 tla-check-3  ## Run TLC model checker on MESI, CrashRecovery, OCC, Fencing, ZombieRevoke, EffectGate, Retention, Snapshot, WorkspaceVersion, and BasisGate specs
+tla-check: tla-check-1 tla-check-2 tla-check-3  ## Run TLC model checker on MESI, CrashRecovery, OCC, Fencing, ZombieRevoke, EpochFence, EffectGate, Retention, Snapshot, WorkspaceVersion, and BasisGate specs
 
 # Each TLC run already uses every core (-workers auto), so `make -j` would
 # start three JVMs fighting for the same cores: run every target in order.
