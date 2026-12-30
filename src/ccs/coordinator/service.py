@@ -2718,10 +2718,11 @@ class CoordinatorService:
         store = write_acquire_store(self.registry)
         if store is not None:
             request = WriteRequest(
-                artifact_id=artifact_id, agent_id=agent_id, identity=identity, if_unheld=if_unheld
+                artifact_id=artifact_id, agent_id=agent_id, identity=identity, if_unheld=if_unheld,
+                issued_at_tick=issued_at_tick,
             )
             landing = self._check_landing_before_the_store(request, editor_probe)
-            return self._write_in_the_store(store, request, landing, issued_at_tick)
+            return self._write_in_the_store(store, request, landing)
         artifact = self._require_artifact(artifact_id)
         # Before the acquire: a giver's re-acquire must never invalidate
         # the successor's read and then meet it as another holder. Every row
@@ -2795,7 +2796,7 @@ class CoordinatorService:
         return self._refuse_commit_landing(artifact, request.identity, editor_probe)
 
     def _write_in_the_store(
-        self, store: WriteAcquireStore, request: WriteRequest, landing: _LandingCheck, tick: int
+        self, store: WriteAcquireStore, request: WriteRequest, landing: _LandingCheck
     ) -> WriteSignals:
         """Take the artifact by the store's one call. Caller holds the abort
         guard, which keeps this process's calls apart; the store keeps every
@@ -2810,7 +2811,7 @@ class CoordinatorService:
                 InvalidationSignal(
                     artifact_id=request.artifact_id,
                     new_version=grant.version,
-                    issued_at_tick=tick,
+                    issued_at_tick=request.issued_at_tick,
                     issuer_agent_id=request.agent_id,
                     victim_agent_id=ended_id,
                     victim_state=state,

@@ -618,12 +618,16 @@ class WriteRequest:
       handoff names a session, whichever of its agents writes.
     - ``if_unheld`` -- take the artifact only if no other agent holds it for
       writing.
+    - ``issued_at_tick`` -- the caller's tick, which the signals carry. A
+      registry whose store keeps the time refuses one it cannot take before it
+      asks the store, and does not store it.
     """
 
     artifact_id: UUID
     agent_id: UUID
     identity: UUID
     if_unheld: bool = False
+    issued_at_tick: int = 0
 
 
 @dataclass(frozen=True)

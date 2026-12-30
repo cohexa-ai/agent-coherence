@@ -911,6 +911,18 @@ def test_a_write_is_one_call_whose_row_is_the_grant(monkeypatch: pytest.MonkeyPa
     assert statement.count("%s") == 1 + len(params)
 
 
+@pytest.mark.parametrize("tick", ["1", True, 1.0, None])
+def test_a_write_with_a_tick_that_is_no_int_asks_the_store_nothing(
+    monkeypatch: pytest.MonkeyPatch, tick: object
+) -> None:
+    """The store does not keep the tick, but the signals carry it."""
+    reg, sent = _asking(_write_row("win", current_version=1, ended_agents=[], ended_states=[]), monkeypatch)
+    asked = WriteRequest(artifact_id=uuid4(), agent_id=uuid4(), identity=uuid4(), issued_at_tick=tick)
+    with pytest.raises(ValueError, match="^issued_at_tick must be an int"):
+        reg.acquire_write(asked)
+    assert sent == []
+
+
 def test_a_refused_write_names_what_refused_it(monkeypatch: pytest.MonkeyPatch) -> None:
     artifact, other = uuid4(), uuid4()
     asked = WriteRequest(artifact_id=artifact, agent_id=uuid4(), identity=uuid4())

@@ -12,7 +12,7 @@ from uuid import UUID
 
 from ccs.coordinator.postgres._connection import _ConnectionMixin
 from ccs.coordinator.postgres._vocab import OUTCOME_HANDED_OFF, OUTCOME_OTHER_HOLDER, OUTCOME_WIN
-from ccs.coordinator.postgres._wire import _key, _unknown_outcome
+from ccs.coordinator.postgres._wire import _key, _require_int, _unknown_outcome
 from ccs.coordinator.registry_protocol import WriteGrant, WriteRequest
 from ccs.core.exceptions import GiverFenced, OtherHolder
 from ccs.core.states import MESIState
@@ -43,9 +43,11 @@ class _WriteMixin(_ConnectionMixin):
         """Take the artifact for writing in one call to the store, as
         :class:`~ccs.coordinator.registry_protocol.WriteAcquireStore` states.
         A handoff's label is stamped with this process's clock, as every
-        transfer record is. When the answer is lost it raises
+        transfer record is; ``issued_at_tick`` is checked and not stored. When
+        the answer is lost it raises
         :class:`~ccs.core.exceptions.CasIndeterminate`: the grant may stand,
         with every other copy ended."""
+        _require_int("issued_at_tick", request.issued_at_tick)
         params = (
             _key(request.artifact_id),
             _key(request.agent_id),

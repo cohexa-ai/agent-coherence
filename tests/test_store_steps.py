@@ -138,14 +138,14 @@ class _Unreadable(ArtifactRegistry):
 
 
 @pytest.mark.parametrize(
-    ("registry", "told"), [(_Declares, "does not offer it"), (_Unreadable, "reading it failed")]
+    ("declares", "told"), [(_Declares, "does not offer it"), (_Unreadable, "reading it failed")]
 )
-def test_a_declaration_that_cannot_be_kept_refuses_the_write(registry: type, told: str) -> None:
+def test_a_declaration_that_cannot_be_kept_refuses_the_write(declares: type, told: str) -> None:
     """The sequence is not a stand-in: another process's write could land in
     the middle of it, and nobody would be told."""
-    service = CoordinatorService(registry())
+    service = CoordinatorService(declares())
     path = service.register_artifact(name="a.md", content="").id
-    with pytest.raises(StoreStepUnavailable, match=f"{registry.__name__}.*acquire_write.*{told}"):
+    with pytest.raises(StoreStepUnavailable, match=f"{declares.__name__}.*acquire_write.*{told}"):
         service.write(agent_id=uuid4(), artifact_id=path)
     assert service.registry.get_state_map(path) == {}
 
@@ -164,20 +164,23 @@ def test_a_write_is_one_call_under_the_registrys_hold(
     monkeypatch: pytest.MonkeyPatch, if_unheld: bool, as_subagent: bool
 ) -> None:
     """The store compares the handoff with the session and the holder with the
-    agent, so both go with the call."""
+    agent, so both go with the call, and so does the tick, for the store to
+    refuse one it cannot take."""
     registry = _OneCall()
     service = CoordinatorService(registry)
     path, agent, session = service.register_artifact(name="a.md", content="").id, uuid4(), uuid4()
     called = _watched(registry, monkeypatch)
 
     signals = service.write(
-        agent_id=agent, artifact_id=path, caller=session if as_subagent else None, if_unheld=if_unheld
+        agent_id=agent, artifact_id=path, caller=session if as_subagent else None, if_unheld=if_unheld,
+        issued_at_tick=9,
     )
 
     identity = session if as_subagent else agent
-    assert registry.asked == [
-        (WriteRequest(artifact_id=path, agent_id=agent, identity=identity, if_unheld=if_unheld), True)
-    ]
+    asked = WriteRequest(
+        artifact_id=path, agent_id=agent, identity=identity, if_unheld=if_unheld, issued_at_tick=9
+    )
+    assert registry.asked == [(asked, True)]
     assert (signals, signals.commit_landing_expired_admit, called) == ([], False, [])
 
 
