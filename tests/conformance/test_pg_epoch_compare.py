@@ -395,8 +395,8 @@ def test_an_advance_of_another_tenant_is_not_waited_for(store: races.RaceStore) 
 
 
 _BODIES = {
-    "commit_cas": ("decide_commit_cas", 4), "commit_cas_if_basis": ("decide_commit_cas", 4),
-    "commit_all": ("commit_all", 8), "commit_held": ("commit_held", 4),
+    "commit_cas": "decide_commit_cas", "commit_cas_if_basis": "decide_commit_cas",
+    "commit_all": "commit_all", "commit_held": "commit_held",
 }
 
 
@@ -405,11 +405,10 @@ def test_a_store_without_the_check_lands_what_it_refuses(store: races.RaceStore,
     """So nothing but the check refuses it."""
     artifact, agent = _held_file(store)
     commit = _Commit(call, artifact, agent, EpochClaim(_number(store), required=True))
-    function, indent = _BODIES[call]
     with store.registry() as registry:
         registry.advance_epoch("a drill")
         assert commit(None, registry).reason == "epoch_stale"
-        races.weaken_epoch_check(store, function, indent)
+        races.weaken_epoch_check(store, _BODIES[call])
         assert commit(None, registry) == 2
 
 

@@ -1,7 +1,7 @@
 # Copyright (c) 2026 agent-coherence contributors.
 # The Coherence Protocol for AI Agents
 
-"""One role of a commit race, in a process of its own. It is not a test module.
+"""One role of a run between two hosts, in a process of its own. It is not a test module.
 
 The runner starts this file as a script on a host, writes one JSON object per
 line to it and reads one back for each. The first line names the role and what
@@ -16,16 +16,22 @@ Roles:
 ``drive``   the documented routes of one coordinator
 ``volume``  the shipped client, on a workspace of its own
 ``hold``    the store's owner, beside the database
+``park``    stops the process of another role on its host, and lets it go on
 """
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
+import signal
 import socket
+import subprocess
 import sys
+import threading
 import time
+import urllib.error
 import uuid
 from collections.abc import Iterable, Iterator
 from pathlib import Path
@@ -39,6 +45,9 @@ SCHEDULED_SHUTDOWN = Path("/run/systemd/shutdown/scheduled")
 _HOLD_AFTER_FIRST_SEC = 1.0
 _HOLD_WITH_NOBODY_SEC = 3.0
 _POLL_SEC = 0.005
+# Park lets the process that it stopped go on after this long.
+_STOPPED_AT_MOST_SEC = 60.0
+_STOPS_WITHIN_SEC = 5.0
 
 
 def tree_digest(files: Iterable[tuple[str, bytes]]) -> str:
@@ -59,6 +68,13 @@ def _text(path: str) -> str:
         return Path(path).read_text().strip()
     except OSError:
         return ""
+
+
+def process_state(pid: int) -> tuple[str, str]:
+    """A process's state letter and start time, or two empty strings when it
+    cannot be seen. An id is given out again, an id with its start time is not."""
+    fields = _text(f"/proc/{pid}/stat").rpartition(") ")[2].split()
+    return (fields[0], fields[19]) if len(fields) > 19 else ("", "")
 
 
 def own_address() -> str:
@@ -104,7 +120,9 @@ class Serve:
 
     ``first`` is another coordinator's pin. With it this root joins that
     coordinator's tenant, which is NOT supported: a tenant has one coordinator.
-    The race does it to reach the store's own arbitration.
+    The race does it to reach the store's own arbitration. ``config`` sets fields
+    of its ``LifecycleConfig``, such as how long a silent holder keeps its
+    grant. No command has an option for that one.
     """
 
     def __init__(self, arg: dict[str, Any]) -> None:
@@ -120,7 +138,7 @@ class Serve:
             os.environ["CCS_REGISTRY_PASSWORD_FILE"] = _private_file(self._root.parent / "store-password", arg["password"])
         if arg.get("first"):
             backend_pin.write_pin(self._root, self._pin(arg["first"], copied=arg.get("copied", False)))
-        config = LifecycleConfig(idle_shutdown_sec=0)
+        config = LifecycleConfig(idle_shutdown_sec=0, **arg.get("config", {}))
         try:
             self._handle = ensure_coordinator_handle(self._root, config=config, **self._routed(arg))
         except BackendBindRefused as refused:
@@ -133,6 +151,22 @@ class Serve:
             "secret": _text(str(self._root / ".coherence" / "hook.secret")),
             "pin": {"tenant": pin.tenant, "root": pin.root, "host": pin.host, "store": pin.store} if pin else None,
         }
+
+    def advance(self, ask: dict[str, Any]) -> dict[str, Any]:
+        """Advance the epoch as an operator does, with the shipped command. The
+        store's settings are in this process's environment. The command must come
+        from the tree, since no host has the package installed. Its standard output
+        names the store, and this process's own is its answers, so that one is
+        dropped and only the exit code is answered."""
+        command = [sys.executable, "-P", "-B", "-m", "ccs.cli.coherence_coordinator", "--root", str(self._root)]
+        done = subprocess.run(
+            [*command, "--advance-epoch", "--reason", ask["reason"]],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            env={**os.environ, "PYTHONPATH": str(TREE / "src")},
+            check=False,
+        )
+        return {"exit": done.returncode}
 
     def _pin(self, first: dict[str, str], *, copied: bool) -> Any:
         from ccs.adapters.claude_code import backend_pin  # noqa: PLC0415
@@ -178,7 +212,17 @@ class Drive:
         self._endpoint, self._address = _endpoint(arg), (arg["address"], arg["port"])
         self._session, self._requests = str(uuid.uuid4()), 0
         self._epochs: dict[str, str] = {}
-        self.hello: dict[str, Any] = {}
+        self.hello: dict[str, Any] = {"pid": os.getpid(), "started": process_state(os.getpid())[1]}
+
+    def _answer(self, route: str, body: dict[str, Any]) -> dict[str, Any]:
+        """What was answered, or nothing: the request may have been carried out
+        all the same, and what the store then holds is still worth a look."""
+        from ccs.cli._coherence_client import CoordinatorUnavailable  # noqa: PLC0415
+
+        try:
+            return self._post(route, body)
+        except (CoordinatorUnavailable, urllib.error.HTTPError):
+            return {}
 
     def _post(self, route: str, body: dict[str, Any]) -> dict[str, Any]:
         from ccs.cli._coherence_client import post  # noqa: PLC0415
@@ -203,10 +247,30 @@ class Drive:
         version = got.get("version", summary.get("current_version"))
         return {"version": version, "differs": got.get("hash_differs", summary.get("hash_differs"))}
 
+    def edit(self, ask: dict[str, Any]) -> dict[str, Any]:
+        """Ask for the write grant on a path."""
+        return self._named("/hooks/pre-edit", ask["path"])
+
+    def beat(self, ask: dict[str, Any]) -> dict[str, Any]:
+        """Show that this session is alive, with a read that changes nothing else."""
+        body = {"session_id": self._session, "path": ask["path"], "content_hash": ask["hash"], "verify_only": True}
+        return {"answer": self._answer("/hooks/pre-read", body)}
+
+    def finish(self, ask: dict[str, Any]) -> dict[str, Any]:
+        """Commit on the ordinary route, which relies on the grant."""
+        return self._named("/hooks/post-edit", ask["path"], success=True, content_hash=ask["hash"])
+
     def commit(self, ask: dict[str, Any]) -> dict[str, Any]:
-        body = {"path": ask["path"], "success": True, "expected_version": ask["expected"], "content_hash": ask["hash"]}
-        number = {"epoch_token": self._epochs[ask["path"]]} if ask["path"] in self._epochs else {}
-        return {"answer": self._post("/hooks/post-edit-cas", {"session_id": self._session, **body, **number})}
+        """Commit on the route that names the version it expects."""
+        body = {"success": True, "expected_version": ask["expected"], "content_hash": ask["hash"]}
+        return self._named("/hooks/post-edit-cas", ask["path"], **body)
+
+    def _named(self, route: str, path: str, **body: Any) -> dict[str, Any]:
+        """Send the epoch number of this path's last read along, and say which one it was."""
+        number = self._epochs.get(path)
+        named = {} if number is None else {"epoch_token": number}
+        answer = self._answer(route, {"session_id": self._session, "path": path, **body, **named})
+        return {"answer": answer, "sent": number}
 
     def requests(self, _: dict[str, Any]) -> dict[str, Any]:
         return {"requests": self._requests}
@@ -239,7 +303,7 @@ class Volume:
         return {"body": body.decode(), "version": version}
 
     def commit(self, ask: dict[str, Any]) -> dict[str, Any]:
-        from ccs.core.exceptions import CasVersionConflict  # noqa: PLC0415
+        from ccs.core.exceptions import CasVersionConflict, CoherenceError  # noqa: PLC0415
 
         self._calls += 1
         try:
@@ -247,7 +311,15 @@ class Volume:
             answer: dict[str, Any] = {"ok": True, "version": won.version}
         except CasVersionConflict as lost:
             answer = {"ok": False, "reason": lost.reason, "current_version": lost.current_version}
+        except CoherenceError:
+            answer = {}
         return {"answer": answer, "body": (self._root / ask["path"]).read_text()}
+
+    def held(self, ask: dict[str, Any]) -> dict[str, Any]:
+        """The epoch number this client would name for a path at a version. Its
+        error names none, so what it held is read from inside."""
+        volume = self._volume
+        return {"number": volume._epochs.for_version(volume._key_of(ask["path"]), ask["expected"])}
 
     def requests(self, _: dict[str, Any]) -> dict[str, Any]:
         return {"requests": self._calls}
@@ -308,7 +380,55 @@ class Hold:
         return [(name, address) for pid, _, name, address, query in rows if pid in behind and call in query]
 
 
-ROLES = {"look": Look, "serve": Serve, "drive": Drive, "volume": Volume, "hold": Hold}
+class Park:
+    """Stops one process of this host, which keeps its memory, its files and its
+    connections, and lets it go on: when told to, when this process's input
+    ends, when nobody reads its answers, on SIGTERM, and after ``limit`` seconds.
+    SIGKILL of this process, or another signal that ends it without its cleanup,
+    leaves the other one stopped."""
+
+    def __init__(self, arg: dict[str, Any]) -> None:
+        self._pid, self._started = arg["pid"], arg["started"]
+        self._timer = threading.Timer(arg.get("limit", _STOPPED_AT_MOST_SEC), self._go_on)
+        self._timer.daemon = True
+        signal.signal(signal.SIGTERM, self._ended)
+        self.hello: dict[str, Any] = {}
+
+    def _state(self) -> str:
+        """The state of the process it was started for, or nothing when that one is gone."""
+        state, started = process_state(self._pid)
+        return state if started == self._started else ""
+
+    def stop(self, _: dict[str, Any]) -> dict[str, Any]:
+        if self._state():
+            self._timer.start()
+            os.kill(self._pid, signal.SIGSTOP)
+            until = time.monotonic() + _STOPS_WITHIN_SEC
+            while self._state() != "T" and time.monotonic() < until:
+                time.sleep(0.001)
+        return {"state": self._state()}
+
+    def resume(self, _: dict[str, Any]) -> dict[str, Any]:
+        was = self._state()
+        self.close()
+        return {"was": was}
+
+    def _go_on(self) -> None:
+        if self._state():
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(self._pid, signal.SIGCONT)
+
+    def _ended(self, *_: Any) -> None:
+        # Not close(): this can land inside the timer's own cancel(), which is not re-entrant.
+        self._go_on()
+        sys.exit(1)
+
+    def close(self) -> None:
+        self._go_on()
+        self._timer.cancel()
+
+
+ROLES = {"look": Look, "serve": Serve, "drive": Drive, "volume": Volume, "hold": Hold, "park": Park}
 
 
 def _say(answer: dict[str, Any]) -> None:
@@ -320,14 +440,16 @@ def main() -> None:
     first = json.loads(sys.stdin.readline())
     role = ROLES[first["role"]](first)
     _say({**facts(), **role.hello})
-    for line in sys.stdin:
-        ask = json.loads(line)
-        try:
-            _say(getattr(role, ask["do"])(ask))
-        except Exception as error:  # noqa: BLE001 - the runner judges it: no answer is not a verdict
-            _say({"error": type(error).__name__})
-    if isinstance(role, Serve):
-        role.close()
+    try:
+        for line in sys.stdin:
+            ask = json.loads(line)
+            try:
+                _say(getattr(role, ask["do"])(ask))
+            except Exception as error:  # noqa: BLE001 - the runner judges it: no answer is not a verdict
+                _say({"error": type(error).__name__})
+    finally:
+        if isinstance(role, (Serve, Park)):
+            role.close()
 
 
 if __name__ == "__main__":

@@ -1,17 +1,20 @@
 # Copyright (c) 2026 agent-coherence contributors.
 # The Coherence Protocol for AI Agents
 
-"""Run ``tests/two_host/test_commit_race.py`` on two hosts, and judge the run.
+"""Run one of the two-host tests, and judge the run.
+
+    commit-race   tests/two_host/test_commit_race.py, without a name too
+    commit-fence  tests/two_host/test_commit_fence.py
 
 A pytest exit of 0 proves nothing here: without a second host every test
-skips. So this reads the run's own JUnit report and requires each test in
-MUST_PASS to have passed, then judges the report the tests wrote. Both come
+skips. So this reads the run's own JUnit report and requires every test that
+SCENARIOS lists to have passed, then judges the report the tests wrote. Both come
 from a directory that is new for each run, so an earlier run cannot stand in.
 
-Usage (the test's docstring says what the hosts need)::
+Usage (``tests/two_host/_run.py`` says what the hosts need)::
 
     CCS_TWO_HOST_FIRST=<name> CCS_TWO_HOST_PEER=<name> \\
-        python3 tools/run_two_host.py [--dir DIR] [--report-to DIR]
+        python3 tools/run_two_host.py [NAME] [--dir DIR] [--report-to DIR]
 
 ``--dir`` is where everything the run writes goes. It must be empty or new,
 and outside the checkout, since it holds addresses. Nothing in it is meant to
@@ -44,6 +47,7 @@ import tempfile
 from collections.abc import Iterable
 from pathlib import Path
 from types import ModuleType
+from typing import NamedTuple
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(REPO_ROOT), str(REPO_ROOT / "src")]
@@ -54,19 +58,43 @@ from tests.two_host._race import CANNOT_TELL, REFUTED, Verdict  # noqa: E402
 
 EXIT_PASS, EXIT_FAIL, EXIT_CANNOT_TELL = 0, 1, 2
 UNTOLD = (CannotTell, HostFailed, Refused)
-RACE = "tests/two_host/test_commit_race.py"
 # A longer traceback would show the arguments of each call, addresses included.
 PYTEST = ("-m", "pytest", "-v", "-rs", "--tb=short", "-n", "0", "-p", "no:cacheprovider")
-# Every test of the file. The runner's own tests hold this list to it.
-MUST_PASS = (
-    "test_two_machines_run_the_commits_code",
-    "test_both_coordinators_serve_the_store_and_a_copied_pin_is_refused",
-    "test_one_commit_wins_and_the_other_is_told_version_mismatch",
-    "test_the_shipped_client_is_told_the_same",
-    "test_no_secret_crosses_the_link_in_the_clear",
-    "test_negative_control_loses_a_write_without_the_version_check",
-    "test_the_report_is_written",
-)
+
+
+class Scenario(NamedTuple):
+    """One file, and every test in it. The runner's own tests hold the list to the file."""
+
+    file: str
+    must_pass: tuple[str, ...]
+
+
+# By the name of the report that each one leaves.
+SCENARIOS = {
+    "commit-race": Scenario(
+        "tests/two_host/test_commit_race.py",
+        (
+            "test_two_machines_run_the_commits_code",
+            "test_both_coordinators_serve_the_store_and_a_copied_pin_is_refused",
+            "test_one_commit_wins_and_the_other_is_told_version_mismatch",
+            "test_the_shipped_client_is_told_the_same",
+            "test_no_secret_crosses_the_link_in_the_clear",
+            "test_negative_control_loses_a_write_without_the_version_check",
+            "test_the_report_is_written",
+        ),
+    ),
+    "commit-fence": Scenario(
+        "tests/two_host/test_commit_fence.py",
+        (
+            "test_two_machines_run_the_commits_code",
+            "test_a_stopped_writers_late_commits_are_refused",
+            "test_an_old_epochs_late_commits_are_refused",
+            "test_negative_control_lets_a_stopped_writer_in_without_the_generation_check",
+            "test_negative_control_lets_an_old_epoch_in_without_the_epoch_check",
+            "test_the_report_is_written",
+        ),
+    ),
+}
 
 
 def _junit() -> ModuleType:
@@ -86,11 +114,11 @@ def _word(outcome: str, message: str) -> str:
     return outcome
 
 
-def unproved(reports: Iterable[tuple[tuple[str, str], str]]) -> list[tuple[str, str]]:
+def unproved(reports: Iterable[tuple[tuple[str, str], str]], scenario: Scenario) -> list[tuple[str, str]]:
     """The tests that keep a run from proving anything, each with what happened
     to it, given every (classname, name) in the run's report with its outcome."""
-    module = RACE.removesuffix(".py").replace("/", ".")
-    seen: dict[tuple[str, str], list[str]] = {(module, name): [] for name in MUST_PASS}
+    module = scenario.file.removesuffix(".py").replace("/", ".")
+    seen: dict[tuple[str, str], list[str]] = {(module, name): [] for name in scenario.must_pass}
     strangers = []
     for key, outcome in reports:
         if key in seen:
@@ -101,19 +129,19 @@ def unproved(reports: Iterable[tuple[tuple[str, str], str]]) -> list[tuple[str, 
     return wrong + strangers
 
 
-def judge(folder: Path, run: str) -> tuple[int, list[str]]:
-    """The exit code for a finished run, and what is wrong with it."""
+def judge(folder: Path, run: str, name: str) -> tuple[int, list[str]]:
+    """The exit code for a finished run of the named scenario, and what is wrong with it."""
     junit = _junit()
     try:
         reports = junit.read_reports(folder / "junit.xml")
     except junit.CannotTell:
         return EXIT_CANNOT_TELL, ["the run left no JUnit report with tests in it"]
-    wrong = unproved([(one.key, _word(one.outcome, one.message)) for one in reports])
+    wrong = unproved([(one.key, _word(one.outcome, one.message)) for one in reports], SCENARIOS[name])
     try:
-        found = _report.problems(json.loads((folder / "report.json").read_text()), run)
+        found = _report.problems(json.loads((folder / "report.json").read_text()), run, name)
     except (OSError, ValueError):
         found = [Verdict(CANNOT_TELL, "the run left no report")]
-    lines = [f"{name}: {word}" for name, word in wrong] + [f"{one.word}: {one.why}" for one in found]
+    lines = [f"{test}: {word}" for test, word in wrong] + [f"{one.word}: {one.why}" for one in found]
     if any("failed" in word for _, word in wrong) or any(one.word == REFUTED for one in found):
         return EXIT_FAIL, lines
     return (EXIT_CANNOT_TELL if lines else EXIT_PASS), lines
@@ -131,11 +159,11 @@ def private_folder(asked: Path | None) -> Path:
     return folder
 
 
-def play(folder: Path, run: str) -> None:
+def play(folder: Path, run: str, file: str) -> None:
     """Run the tests, and wait for them after a Ctrl-C too: pytest gets it as
     well, and then still has both hosts to clean up."""
     env = {**os.environ, "CCS_TWO_HOST_DIR": str(folder), "CCS_TWO_HOST_RUN": run, "PYTEST_ADDOPTS": ""}
-    command = [sys.executable, *PYTEST, f"--junitxml={folder / 'junit.xml'}", RACE]
+    command = [sys.executable, *PYTEST, f"--junitxml={folder / 'junit.xml'}", file]
     with (folder / "pytest.log").open("wb") as log:
         # A handler, not SIG_IGN: pytest would inherit that, and then nothing could end it in order.
         signal.signal(signal.SIGINT, lambda *_: None)
@@ -145,7 +173,9 @@ def play(folder: Path, run: str) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Run the commit race on two hosts, and judge the run.")
+    parser = argparse.ArgumentParser(description="Run one of the two-host tests, and judge the run.")
+    which = "Which one; commit-race without a name."
+    parser.add_argument("scenario", nargs="?", choices=SCENARIOS, default="commit-race", help=which)
     parser.add_argument("--dir", type=Path, help="Where the run writes; empty or new, outside the checkout.")
     parser.add_argument("--report-to", type=Path, help="Where to copy the report of a run that passed.")
     args = parser.parse_args(argv)
@@ -160,13 +190,14 @@ def main(argv: list[str] | None = None) -> int:
     except Refused as refused:
         print(f"CANNOT TELL: {refused}")
         return EXIT_CANNOT_TELL
-    play(folder, run)
-    code, wrong = judge(folder, run)
-    print({EXIT_PASS: "PASS", EXIT_FAIL: "FAIL"}.get(code, "CANNOT TELL") + f": run {run}, kept in {folder}")
+    play(folder, run, SCENARIOS[args.scenario].file)
+    code, wrong = judge(folder, run, args.scenario)
+    word = {EXIT_PASS: "PASS", EXIT_FAIL: "FAIL"}.get(code, "CANNOT TELL")
+    print(f"{word}: {args.scenario}, run {run}, kept in {folder}")
     print("\n".join(f"  {line}" for line in wrong), end="\n" if wrong else "")
     if code == EXIT_PASS and args.report_to:
         date = json.loads((folder / "report.json").read_text())["date"]
-        shutil.copyfile(folder / "report.json", args.report_to / f"commit-race-{date}-{run}.json")
+        shutil.copyfile(folder / "report.json", args.report_to / f"{args.scenario}-{date}-{run}.json")
     return code
 
 

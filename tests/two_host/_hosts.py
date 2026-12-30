@@ -1,7 +1,7 @@
 # Copyright (c) 2026 agent-coherence contributors.
 # The Coherence Protocol for AI Agents
 
-"""The hosts of a commit race, and the agents that run on them. Not a test module.
+"""The hosts of a run, and the agents that run on them. Not a test module.
 
 pytest runs on the operator's machine and speaks to one ``_agent.py`` process
 per role over a pipe, one JSON line each way, each with a deadline. A host is
@@ -150,6 +150,10 @@ class Agent:
         if "error" in said:
             raise HostFailed(f"{self.name}: {said['error']}")
         return said
+
+    def unread(self) -> int:
+        """How many answers have come that nobody has taken."""
+        return self._answers.qsize()
 
     def ask(self, do: str, **more: Any) -> dict[str, Any]:
         self.send(do=do, **more)
