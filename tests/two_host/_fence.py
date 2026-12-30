@@ -12,12 +12,14 @@ the second. There are two kinds of round:
 :class:`Advanced`  a writer has read a coordinator epoch that an operator then
                    advances, and commits with the number it read
 
-A round holds relations and no raw numbers, so it can go into a report, and
-the same judges run on one just played and on one read back.
+A round holds how far a number moved, never the number itself, so it can go
+into a report, and the same judges run on one just played and on one read back.
 
-``REFUTED`` needs every sign that the round went as it had to. Without one the
-word is ``CANNOT_TELL``, even when a late commit landed: it may not have been
-late. What landed is what the store holds, whatever the writer was told.
+A late commit is ``REFUTED`` only when every sign shows that the round went as
+it had to. Without one the word is ``CANNOT_TELL``, even when the commit landed:
+it may not have been late. What landed is what the store holds, whatever the
+writer was told. An advance that the command reported and the store does not
+show is ``REFUTED`` by itself.
 """
 
 from __future__ import annotations
@@ -40,6 +42,8 @@ from tests.two_host._setup import Coordinators, execute
 ROUNDS = 3
 # The two of the store's commits that a late writer can reach here.
 EPOCH_CHECKED_IN = (DECIDE_FUNCTION, "commit_held")
+# One name for what a late commit sends and what the store is then searched for.
+_LATE_BODY = "late"
 _RECLAIMED_WITHIN_SEC = 30.0
 _CLOCKS_APART_MS = 2_000
 SHIPPED_WINDOW_SEC = LifecycleConfig().grant_heartbeat_timeout_sec
@@ -135,7 +139,7 @@ class Outcome:
     """What a writer was told of its commit, and what the store shows of it.
 
     ``told``        ``landed`` for a plain success, ``noted`` for one that says it
-                    is less, ``none`` for no answer, or the refusal's reason
+                    is less, ``none`` for no usable answer, or the refusal's reason
     ``named``       whether the epoch number it sent is the one it had read
     ``numbers``     the numbers in the answer, and whether each is the store's
     ``reclaimed``   whether the answer says that the grant was reclaimed
@@ -434,13 +438,13 @@ class _StoppedRound:
         ended, early = time.monotonic(), self._writer.unread()
         states.append(self._stopper.ask("resume")["was"])
         commits, answered = self._late_commits(lost)
-        elapsed = lost["checked"].clock - held["checked"].clock, ended - began
+        stored, waited = lost["checked"].clock - held["checked"].clock, ended - began
         return Stopped(
             states=states,
             early=early,
             beats=[self._sent, answered],
-            waited_ms=round(elapsed[1] * 1000),
-            drift_ms=round(abs(elapsed[0] - elapsed[1]) * 1000),
+            waited_ms=round(waited * 1000),
+            drift_ms=round(abs(stored - waited) * 1000),
             epoch_moved=self._read()["checked"].epoch != first["checked"].epoch,
             held={name: grant(first[name], held[name]) for name in self.LATE},
             reclaimed={name: grant(first[name], lost[name]) for name in self._paths},
@@ -460,7 +464,7 @@ class _StoppedRound:
     def _sent_and_reclaimed(self, first: dict[str, Reading]) -> dict[str, Reading]:
         """Send both late commits and then signs of life, and wait until the
         store shows the reclaim, or for as long as this may take."""
-        late = {"path": self._paths["ordinary"], "hash": content_hash("late")}
+        late = {"path": self._paths["ordinary"], "hash": content_hash(_LATE_BODY)}
         self._writer.send(do="finish", **late)
         self._writer.send(do="commit", **{**late, "path": self._paths["checked"]}, expected=1)
         until = time.monotonic() + _RECLAIMED_WITHIN_SEC
@@ -477,10 +481,10 @@ class _StoppedRound:
         said = {name: self._writer.answer() for name in self.LATE}
         answered = sum(bool(self._writer.answer()) for _ in range(self._sent))
         epoch = lost["checked"].epoch
-        said["neighbour"] = self._neighbour.ask("finish", path=self._paths["neighbour"], hash=content_hash("late"))
+        said["neighbour"] = self._neighbour.ask("finish", path=self._paths["neighbour"], hash=content_hash(_LATE_BODY))
         end = self._read()
         commits = {
-            name: outcome(Sent("late", epoch, checked=name == "checked"), one, (lost[name], end[name]))
+            name: outcome(Sent(_LATE_BODY, epoch, checked=name == "checked"), one, (lost[name], end[name]))
             for name, one in said.items()
         }
         # Only now: a new grant gives the writer a new claim on the file.
@@ -501,7 +505,7 @@ class _AdvancedRound:
 
     def play(self) -> Advanced:
         first = self._ready()
-        before = self._commit("before", "late")
+        before = self._commit("before", _LATE_BODY)
         good = self._read()
         code = self._table.coordinator.ask("advance", reason=self._reason)["exit"]
         moved = self._read()
@@ -509,17 +513,17 @@ class _AdvancedRound:
         end = self._read()
         number = first["checked"].epoch
         commits = {
-            name: outcome(Sent("late", number, checked=name != "ordinary"), one, (moved[name], end[name]))
+            name: outcome(Sent(_LATE_BODY, number, checked=name != "ordinary"), one, (moved[name], end[name]))
             for name, one in said.items()
         }
-        commits["before"] = outcome(Sent("late", number), before, (first["before"], good["before"]))
+        commits["before"] = outcome(Sent(_LATE_BODY, number), before, (first["before"], good["before"]))
         commits["again"] = self._again(end["checked"])
         return Advanced(
             exit=code,
             **self._recorded(good["checked"], moved["checked"]),
             epoch_moved=end["checked"].epoch != moved["checked"].epoch,
             held=grant(first["ordinary"], moved["ordinary"]),
-            client_file={"late": "its own", SEED: SEED}.get(said["client"]["body"], "other"),
+            client_file={_LATE_BODY: "its own", SEED: SEED}.get(said["client"]["body"], "other"),
             commits=commits,
         )
 
@@ -542,9 +546,9 @@ class _AdvancedRound:
         path = self._paths["client"]
         number = self._client.ask("held", path=path, expected=1)["number"]
         return {
-            "ordinary": self._writer.ask("finish", path=self._paths["ordinary"], hash=content_hash("late")),
-            "checked": self._commit("checked", "late"),
-            "client": {**self._client.ask("commit", path=path, expected=1, body="late"), "sent": number},
+            "ordinary": self._writer.ask("finish", path=self._paths["ordinary"], hash=content_hash(_LATE_BODY)),
+            "checked": self._commit("checked", _LATE_BODY),
+            "client": {**self._client.ask("commit", path=path, expected=1, body=_LATE_BODY), "sent": number},
         }
 
     def _again(self, end: Reading) -> Outcome:

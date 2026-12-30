@@ -19,6 +19,7 @@ from dataclasses import asdict
 from functools import partial
 from typing import Any, NamedTuple
 
+from ccs.coordinator.postgres.provisioning import DECIDE_FUNCTION
 from tests.two_host import _capture, _fence, _race
 from tests.two_host._hosts import CannotTell, Hidden
 from tests.two_host._race import CANNOT_TELL, PASSED, Round, Verdict
@@ -131,7 +132,7 @@ KINDS = {
         {
             "forced_overlap": [_ROUND],
             "shipped_client": [_ROUND],
-            "version_check_removed": _control(CONTROL, ["decide_commit_cas"], _ROUND),
+            "version_check_removed": _control(CONTROL, [DECIDE_FUNCTION], _ROUND),
             "capture": dict.fromkeys(_capture.Captured.__dataclass_fields__, _COUNT),
         },
         {
@@ -146,8 +147,8 @@ KINDS = {
             "window_sec": range(1, 600),
             "stopped_writer": [_STOPPED],
             "old_epoch": [_ADVANCED],
-            "generation_check_removed": _control(STOPPED_CONTROL, ["decide_commit_cas"], _STOPPED),
-            "epoch_check_removed": _control(ADVANCED_CONTROL, ["commit_held", "decide_commit_cas"], _ADVANCED),
+            "generation_check_removed": _control(STOPPED_CONTROL, [DECIDE_FUNCTION], _STOPPED),
+            "epoch_check_removed": _control(ADVANCED_CONTROL, sorted(_fence.EPOCH_CHECKED_IN), _ADVANCED),
         },
         {
             "stopped_writer": _fence_leg(_fence.judge_stopped, _fence.Stopped),

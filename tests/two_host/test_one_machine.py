@@ -13,7 +13,7 @@ write once the store's version check is gone.
 
 For the fence, one coordinator serves its clients over TLS at this machine's
 own address, as it would another machine's: on loopback a commit need not name
-a coordinator epoch, and the shipped client names none.
+a coordinator epoch, and over plain http the shipped client names none.
 """
 
 from __future__ import annotations

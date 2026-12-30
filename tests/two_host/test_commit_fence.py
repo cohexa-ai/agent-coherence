@@ -1,7 +1,8 @@
 # Copyright (c) 2026 agent-coherence contributors.
 # The Coherence Protocol for AI Agents
 
-"""A writer whose work went stale while it could not know commits from another machine.
+"""Late commits from another machine: of a writer that was stopped meanwhile, and
+of one that holds an old coordinator epoch.
 
 One coordinator and its Postgres store run on the first machine, every writer
 on the second. The test requires two kinds of late commit to be refused, and

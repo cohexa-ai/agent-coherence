@@ -154,9 +154,9 @@ class Serve:
     def advance(self, ask: dict[str, Any]) -> dict[str, Any]:
         """Advance the epoch as an operator does, with the shipped command. The
         store's settings are in this process's environment. The command must come
-        from the tree, since no host has the package installed. Its output names
-        the store, and this process's own output is its answers, so only the exit
-        code is passed on."""
+        from the tree, since no host has the package installed. Its standard output
+        names the store, and this process's own is its answers, so that one is
+        dropped and only the exit code is answered."""
         command = [sys.executable, "-P", "-B", "-m", "ccs.cli.coherence_coordinator", "--root", str(self._root)]
         done = subprocess.run(
             [*command, "--advance-epoch", "--reason", ask["reason"]],
@@ -370,7 +370,8 @@ class Park:
     """Stops one process of this host, which keeps its memory, its files and its
     connections, and lets it go on: when told to, when this process's input
     ends, when nobody reads its answers, on SIGTERM, and after ``limit`` seconds.
-    Only SIGKILL of this process leaves the other one stopped."""
+    SIGKILL of this process, or another signal that ends it without its cleanup,
+    leaves the other one stopped."""
 
     def __init__(self, arg: dict[str, Any]) -> None:
         self._pid, self._started = arg["pid"], arg["started"]

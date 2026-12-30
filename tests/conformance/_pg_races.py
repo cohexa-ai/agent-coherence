@@ -75,7 +75,7 @@ FENCE_LEG = """\
         outcome := 'stale_read_generation'; RETURN;
     END IF;
 """
-# How far in the comparison of the coordinator epoch stands in each of the store's commits.
+# The indent of the coordinator epoch's comparison in each of the store's commits.
 _EPOCH_CHECK_AT = {DECIDE_FUNCTION: 4, "commit_held": 4, "commit_all": 8}
 
 

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
+from functools import cache
 from typing import Any
 
 from tests.two_host import _fence, _report
@@ -75,7 +76,8 @@ def head(kind: str, run: str) -> dict[str, Any]:
     }
 
 
-def fence_report(run: str) -> dict[str, Any]:
+@cache
+def _fence_text(run: str) -> str:
     def rounds(played: Any) -> list[dict[str, Any]]:
         return _report.as_rounds([played] * _fence.ROUNDS)
 
@@ -95,4 +97,9 @@ def fence_report(run: str) -> dict[str, Any]:
             "rounds": rounds(ADVANCED_CONTROL),
         },
     }
-    return json.loads(json.dumps(report))
+    return json.dumps(report)
+
+
+def fence_report(run: str) -> dict[str, Any]:
+    """A new one for every caller, to change as it likes."""
+    return json.loads(_fence_text(run))

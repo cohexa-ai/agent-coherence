@@ -214,6 +214,7 @@ def test_what_landed_is_what_the_store_holds() -> None:
         ({"ok": False, "reason": "internal: CasRetryable"}, "none"),
         ({"ok": False, "reason": "Something went wrong"}, "none"),
         ({"ok": False}, "none"),
+        ({"ok": False, "reason": "stale_read_generation", "degraded": True}, "none"),
         ({}, "none"),
     ],
 )
@@ -296,6 +297,8 @@ _NOTED = Outcome("noted")
         ({"checked": Outcome("epoch_required", named="none")}, CANNOT_TELL),
         ({"checked": Outcome("cas_unissuable")}, CANNOT_TELL),
         ({"checked": replace(_fence.OLD_GENERATION, named="other")}, CANNOT_TELL),
+        # What one commit shows is not lost because another one was not answered.
+        ({"ordinary": UNANSWERED, "checked": _fence.LANDED_CHECKED}, REFUTED),
         ({"neighbour": _fence.NO_LONGER_HELD}, CANNOT_TELL),
         ({"again": _fence.NO_LONGER_HELD}, CANNOT_TELL),
         ({"again": _FALSE_SUCCESS}, CANNOT_TELL),
