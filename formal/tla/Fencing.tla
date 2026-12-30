@@ -105,9 +105,10 @@
    epoch must not revoke a claim established later -- lives in ZombieRevoke.tla
    (NoZombieRevoke). It is kept OUT of this module on purpose: it
    needs a per-(agent, artifact) observation variable, and Fencing is EXTENDed
-   by EffectGate, Retention and Snapshot, which would all pay that state-space
-   cost for a property none of them is about. The epoch bump below adds no
-   variable, so it stays here where every downstream amendment inherits it.
+   by EpochFence, EffectGate, Retention and Snapshot, which would all pay that
+   state-space cost for a property none of them is about. The epoch bump below
+   adds no variable, so it stays here where every downstream amendment inherits
+   it.
 
    LIVENESS is discharged as safety + prose, consistent with OCC.tla and the
    repo's safety-only TLC convention (README). TLC checks the NoStaleApply
@@ -122,7 +123,9 @@
    user_version bump) there is no wipe-reset, so the epoch is conditional on
    option (b) and is left to a spec amendment if (b) is chosen (see plan
    Unit 2). The CORE fence safety -- capture/sweep-bump/guarded-commit and
-   the non-atomic-capture interleaving -- is what NoStaleApply proves here. *)
+   the non-atomic-capture interleaving -- is what NoStaleApply proves here.
+   A coordinator epoch that a depose moves, and the compare of it at commit,
+   are a different matter: EpochFence.tla models them. *)
 
 EXTENDS CrashRecovery
 
@@ -463,8 +466,8 @@ ClaimEstablishedOrRefreshed(ag, art) ==
    property. Confirmed by mutation (README recipe 18): the peer-loop mutant
    passes every state invariant in every config and fails only this property.
    Read only unprimed/primed state functions, so it composes unchanged into
-   every downstream amendment (ZombieRevoke, EffectGate, Retention, Snapshot),
-   each of which lists it in its CI config. *)
+   every downstream amendment (ZombieRevoke, EpochFence, EffectGate, Retention,
+   Snapshot), each of which lists it in its CI config. *)
 NoUnearnedCapture ==
     [][\A ag \in Agents, art \in Artifacts :
          readGeneration'[ag][art] /= readGeneration[ag][art]

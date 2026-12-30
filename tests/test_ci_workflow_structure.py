@@ -526,9 +526,10 @@ def test_the_lanes_run_as_tests_conftest_expects() -> None:
 
 MAKEFILE = REPO_ROOT / "Makefile"
 TLA_BINS = ("tla-check-1", "tla-check-2", "tla-check-3")
-# The ten (spec, config) pairs `make tla-check` runs. Frozen on
+# The twelve (spec, config) pairs `make tla-check` runs. Frozen on
 # purpose: a bin that dropped one would check less with every job green.
 # Every config is the spec's _CI one except MESI_Standalone, which has none;
+# EpochFence has a second one, for two artifacts;
 # AtomicPublish stays out (its state space does not converge in CI).
 TLA_SPEC_CONFIGS = frozenset(
     {
@@ -537,6 +538,8 @@ TLA_SPEC_CONFIGS = frozenset(
         ("OCC.tla", "OCC_CI.cfg"),
         ("Fencing.tla", "Fencing_CI.cfg"),
         ("ZombieRevoke.tla", "ZombieRevoke_CI.cfg"),
+        ("EpochFence.tla", "EpochFence_CI.cfg"),
+        ("EpochFence.tla", "EpochFence_TwoArtifacts_CI.cfg"),
         ("EffectGate.tla", "EffectGate_CI.cfg"),
         ("Retention.tla", "Retention_CI.cfg"),
         ("Snapshot.tla", "Snapshot_CI.cfg"),
@@ -544,7 +547,7 @@ TLA_SPEC_CONFIGS = frozenset(
         ("BasisGate.tla", "BasisGate_CI.cfg"),
     }
 )
-TLA_SPEC_CONFIG_COUNT = 10
+TLA_SPEC_CONFIG_COUNT = 12
 TLC_RUN = re.compile(r"\$\(TLC\) -config formal/tla/(\S+) formal/tla/(\S+)")
 
 
