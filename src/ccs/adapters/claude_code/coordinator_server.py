@@ -7142,6 +7142,8 @@ def _handle_session_commit(req: _RequestProtocol, coordinator: CoordinatorHTTPSe
     now = monotonic_seconds()
 
     def work() -> dict:
+        # Before the work: an answer never carries an epoch read after it.
+        epoch = coordinator.registry.coordinator_epoch
         artifact_id = find_requested(coordinator, name)
         if artifact_id is None:
             return {"ok": False, "reason": "artifact_not_in_cut"}
@@ -7203,7 +7205,7 @@ def _handle_session_commit(req: _RequestProtocol, coordinator: CoordinatorHTTPSe
         return {
             "ok": True,
             "version": updated.version,
-            "coordinator_epoch": coordinator.registry.coordinator_epoch,
+            "coordinator_epoch": epoch,
         }
 
     # Fail-closed degrade: a timed-out session.commit must NOT read as success
@@ -7290,6 +7292,8 @@ def _handle_session_commit_all(req: _RequestProtocol, coordinator: CoordinatorHT
     now = monotonic_seconds()
 
     def work() -> dict:
+        # Before the work: an answer never carries an epoch read after it.
+        epoch = coordinator.registry.coordinator_epoch
         # Resolve every path -> artifact id. An unknown path can be in no cut, so
         # the WHOLE batch is refused (all-or-nothing) — mirror session_commit's
         # not-in-cut signal rather than seeding a row a commit can't source.
@@ -7373,7 +7377,7 @@ def _handle_session_commit_all(req: _RequestProtocol, coordinator: CoordinatorHT
         return {
             "ok": True,
             "versions": versions_by_path,
-            "coordinator_epoch": coordinator.registry.coordinator_epoch,
+            "coordinator_epoch": epoch,
         }
 
     # Fail-closed degrade: a timed-out batch commit must NOT read as success —
@@ -8417,6 +8421,8 @@ def _handle_workspace_checkpoint(
     now = monotonic_seconds()
 
     def work() -> dict:
+        # Before the work: an answer never carries an epoch read after it.
+        epoch = coordinator.registry.coordinator_epoch
         try:
             record = coordinator.service.create_workspace_checkpoint(
                 name=name,
@@ -8442,7 +8448,7 @@ def _handle_workspace_checkpoint(
             "name": record.name,
             "window_min": record.window_min,
             "window_max": record.window_max,
-            "coordinator_epoch": coordinator.registry.coordinator_epoch,
+            "coordinator_epoch": epoch,
         }
         # #191: present only when the request named a receiver.
         if record.receiver is not None:
@@ -8492,6 +8498,8 @@ def _handle_workspace_checkpoints(
     """
 
     def work() -> dict:
+        # Before the work: an answer never carries an epoch read after it.
+        epoch = coordinator.registry.coordinator_epoch
         checkpoints = []
         for record in coordinator.registry.list_checkpoints():
             members = coordinator.registry.get_checkpoint_members(record.checkpoint_id)
@@ -8519,7 +8527,7 @@ def _handle_workspace_checkpoints(
         return {
             "ok": True,
             "checkpoints": checkpoints,
-            "coordinator_epoch": coordinator.registry.coordinator_epoch,
+            "coordinator_epoch": epoch,
         }
 
     _run_or_degrade(
@@ -8620,6 +8628,8 @@ def _handle_workspace_restore_status(
     now = monotonic_seconds()
 
     def work() -> dict:
+        # Before the work: an answer never carries an epoch read after it.
+        epoch = coordinator.registry.coordinator_epoch
         try:
             coordinator.service.set_workspace_checkpoint_restore_status(
                 checkpoint_id,
@@ -8639,7 +8649,7 @@ def _handle_workspace_restore_status(
             "ok": True,
             "checkpoint_id": checkpoint_id,
             "restore_status": status,
-            "coordinator_epoch": coordinator.registry.coordinator_epoch,
+            "coordinator_epoch": epoch,
         }
 
     abort = WatchdogAbort()
@@ -8713,6 +8723,8 @@ def _handle_workspace_restore_member(
     controller = _session_owner_from_request(coordinator, session_id)
 
     def work() -> dict:
+        # Before the work: an answer never carries an epoch read after it.
+        epoch = coordinator.registry.coordinator_epoch
         try:
             coordinator.service.set_workspace_checkpoint_member_restore(
                 checkpoint_id,
@@ -8737,7 +8749,7 @@ def _handle_workspace_restore_member(
             "checkpoint_id": checkpoint_id,
             "member_path": member_path,
             "restore_outcome": restore_outcome,
-            "coordinator_epoch": coordinator.registry.coordinator_epoch,
+            "coordinator_epoch": epoch,
         }
 
     abort = WatchdogAbort()
@@ -8850,6 +8862,8 @@ def _handle_workspace_restore_register(
     now = monotonic_seconds()
 
     def work() -> dict:
+        # Before the work: an answer never carries an epoch read after it.
+        epoch = coordinator.registry.coordinator_epoch
         try:
             result = coordinator.service.register_workspace_restore(
                 checkpoint_id=checkpoint_id,
@@ -8890,7 +8904,7 @@ def _handle_workspace_restore_register(
                 path: conflict.reason for path, conflict in result.refused.items()
             },
             "invalidated": len(result.signals),
-            "coordinator_epoch": coordinator.registry.coordinator_epoch,
+            "coordinator_epoch": epoch,
         }
         # #191: present only when this controller had already claimed.
         if result.retry_of_own_registration:
