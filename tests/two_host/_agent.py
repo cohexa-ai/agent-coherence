@@ -31,6 +31,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import uuid
 from collections.abc import Iterable, Iterator
 from pathlib import Path
@@ -44,7 +45,7 @@ SCHEDULED_SHUTDOWN = Path("/run/systemd/shutdown/scheduled")
 _HOLD_AFTER_FIRST_SEC = 1.0
 _HOLD_WITH_NOBODY_SEC = 3.0
 _POLL_SEC = 0.005
-# No process stays stopped for longer, whatever becomes of the run.
+# Park lets the process that it stopped go on after this long.
 _STOPPED_AT_MOST_SEC = 60.0
 _STOPS_WITHIN_SEC = 5.0
 
@@ -213,6 +214,16 @@ class Drive:
         self._epochs: dict[str, str] = {}
         self.hello: dict[str, Any] = {"pid": os.getpid(), "started": process_state(os.getpid())[1]}
 
+    def _answer(self, route: str, body: dict[str, Any]) -> dict[str, Any]:
+        """What was answered, or nothing: the request may have been carried out
+        all the same, and what the store then holds is still worth a look."""
+        from ccs.cli._coherence_client import CoordinatorUnavailable  # noqa: PLC0415
+
+        try:
+            return self._post(route, body)
+        except (CoordinatorUnavailable, urllib.error.HTTPError):
+            return {}
+
     def _post(self, route: str, body: dict[str, Any]) -> dict[str, Any]:
         from ccs.cli._coherence_client import post  # noqa: PLC0415
 
@@ -243,7 +254,7 @@ class Drive:
     def beat(self, ask: dict[str, Any]) -> dict[str, Any]:
         """Show that this session is alive, with a read that changes nothing else."""
         body = {"session_id": self._session, "path": ask["path"], "content_hash": ask["hash"], "verify_only": True}
-        return {"answer": self._post("/hooks/pre-read", body)}
+        return {"answer": self._answer("/hooks/pre-read", body)}
 
     def finish(self, ask: dict[str, Any]) -> dict[str, Any]:
         """Commit on the ordinary route, which relies on the grant."""
@@ -258,7 +269,8 @@ class Drive:
         """Send the epoch number of this path's last read along, and say which one it was."""
         number = self._epochs.get(path)
         named = {} if number is None else {"epoch_token": number}
-        return {"answer": self._post(route, {"session_id": self._session, "path": path, **body, **named}), "sent": number}
+        answer = self._answer(route, {"session_id": self._session, "path": path, **body, **named})
+        return {"answer": answer, "sent": number}
 
     def requests(self, _: dict[str, Any]) -> dict[str, Any]:
         return {"requests": self._requests}
@@ -291,7 +303,7 @@ class Volume:
         return {"body": body.decode(), "version": version}
 
     def commit(self, ask: dict[str, Any]) -> dict[str, Any]:
-        from ccs.core.exceptions import CasVersionConflict  # noqa: PLC0415
+        from ccs.core.exceptions import CasVersionConflict, CommitUnconfirmed, CoordinatorUnreachable  # noqa: PLC0415
 
         self._calls += 1
         try:
@@ -299,6 +311,8 @@ class Volume:
             answer: dict[str, Any] = {"ok": True, "version": won.version}
         except CasVersionConflict as lost:
             answer = {"ok": False, "reason": lost.reason, "current_version": lost.current_version}
+        except (CommitUnconfirmed, CoordinatorUnreachable):
+            answer = {}
         return {"answer": answer, "body": (self._root / ask["path"]).read_text()}
 
     def held(self, ask: dict[str, Any]) -> dict[str, Any]:
@@ -405,12 +419,13 @@ class Park:
                 os.kill(self._pid, signal.SIGCONT)
 
     def _ended(self, *_: Any) -> None:
-        self.close()
+        # Not close(): this can land inside the timer's own cancel(), which is not re-entrant.
+        self._go_on()
         sys.exit(1)
 
     def close(self) -> None:
-        self._timer.cancel()
         self._go_on()
+        self._timer.cancel()
 
 
 ROLES = {"look": Look, "serve": Serve, "drive": Drive, "volume": Volume, "hold": Hold, "park": Park}

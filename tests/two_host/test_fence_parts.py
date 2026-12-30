@@ -13,18 +13,25 @@ import signal
 import subprocess
 import sys
 import time
+import urllib.error
 from collections.abc import Callable, Iterator
+from contextlib import nullcontext
 from dataclasses import asdict, replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
-from tests.two_host import _agent, _fence
+from ccs.core.exceptions import CommitUnconfirmed, CoordinatorUnreachable
+from tests.two_host import _agent, _fence, test_commit_fence
 from tests.two_host._fence import HELD, LANDED, RECLAIMED, Grant, Outcome, Reading, Sent
-from tests.two_host._hosts import Agent, Host
-from tests.two_host._race import CANNOT_TELL, PASSED, REFUTED, SEED, Verdict
+from tests.two_host._hosts import Agent, Hidden, Host, HostFailed
+from tests.two_host._race import CANNOT_TELL, PASSED, REFUTED, SEED, Refuted, Verdict
+from tests.two_host._run import Run
 from tests.two_host._samples import ADVANCED, ADVANCED_CONTROL, STOPPED, STOPPED_CONTROL, with_commits
+from tests.two_host._setup import Store
 
 on_linux = pytest.mark.skipif(sys.platform != "linux", reason="reads a process's state from /proc (Linux)")
 
@@ -126,6 +133,35 @@ def test_a_stopped_agent_goes_on_when_nobody_reads_the_answers_of_the_one_that_s
     assert writer.ask("requests") == {"requests": 0}
 
 
+# --- a commit whose answer is lost ------------------------------------------------------
+
+
+@pytest.mark.parametrize("fault", ["nobody listens", "HTTP 500"])
+def test_a_request_without_an_answer_still_says_which_epoch_it_named(
+    fault: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """It may have landed. Then the store shows it, and the round must go on until that is read."""
+    monkeypatch.setenv("CCS_REMOTE_COORDINATOR", "1")
+    writer = _agent.Drive({"address": "127.0.0.1", "port": 9, "secret": "none"})
+    writer._epochs["plan.md"] = str(EPOCH)
+    if fault == "HTTP 500":
+        broken = urllib.error.HTTPError("http://127.0.0.1:9", 500, "no", None, None)
+        monkeypatch.setattr("ccs.cli._coherence_client.post", Mock(side_effect=broken))
+
+    asked = {"path": "plan.md", "hash": "late", "expected": 1}
+    assert [getattr(writer, do)(asked) for do in ("finish", "commit")] == [{"answer": {}, "sent": str(EPOCH)}] * 2
+    assert writer.beat(asked) == {"answer": {}}
+
+
+@pytest.mark.parametrize("error", [CommitUnconfirmed("it may have landed"), CoordinatorUnreachable("nobody answered")])
+def test_a_client_that_was_not_told_is_no_answer_and_its_file_is_still_read(error: Exception, tmp_path: Path) -> None:
+    client = _agent.Volume.__new__(_agent.Volume)
+    client._root, client._calls, client._volume = tmp_path, 0, Mock(write_cas_at=Mock(side_effect=error))
+    (tmp_path / "plan.md").write_text(SEED)
+
+    assert client.commit({"path": "plan.md", "expected": 1, "body": "late"}) == {"answer": {}, "body": SEED}
+
+
 # --- advancing the epoch as an operator does --------------------------------------------
 
 
@@ -200,6 +236,16 @@ def test_what_landed_is_what_the_store_holds() -> None:
     assert _outcome({"ok": True, "version": 3}, end).numbers == {"version": False}
     assert (_outcome({"ok": True}).version, _outcome({"ok": True}).content) == (0, "before")
     assert _outcome({"ok": True}, LOST._replace(content="another")).content == "other"
+
+
+def test_a_refused_commit_must_leave_the_grant_as_it_was() -> None:
+    refused = {"ok": False, "reason": "epoch_stale"}
+    assert _outcome(refused).claims_kept
+    assert not _outcome(refused, LOST._replace(claims=[["EXCLUSIVE", 1, "reclaim_heartbeat"]])).claims_kept
+    assert not _outcome(refused, LOST._replace(claims=[*LOST.claims, ["EXCLUSIVE", 1, None]])).claims_kept
+    # One that lands ends the grant it was made under.
+    landed = LOST._replace(version=2, content=_fence.content_hash("late"), claims=[["SHARED", 0, None]])
+    assert _outcome({"ok": True}, landed) == LANDED
 
 
 @pytest.mark.parametrize(
@@ -291,7 +337,10 @@ _NOTED = Outcome("noted")
         ({"checked": replace(_fence.OLD_GENERATION, counted={})}, REFUTED),
         ({"checked": replace(_fence.OLD_GENERATION, counted={"stale_read_generation": 2})}, REFUTED),
         ({"checked": replace(_fence.OLD_GENERATION, generation=1)}, REFUTED),
-        ({"ordinary": replace(_fence.NO_LONGER_HELD, reclaimed=False)}, REFUTED),
+        ({"checked": replace(_fence.OLD_GENERATION, claims_kept=False)}, REFUTED),
+        # The coordinator's word on why the grant is gone is best effort, the refusal is not.
+        ({"ordinary": replace(_fence.NO_LONGER_HELD, reclaimed=False)}, CANNOT_TELL),
+        ({"ordinary": replace(_fence.NO_LONGER_HELD, reclaimed=False, numbers={})}, REFUTED),
         ({"ordinary": replace(_fence.NO_LONGER_HELD, counted={"stale_read_generation": 1})}, REFUTED),
         ({"checked": UNANSWERED}, CANNOT_TELL),
         ({"checked": Outcome("epoch_required", named="none")}, CANNOT_TELL),
@@ -351,6 +400,7 @@ def test_an_old_epochs_round_needs_every_sign_of_the_advance(change: dict[str, A
         ({"client": UNANSWERED}, CANNOT_TELL),
         ({"checked": replace(_fence.OLD_EPOCH_CHECKED, told="stale_read_generation")}, REFUTED),
         ({"checked": replace(_fence.OLD_EPOCH_CHECKED, counted={})}, REFUTED),
+        ({"ordinary": replace(_fence.OLD_EPOCH, claims_kept=False)}, REFUTED),
         ({"checked": replace(_fence.OLD_EPOCH_CHECKED, numbers={"current_version": True})}, REFUTED),
         ({"before": _fence.OLD_EPOCH_CHECKED}, CANNOT_TELL),
         ({"again": _fence.OLD_EPOCH_CHECKED}, CANNOT_TELL),
@@ -386,3 +436,23 @@ def test_a_control_must_let_the_late_commits_in(judge: Callable[[Any], Verdict],
 @pytest.mark.parametrize("played", [STOPPED, STOPPED_CONTROL, ADVANCED, ADVANCED_CONTROL])
 def test_a_round_reads_back_from_a_report_as_it_was_played(played: Any) -> None:
     assert _fence.read_back(type(played), json.loads(json.dumps(asdict(played)))) == played
+
+
+def test_a_host_that_fails_after_a_refuted_round_does_not_hide_it(
+    here: Host, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The last question of a leg goes to the store's owner, which may be gone by then."""
+    hello = {"pin": Hidden({"tenant": "t", "store": "s"}), "secret": Hidden("x")}
+    one = SimpleNamespace(hosts=(here, here), coordinators={here.label: SimpleNamespace(hello=hello)})
+    stubs = {"provision": Store("s", Hidden("")), "check_time_left": None, "running_one": nullcontext(one)}
+    for name, answer in stubs.items():
+        monkeypatch.setattr(test_commit_fence, name, Mock(return_value=answer))
+    run = Run((here, here), ({}, {}), "a" * 40, tmp_path)
+    landed = with_commits(ADVANCED, client=_fence.LANDED_CHECKED)
+
+    for played, error in ((landed, Refuted), (ADVANCED, HostFailed)):
+        monkeypatch.setattr(test_commit_fence, "changed_functions", Mock(side_effect=[set(), HostFailed("gone")]))
+        leg = test_commit_fence.Leg("old_epoch", lambda *_, played=played: played, _fence.judge_advanced)
+        with pytest.raises(error):
+            test_commit_fence.play(run, (Mock(), Hidden("")), leg)
+        assert _fence.read_back(_fence.Advanced, run.report["old_epoch"][0]) == played

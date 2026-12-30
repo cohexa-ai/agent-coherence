@@ -74,6 +74,7 @@ _OUTCOME = {
     "generation": _STEP,
     "content": ("before", "its own", "other"),
     "counted": Some(dict.fromkeys(_REFUSALS, _COUNT)),
+    "claims_kept": _YES_OR_NO,
 }
 _STOPPED = {
     "states": [re.compile(r"[A-Za-z]?")],

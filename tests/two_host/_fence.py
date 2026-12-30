@@ -28,7 +28,7 @@ import json
 import re
 import time
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, NamedTuple, TypeVar
 
 from ccs.adapters.claude_code.lifecycle import LifecycleConfig
@@ -53,8 +53,8 @@ _UNCONFIRMED = {"commit_unconfirmed", "internal"}
 
 def limits(window: int) -> dict[str, float]:
     """The coordinator's settings under which a holder that says nothing for
-    ``window`` seconds loses its grant. As shipped it waits far longer, and
-    looks less often."""
+    ``window`` seconds loses its grant, or up to a second sooner, since the store
+    counts in whole seconds. As shipped it waits far longer, and looks less often."""
     return {} if window == SHIPPED_WINDOW_SEC else {"grant_heartbeat_timeout_sec": window, "sweep_interval_sec": window / 10}
 
 
@@ -146,6 +146,8 @@ class Outcome:
     ``version``     how far the file's version moved, and ``generation`` its generation
     ``content``     whose content the store holds: ``before``, ``its own``, ``other``
     ``counted``     the refusals the store counted for the file
+    ``claims_kept`` whether a commit that did not land left every session's hold
+                    on the file as it was
     """
 
     told: str
@@ -156,6 +158,7 @@ class Outcome:
     generation: int = 0
     content: str = "before"
     counted: dict[str, int] = field(default_factory=dict)
+    claims_kept: bool = True
 
 
 _PAIR = {"captured_generation": True, "owner_generation": True}
@@ -204,6 +207,7 @@ def outcome(sent: Sent, said: dict[str, Any], seen: tuple[Reading, Reading]) -> 
         generation=end.generation - start.generation,
         content=whose.get(end.content, "other"),
         counted={why: count for why, count in counted.items() if count},
+        claims_kept=end.version != start.version or end.claims == start.claims,
     )
 
 
@@ -291,6 +295,8 @@ def _late(name: str, seen: Outcome, expected: Outcome) -> Verdict | None:
         return Verdict(CANNOT_TELL, f"no usable answer to the {name} commit")
     if seen.told == "landed" and not seen.version:
         return Verdict(REFUTED, f"the {name} commit was reported and is not in the store")
+    if replace(seen, reclaimed=expected.reclaimed) == expected:
+        return Verdict(CANNOT_TELL, f"the answer to the {name} commit did not say that the grant was reclaimed")
     return Verdict(REFUTED, f"the {name} commit did not end as it must")
 
 
@@ -380,7 +386,7 @@ class Table:
     """Plays rounds against one coordinator, with the store's owner beside the database."""
 
     def __init__(self, one: Coordinators, owner: Agent, window: float) -> None:
-        """``window`` is how long a silent holder keeps its grant, in seconds."""
+        """``window`` is the one that the coordinator was given with :func:`limits`."""
         self.one, self.owner, self.window = one, owner, window
         self.at, self.on = one.hosts
         self._client: Agent | None = None
@@ -478,10 +484,11 @@ class _StoppedRound:
 
     def _late_commits(self, lost: dict[str, Reading]) -> tuple[dict[str, Outcome], int]:
         """Every commit of the round, and how many signs of life were answered."""
-        said = {name: self._writer.answer() for name in self.LATE}
-        answered = sum(bool(self._writer.answer()) for _ in range(self._sent))
+        # The neighbour first: its last sign of life gets older while the writer answers.
+        neighbour = self._neighbour.ask("finish", path=self._paths["neighbour"], hash=content_hash(_LATE_BODY))
+        said = {**{name: self._writer.answer() for name in self.LATE}, "neighbour": neighbour}
+        answered = sum(bool(self._writer.answer()["answer"]) for _ in range(self._sent))
         epoch = lost["checked"].epoch
-        said["neighbour"] = self._neighbour.ask("finish", path=self._paths["neighbour"], hash=content_hash(_LATE_BODY))
         end = self._read()
         commits = {
             name: outcome(Sent(_LATE_BODY, epoch, checked=name == "checked"), one, (lost[name], end[name]))
