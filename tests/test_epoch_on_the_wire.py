@@ -151,11 +151,60 @@ def test_a_pre_read_that_reports_no_version_carries_no_number(read: Callable[...
     assert read(desk, **_ASK) == {"status": "fresh"}
 
 
-@pytest.mark.parametrize("read", [_stale, _held_with_other_bytes], ids=lambda read: read.__name__.strip("_"))
-def test_a_strict_deny_carries_no_number(read: Callable[..., dict], strict_desk: _PlanDesk) -> None:
+def _stale_with_other_bytes(desk: _PlanDesk, **ask: Any) -> dict:
+    return _stale(desk, content_hash=_bytes_hash(b"edited by hand"), **ask)
+
+
+def _stale_with_no_hash(desk: _PlanDesk, **ask: Any) -> dict:
+    return _stale(desk, content_hash=None, **ask)
+
+
+def _stale_on_a_file_with_no_recorded_content(desk: _PlanDesk, **ask: Any) -> dict:
+    """The coordinator knows the file and no content of it, so it cannot tell
+    what the bytes are. The deny's ``hash_differs`` is false here too."""
+    reader = _sid()
+    desk.read(reader, content_hash=None)
+    desk.edit(_sid())
+    return desk.read(reader, **_WIDE, **ask)
+
+
+def test_a_strict_deny_carries_the_number_of_a_version_whose_content_was_read(strict_desk: _PlanDesk) -> None:
+    reader, _writer = _stale_reader(strict_desk)
+    unasked = strict_desk.read(reader, **_WIDE)
+    answer = strict_desk.read(reader, **_WIDE, **_ASK)
+    assert _denied(answer) and _denied(unasked)
+    assert (answer.pop("coordinator_epoch"), answer["summary"]["current_version"]) == ("5", 2)
+    assert answer["summary"]["hash_differs"] is False
+    assert _stable(answer) == _stable(unasked)
+
+
+@pytest.mark.parametrize(
+    "read",
+    [_held_with_other_bytes, _stale_with_other_bytes, _stale_with_no_hash, _stale_on_a_file_with_no_recorded_content],
+    ids=lambda read: read.__name__.strip("_"),
+)
+def test_a_strict_deny_of_bytes_that_are_not_known_to_be_that_content_carries_no_number(
+    read: Callable[..., dict], strict_desk: _PlanDesk
+) -> None:
     answer = read(strict_desk, **_ASK)
     assert _denied(answer)
     assert "coordinator_epoch" not in answer
+
+
+def test_the_number_of_a_strict_deny_is_the_one_its_row_was_read_under(strict_desk: _PlanDesk) -> None:
+    """The store advances once the row was read: the answer is about that row."""
+    reader, _writer = _stale_reader(strict_desk)
+    registry = strict_desk.coordinator.registry
+    read = registry.get_agent_state
+
+    def advanced(*args: object) -> object:
+        _set_epoch(strict_desk, "6")
+        return read(*args)
+
+    registry.get_agent_state = advanced
+    answer = strict_desk.read(reader, **_WIDE, **_ASK)
+    assert _denied(answer)
+    assert answer["coordinator_epoch"] == "5"
 
 
 @_NOT_ASKED

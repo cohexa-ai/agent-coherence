@@ -241,10 +241,11 @@ class _ReadResult(NamedTuple):
     #: was read from, or ``None`` when it reported ``null`` (the coordinator
     #: records no content for the file) or none at all.
     registration: str | None = None
-    #: The answer registered this read as the view of the attempt that sent it.
-    registered: bool = False
     #: The coordinator epoch the answer carried, asked for over https only.
     epoch: str | None = None
+    #: ``epoch``, or its absence, is that of ``version`` with ``data`` as its
+    #: content (:meth:`CoherentVolume._epoch_stands`).
+    epoch_stands: bool = False
     #: The file the read opened, as the volume keys what it keeps per path. The
     #: path the caller gave can name another file by the time the answer is in.
     key: str = ""
@@ -2939,6 +2940,7 @@ class CoherentVolume:
                 raise StaleView(self._deny_reason(resp))
             if self._read_registered(resp):
                 self._read_incarnations[key] = reader
+            if self._epoch_stands(resp):
                 self._epochs.note_read(key, self._pre_read_version(resp), answered_epoch(resp))
             else:
                 # The caller has the bytes, as in _note_callers_read.
@@ -4130,7 +4132,7 @@ class CoherentVolume:
             self._last_observed_hash[self._key_of(rel)] = self._sha256_bytes(current_bytes)
             self._note_callers_read(result)
             # The number of this read, whatever make_content reads on its own.
-            epoch = result.epoch if result.registered else None
+            epoch = result.epoch if result.epoch_stands else None
             data = bytes(make_content(current_bytes))
             new_hash = self._sha256_bytes(data)
 
@@ -5714,6 +5716,19 @@ class CoherentVolume:
             return False
         return resp.get("status") in ("fresh", "stale")
 
+    @classmethod
+    def _epoch_stands(cls, resp: object) -> bool:
+        """Is the number this pre-read was answered with, or its absence, that
+        of the bytes the caller now holds? An admitted read's is. A strict
+        deny's is only where it says that the bytes are the content of the
+        version it names. Bytes it says differ, or says nothing of, may be from
+        before that version, and a commit at it would land over what they lack."""
+        if cls._read_registered(resp):
+            return True
+        summary = resp.get("summary") if isinstance(resp, dict) else None
+        same = isinstance(summary, dict) and summary.get("hash_differs") is False
+        return same and answered_epoch(resp) is not None
+
     @staticmethod
     def _relayed_reason(resp: dict) -> str:
         reason = resp.get("reason")
@@ -6194,11 +6209,10 @@ class CoherentVolume:
     def _note_callers_read(self, result: _ReadResult) -> None:
         """Keep the coordinator epoch of a read whose bytes the caller is given
         now. Never for a read this volume sends for itself: a comparand read of
-        :meth:`write_cas_at`, or a verification. A read the coordinator refused
-        to register says nothing about the bytes, and on a strict path it can
-        go on refusing for good, so what an earlier read left must not outlive
-        it."""
-        if result.registered:
+        :meth:`write_cas_at`, or a verification. A refused read that does not
+        say whose content the bytes are takes away what an earlier read left:
+        the coordinator can go on refusing for good, and the bytes are new."""
+        if result.epoch_stands:
             self._epochs.note_read(result.key, result.version, result.epoch)
         else:
             self._epochs.forget(result.key)
@@ -6432,8 +6446,8 @@ class CoherentVolume:
         owner_generation: int | None = None
         registration_reported = False
         registration: str | None = None
-        registered = False
         epoch: str | None = None
+        epoch_stands = False
         # This read's answer replaces both: its handoff key and whether it was
         # a strict deny. An unanswered or failed read leaves neither set.
         self._read_handoffs.pop(key, None)
@@ -6502,10 +6516,10 @@ class CoherentVolume:
                 # registers its incarnation too, so after a win this names the
                 # winning incarnation. A verification read asked the
                 # coordinator not to register one, so it records nothing.
-                registered = observe and self._read_registered(resp)
-                epoch = answered_epoch(resp)
-                if registered:
+                if observe and self._read_registered(resp):
                     self._read_incarnations[key] = reader
+                epoch = answered_epoch(resp)
+                epoch_stands = observe and self._epoch_stands(resp)
                 if want_registration and "registration" in resp:
                     registration = _wire_str(resp, "registration") or None
                     # Only a ``null`` says "no content recorded". Any other
@@ -6514,7 +6528,7 @@ class CoherentVolume:
         result = _ReadResult(
             data, version, stale_denied, owner_generation, stale_status, content_differs,
             registration_reported=registration_reported, registration=registration,
-            registered=registered, epoch=epoch, key=key,
+            epoch=epoch, epoch_stands=epoch_stands, key=key,
         )
         self._last_read_split = result.split_pair
         # SB-23: the OCC read path also advances the foreign-edit baseline — but

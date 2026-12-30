@@ -632,22 +632,82 @@ def test_a_commit_that_finds_no_file_to_read_forgets_the_number(desk: _Desk) -> 
     assert desk.named() == ["6"]
 
 
-def test_a_read_refused_while_a_peer_edits_forgets_the_number_and_a_reacquire_brings_one(desk: _Desk) -> None:
-    """The refused read still hands over the bytes and their version. The
-    commit that follows names none, and is refused for the peer."""
+def test_a_read_refused_while_a_peer_edits_brings_the_number_it_was_answered_with(desk: _Desk) -> None:
+    """The refused read hands over the bytes and their version. The commit that
+    follows is refused for the peer, and not for a number it lacks."""
     desk.file(_A)
     vol, peer = desk.volume(), desk.volume()
     vol.read(_A)
     peer._post("/hooks/pre-edit", {"session_id": peer.session_id, "path": _A})  # noqa: SLF001 - an edit left open
+    desk.advance("6")
     assert vol.read_with_version(_A) == (b"v1", 1)
     assert vol.last_read_denied
     desk.commits()
-    for reacquired in (False, True):
-        if reacquired:
-            vol.reacquire(_A)
-        with pytest.raises(CasVersionConflict, match="other_holder"):
-            vol.write_cas_at(_A, 1, b"mine")
-    assert desk.named() == [None, "5"]
+    with pytest.raises(CasVersionConflict, match="other_holder"):
+        vol.write_cas_at(_A, 1, b"mine")
+    assert desk.named() == ["6"]
+
+
+@pytest.mark.parametrize("name", ["read", "read_with_version", "read_with_version_generation"])
+def test_a_commit_at_the_version_of_a_denied_read_names_that_reads_number(name: str, desk: _Desk) -> None:
+    """A peer committed first, so this reader's view is out of date and its read
+    is denied, but it is given the peer's bytes and version."""
+    desk.compare()
+    desk.file(_A)
+    vol, peer = desk.volume(), desk.volume()
+    vol.read(_A)
+    desk.advance("6")
+    peer.write_cas(_A, lambda current: current + b"+peer")
+    _READS[name](vol, _A)
+    assert vol.last_read_denied
+    desk.commits()
+    vol.write_cas_at(_A, 2, desk.on_disk(_A) + b"+mine")
+    assert desk.named() == ["6"]
+    assert (desk.on_disk(_A), recorded_version(desk.server, _A)) == (b"v1+peer+mine", 3)
+
+
+def _says_nothing_of_the_bytes(answer: dict) -> dict:
+    summary = {key: value for key, value in answer["summary"].items() if key != "hash_differs"}
+    return {**answer, "summary": summary}
+
+
+def _says_the_bytes_differ(answer: dict) -> dict:
+    return {**answer, "summary": {**answer["summary"], "hash_differs": True}}
+
+
+@pytest.mark.parametrize("change", [_without_number, _says_nothing_of_the_bytes, _says_the_bytes_differ],
+                         ids=lambda change: change.__name__.strip("_"))
+def test_a_denied_read_that_does_not_show_whose_bytes_they_are_forgets_the_number(
+    change: Callable[[dict], dict], desk: _Desk, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    desk.file(_A)
+    vol, peer = desk.volume(), desk.volume()
+    vol.read(_A)
+    peer.write_cas(_A, lambda current: current + b"+peer")
+    _scripted(desk, monkeypatch, "/hooks/pre-read", change)
+    assert vol.read(_A) == b"v1+peer"
+    desk.commits()
+    vol.write_cas_at(_A, 2, b"mine")
+    assert desk.named() == [None]
+
+
+def test_a_batch_at_the_version_of_a_denied_read_of_other_bytes_is_refused(desk: _Desk) -> None:
+    """The peer's commit is recorded and its bytes are not here, so this reader
+    holds the bytes from before it, and from before the advance."""
+    desk.compare()
+    desk.file(_A)
+    desk.file(_B)
+    vol, peer = desk.volume(), desk.volume()
+    vol.read(_A)
+    peer.write_cas(_A, lambda current: current + b"+peer")
+    desk.file(_A)
+    desk.advance("6")
+    assert vol.read(_A) == b"v1"
+    assert vol.last_read_denied
+    with pytest.raises(StaleView) as held:
+        _publish_with_b(vol, _A, 2)
+    assert held.value.member_reason == "epoch_required"
+    assert recorded_version(desk.server, _A) == 2
 
 
 def test_a_new_attempt_keeps_the_number(desk: _Desk) -> None:

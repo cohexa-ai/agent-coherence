@@ -3417,7 +3417,7 @@ def _handle_pre_read(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) 
                 # No registration and no epoch here: a request asking for either is
                 # not a hook read, so it never reaches this admit.
                 return {"status": "fresh", "version": decision.version}
-            return _emit_pre_read_strict_deny(
+            denied = _emit_pre_read_strict_deny(
                 coordinator,
                 agent_id=agent_id,
                 session_id=session_id,
@@ -3429,6 +3429,13 @@ def _handle_pre_read(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) 
                 disk_differs=(agent_state is None) or not recorded_bytes,
                 arm_recovery=hook_read and agent_state == MESIState.INVALID,
             )
+            # The caller has the bytes all the same. Where they are known to be
+            # the content of the version answered, a commit at that version may
+            # rest on them, so it needs the number the row was read under. Bytes
+            # that differ, or that nothing recorded can be held against, may be
+            # from before that version and that number.
+            is_that_content = recorded_bytes and coordinator_holds_content_claim(artifact.content_hash)
+            return {**denied, **epoch_answer(epoch if is_that_content else None)}
 
         # Re-grant SHARED so this read doesn't re-fire stale on every call.
         # A verify_only fence read SKIPS the re-grant: healing the caller's

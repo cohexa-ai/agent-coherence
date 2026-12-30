@@ -9,8 +9,9 @@ changes. A client that commits on what it read can say under which number it
 read:
 
 - a pre-read or a pre-edit that sends ``want_coordinator_epoch: true`` is
-  answered with ``coordinator_epoch``, the number its answer rests on. An
-  answer to any other request is what it always was;
+  answered with ``coordinator_epoch``, the number its answer rests on. A denied
+  read is answered with it only where the bytes read are the recorded content of
+  the version it names. An answer to any other request is what it always was;
 - a commit sends that number back as ``epoch_token``.
 
 A coordinator whose state is in Postgres compares the token in the step that
