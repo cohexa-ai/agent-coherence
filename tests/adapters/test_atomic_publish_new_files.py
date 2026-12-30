@@ -94,6 +94,19 @@ def test_the_next_batch_goes_on_from_the_versions_this_one_answered(comparing: _
     assert comparing.named() == ["5", "5"]
 
 
+def test_an_answer_without_the_versions_leaves_a_new_file_at_version_2(
+    comparing: _Desk, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The session registered it at version 1, so the next batch can name 2."""
+    comparing.file(_A)
+    vol = comparing.volume()
+    vol.read(_A)
+    with monkeypatch.context() as silent:
+        _scripted(comparing, silent, "/session/commit_all", lambda answer: {**answer, "versions": None})
+        assert _publish(vol, (_A, 1), (_N1, 0)) == {_A: 2, _N1: 2}
+    assert _publish(vol, (_A, 2), (_N1, 2)) == {_A: 3, _N1: 3}
+
+
 def test_one_file_that_does_not_exist_lands_too(comparing: _Desk) -> None:
     assert _publish(comparing.volume(), (_N1, 0)) == {_N1: 2}
     assert comparing.on_disk(_N1) == b"mine"
