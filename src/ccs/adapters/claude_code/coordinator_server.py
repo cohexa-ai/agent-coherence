@@ -218,10 +218,13 @@ from ccs.core.exceptions import (
     BIND_CAUSE_FOLD_PROFILE,
     CALLER_PRINCIPAL_ABSENT_REASON,
     CALLER_PRINCIPAL_FOREIGN_REASON,
+    CAS_UNISSUABLE_REASON,
     CHECKPOINT_UNKNOWN_REASON,
     COMMIT_LANDING_REASON,
     COMMIT_UNCONFIRMED_REASON,
     EFFECT_RECORD_UNSUPPORTED_REASON,
+    EPOCH_REQUIRED_REASON,
+    EPOCH_STALE_REASON,
     GIVER_FENCED_REASON,
     HANDLER_FAILURE_REASON_PREFIX,
     HANDOFF_ACCEPT_UNCONFIRMED_REASON,
@@ -8718,6 +8721,30 @@ def _restore_controller_refused_response(exc: CheckpointRegistrationRefused) -> 
     return {**_typed_reason_response(exc), "member_paths": list(exc.member_paths)}
 
 
+_ASK_THE_STATUS_ROUTE = (
+    "send /workspace/restore/status for this checkpoint and name the "
+    "coordinator_epoch it answers as epoch_token"
+)
+_RESTORE_EPOCH_DETAIL: dict[str, str] = {
+    EPOCH_REQUIRED_REASON: (
+        "No version moved. This coordinator takes no registration that names no "
+        f"coordinator epoch: {_ASK_THE_STATUS_ROUTE}."
+    ),
+    EPOCH_STALE_REASON: (
+        "No version moved. The coordinator epoch has advanced since this restore was "
+        "answered the number it names, and another agent may have written the files "
+        f"since. Look at them, then {_ASK_THE_STATUS_ROUTE}."
+    ),
+    CAS_UNISSUABLE_REASON: (
+        "No version moved. The store in use has no record of giving out the number this "
+        "registration names. Make sure that it goes to the coordinator that answered it, "
+        f"then {_ASK_THE_STATUS_ROUTE}."
+    ),
+}
+"""What a restore refused over the coordinator epoch is told. It read no file,
+so the advice of the other commit routes, to read again, does not help it."""
+
+
 def _validate_checkpoint_id(checkpoint_id: Any) -> str | None:
     """Boundary shape check for a wire checkpoint id (reason, or None if ok)."""
     if not isinstance(checkpoint_id, str) or not checkpoint_id.strip():
@@ -8749,6 +8776,10 @@ def _handle_workspace_restore_status(
     ``{ok: false, reason: "not_the_receiver", detail, member_paths: []}``;
     one another controller registered answers ``already_registered``. No
     claim is made here.
+
+    ``coordinator_epoch`` in the answer is the store's number of this moment,
+    read before the status is written: the one the registration that follows
+    names as its ``epoch_token``.
     """
     body = req._read_json()
     if body is None:
@@ -8774,8 +8805,10 @@ def _handle_workspace_restore_status(
     now = monotonic_seconds()
 
     def work() -> dict:
-        # Before the work: an answer never carries an epoch read after it.
-        epoch = coordinator.registry.coordinator_epoch
+        # Before the work: an answer never carries an epoch read after it. From
+        # the store: the number this process read last may be an old one, and
+        # the registration that names it would be refused.
+        epoch = current_epoch(coordinator.registry)
         try:
             coordinator.service.set_workspace_checkpoint_restore_status(
                 checkpoint_id,
@@ -8914,7 +8947,9 @@ def _handle_workspace_restore_register(
     """POST /workspace/restore/register — the Unit-5 coordinator registration.
 
     Request: ``{session_id, checkpoint_id, writes: [{member_path,
-    fingerprint}, ...]}`` — the restore run's WRITTEN file members, hash-only
+    fingerprint}, ...]}``, and optionally ``epoch_token``, the number the
+    restore's own ``/workspace/restore/status`` call was answered (never the
+    checkpoint's) — the restore run's WRITTEN file members, hash-only
     (fingerprints, never content bytes; the boundary enforces 64-hex). The
     CONTROLLER identity derives from the caller-asserted ``session_id``
     (R9/R13), never a separate client field. One
@@ -8952,6 +8987,12 @@ def _handle_workspace_restore_register(
         or ``not_the_receiver`` / ``already_registered`` (``member_paths``
         empty; neither names another controller). Nothing resolved, minted or
         committed.
+      - refused over the coordinator epoch → ``{ok: false, reason, detail,
+        epochs}`` with ``reason`` one of ``epoch_stale`` / ``epoch_required`` /
+        ``cas_unissuable`` (no ``epochs``), and ``detail`` saying where the
+        number comes from. Before the checkpoint is claimed, unless the store
+        advanced after that look: then the claim stays with this controller,
+        and no version moved.
       - watchdog degrade → fail-closed
         :data:`_RESTORE_REGISTER_DEGRADED_RESPONSE`
     """
@@ -9001,6 +9042,11 @@ def _handle_workspace_restore_register(
             WorkspaceRestoreWrite(member_path=member_path, fingerprint=fingerprint)
         )
 
+    epoch_claim = read_epoch_claim(body, required=coordinator.requires_epoch_token)
+    if isinstance(epoch_claim, str):
+        req._json(400, {"error": epoch_claim})
+        return
+
     # CONTROLLER derived from the caller-asserted session_id, never a separate field (R9/R13).
     if _admit_caller(req, coordinator, _presented_caller(req, session_id)) is None:
         return
@@ -9017,6 +9063,7 @@ def _handle_workspace_restore_register(
                 writes=entries,
                 issued_at_tick=now,
                 abort=abort,
+                epoch_claim=epoch_claim,
             )
         except CheckpointUnknown as exc:
             return {"ok": False, "reason": exc.reason}
@@ -9024,6 +9071,8 @@ def _handle_workspace_restore_register(
             return _restore_controller_refused_response(exc)
         except ValueError as exc:
             return {"ok": False, "reason": str(exc)}
+        except _EPOCH_REFUSALS as exc:
+            return {**_epoch_refused_body(exc), "detail": _RESTORE_EPOCH_DETAIL[exc.reason]}
         except OccCallerTransientError:
             # Retry-eligible: the controller is mid-transient (a peer's commit
             # invalidated it between read and CAS). Byte-stable reason.

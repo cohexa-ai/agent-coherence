@@ -48,6 +48,7 @@ from ccs.core.exceptions import (
     CHECKPOINT_NOT_A_MEMBER_REASON,
     CURRENT_VERSION_REASON,
     EPOCH_MISMATCH_REASON,
+    EPOCH_REFUSAL_REASONS,
     FUTURE_VERSION_REASON,
     HANDOFF_NOT_GIVER_REASON,
     HANDOFF_NOT_LIVE_REASON,
@@ -77,6 +78,7 @@ from ccs.core.exceptions import (
     CoherenceError,
     CommitLanding,
     EffectRecordUnsupported,
+    EpochRefused,
     ForgetRefused,
     GiverFenced,
     LivenessSourceMismatch,
@@ -152,7 +154,7 @@ from .registry_protocol import (
     WriteRequest,
 )
 from .sqlite_registry import row_registration
-from .store_steps import epoch_argument, held_commit_store, write_acquire_store
+from .store_steps import epoch_argument, held_commit_store, refuse_outlived_epoch, write_acquire_store
 
 # The write-claim states, as one membership set (mirrors the registries' _M_OR_E_STATES).
 _M_OR_E_STATES: frozenset[MESIState] = frozenset({MESIState.MODIFIED, MESIState.EXCLUSIVE})
@@ -3772,6 +3774,7 @@ class CoordinatorService:
         writes: "Sequence[WorkspaceRestoreWrite]",
         issued_at_tick: int = 0,
         abort: threading.Event | None = None,
+        epoch_claim: EpochClaim | None = None,
     ) -> WorkspaceRegistrationResult:
         """Register a restore run's WRITTEN file members with the coordinator —
         all-or-nothing (WV plan Unit 5 / R4–R5).
@@ -3846,7 +3849,13 @@ class CoordinatorService:
            fingerprint. Checked before resolution on purpose: resolution mints
            an artifact on first observation, so a refused path the coordinator
            never saw must not get one.
-        4. The CLAIM — :meth:`RegistryBase.claim_checkpoint_registration`,
+        4. The coordinator epoch ``epoch_claim`` names, on a registry that
+           compares it: an old, a missing or an unknown one is refused before
+           the claim, which cannot be given back. The registry compares it once
+           more in the ``commit_all`` of step 3 above, which is the authority. A
+           registration with nothing to commit gets this look alone. A caller in
+           this process names none, and none is required of it.
+        5. The CLAIM — :meth:`RegistryBase.claim_checkpoint_registration`,
            atomic first-claim-wins. A loser of a concurrent race (both passed
            step 2) is refused ``already_registered`` here, still before any
            resolution. The claim is sticky: a registration that then HELDs
@@ -3865,6 +3874,9 @@ class CoordinatorService:
             CheckpointUnknown: ``checkpoint_id`` names no persisted manifest.
             CheckpointRegistrationRefused: one of the four typed reasons above
                 (``reason`` matched by identity); nothing resolved or minted.
+            EpochRefused, CasUnissuable: the coordinator epoch ``epoch_claim``
+                names was refused, before the claim or in the commit. No version
+                moved.
             ValueError: blank/duplicate member paths or a blank fingerprint
                 (caller bugs, refused before any resolution). Two spellings
                 that resolve to one row are duplicates.
@@ -3890,7 +3902,7 @@ class CoordinatorService:
                 )
             seen.add(member_key)
         retry_of_own = self._claim_workspace_registration(
-            record, controller, entries, abort=abort
+            record, controller, entries, abort=abort, epoch_claim=epoch_claim
         )
         if not entries:
             return WorkspaceRegistrationResult(
@@ -3949,8 +3961,10 @@ class CoordinatorService:
             writes=batch,
             issued_at_tick=issued_at_tick,
             abort=abort,
+            epoch_claim=epoch_claim,
         )
         if isinstance(out, MultiCommitConflict):
+            self._raise_epoch_refusal(out)
             # All-or-nothing HELD: nothing committed. Typed per-path
             # reasons — stale_read_generation is the fence rejecting a
             # superseded controller's late apply.
@@ -3991,6 +4005,18 @@ class CoordinatorService:
             retry_of_own_registration=retry_of_own,
         )
 
+    @staticmethod
+    def _raise_epoch_refusal(conflict: MultiCommitConflict) -> None:
+        """Raise a batch's refusal over the coordinator epoch as the look before
+        the claim does, so a caller sees one form. It is about the one number
+        the batch names, and is decided when every member's own checks passed,
+        so any member tells it."""
+        for detail in conflict.per_artifact.values():
+            if detail.reason in EPOCH_REFUSAL_REASONS:
+                raise EpochRefused(
+                    detail.reason, named_epoch=detail.named_epoch, store_epoch=detail.store_epoch
+                )
+
     def _end_reads_of_unrecorded_writes(
         self,
         checkpoint_id: str,
@@ -4022,9 +4048,11 @@ class CoordinatorService:
         entries: "Sequence[WorkspaceRestoreWrite]",
         *,
         abort: threading.Event | None = None,
+        epoch_claim: EpochClaim | None = None,
     ) -> bool:
         """The #191 pre-resolution gate of :meth:`register_workspace_restore`:
-        receiver, prior claim, membership + fingerprint, then the atomic claim.
+        receiver, prior claim, membership + fingerprint, the coordinator epoch,
+        then the atomic claim.
 
         Returns ``True`` when ``controller`` already held the claim before this
         call (a retry of its own registration), ``False`` when this call made
@@ -4061,6 +4089,7 @@ class CoordinatorService:
                 CHECKPOINT_FINGERPRINT_MISMATCH_REASON,
                 member_paths=mismatched,
             )
+        refuse_outlived_epoch(self.registry, epoch_claim)
         with self.registry.abort_guard(abort):
             holder, newly_claimed = self.registry.claim_checkpoint_registration(
                 checkpoint_id, controller

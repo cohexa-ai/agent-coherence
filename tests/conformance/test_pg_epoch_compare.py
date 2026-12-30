@@ -24,7 +24,8 @@ import pytest
 
 from ccs.coordinator.postgres.provisioning import render_upgrade_sql
 from ccs.coordinator.postgres.registry import PostgresArtifactRegistry, PostgresBindingError
-from ccs.coordinator.registry_protocol import BasisMoved, HeldCommitRequest
+from ccs.coordinator.registry_protocol import BasisMoved, CheckpointMember, HeldCommitRequest
+from ccs.coordinator.service import CoordinatorService
 from ccs.core.exceptions import CasRetryable, CasUnissuable, EpochRefused
 from ccs.core.states import MESIState
 from ccs.core.types import (
@@ -34,9 +35,11 @@ from ccs.core.types import (
     EpochClaim,
     MultiCommitConflict,
     MultiCommitResult,
+    WorkspaceRestoreWrite,
 )
 from tests.conformance import _pg_races as races
 from tests.coordinator.test_postgres_provisioning import _kept_script
+from tests.epoch_cases import never_given_out
 
 pytestmark = pytest.mark.real_substrate
 
@@ -174,16 +177,6 @@ def test_the_store_itself_takes_a_missing_word_as_required(store: races.RaceStor
     assert store.rows(artifact).version == 1
 
 
-def _no_number(store_number: int) -> list[str]:
-    """What the store cannot have given out: numbers above its own, text that
-    is no plain decimal, and a label of another kind made of digits only."""
-    now = str(store_number)
-    above = [str(store_number + 1), "9" * 19]
-    written_otherwise = ["0", "-" + now, "+" + now, "0" + now, " " + now, now + " ", now + "\n", now + ".0", "1e3", "0x5"]
-    no_decimal = ["", "abc", "9" * 20, "1" * 32, uuid4().hex, "\u0661\u0662", "5\x00", "\ud800"]
-    return above + written_otherwise + no_decimal
-
-
 @_EACH_CALL
 def test_a_number_the_store_cannot_have_given_out_is_no_old_one(store: races.RaceStore, call: str) -> None:
     """Neither old nor missing, and not counted: the same call is refused
@@ -191,7 +184,7 @@ def test_a_number_the_store_cannot_have_given_out_is_no_old_one(store: races.Rac
     artifact, agent = _held_file(store)
     with store.registry() as registry:
         before = store.everything()
-        for value in _no_number(int(registry.coordinator_epoch)):
+        for value in never_given_out(int(registry.coordinator_epoch)):
             refused = _Commit(call, artifact, agent, EpochClaim(value, required=True))(None, registry)
             assert refused == _Refused("cas_unissuable"), ascii(value)
         after = store.everything()
@@ -477,3 +470,68 @@ def test_first_content_is_not_recorded_over_a_batch_that_lands_it_new(store: rac
     (answer,) = races.race_behind(store, landing, [_RecordsFirstContent(artifact, reader)])
     assert answer.value is False
     assert (store.rows(artifact).version, store.rows(artifact).content_hash) == (2, "the batch's")
+
+
+# --- a restore registers ------------------------------------------------------------------
+
+
+class _Restore:
+    """A checkpoint of one file, and one coordinator that restores it."""
+
+    def __init__(self, registry: PostgresArtifactRegistry) -> None:
+        self.registry, self.controller = registry, uuid4()
+        self.service = CoordinatorService(registry)
+        self.artifact = self.service.register_artifact(name="plan.md", content="before").id
+        member = CheckpointMember(
+            member_path="plan.md", artifact_id=None, native_token="v1", fingerprint="restored", captured_at=1.0
+        )
+        self.checkpoint = self.service.create_workspace_checkpoint(
+            name="before", owner=uuid4(), members=[member], window_min=1.0, window_max=1.0
+        ).checkpoint_id
+
+    def register(self, token: str | None) -> dict[str, int] | _Refused:
+        writes = [WorkspaceRestoreWrite(member_path="plan.md", fingerprint="restored")]
+        try:
+            return dict(self.service.register_workspace_restore(
+                checkpoint_id=self.checkpoint, controller=self.controller, writes=writes,
+                epoch_claim=EpochClaim(token, required=True),
+            ).versions)
+        except EpochRefused as refused:
+            return _Refused(refused.reason, refused.named_epoch, refused.store_epoch)
+
+    @property
+    def is_claimed(self) -> bool:
+        return self.registry.get_checkpoint(self.checkpoint).registered_by is not None
+
+
+def test_a_restore_from_before_an_advance_registers_nothing(store: races.RaceStore) -> None:
+    """The advance is another coordinator's, so this one has not read it."""
+    with store.registry() as registry, store.registry("another") as another:
+        restore = _Restore(registry)
+        old = registry.current_epoch()
+        new = another.advance_epoch("a drill")
+        assert registry.coordinator_epoch == old
+        assert restore.register(old) == _Refused("epoch_stale", old, new)
+        assert restore.register(None) == _Refused("epoch_required", None, new)
+        assert (restore.is_claimed, store.rows(restore.artifact).version) == (False, 1)
+        assert restore.register(registry.current_epoch()) == {"plan.md": 2}
+
+
+def test_the_stores_commit_refuses_a_restore_that_an_advance_overtakes(store: races.RaceStore) -> None:
+    """After the first look, so the checkpoint is claimed by then."""
+    with store.registry() as registry, store.registry("another") as another:
+        restore = _Restore(registry)
+        old = registry.current_epoch()
+        claim, advanced = registry.claim_checkpoint_registration, []
+
+        def claim_then_advance(*args: Any) -> Any:
+            claimed = claim(*args)
+            advanced.append(another.advance_epoch("a drill"))
+            return claimed
+
+        registry.claim_checkpoint_registration = claim_then_advance
+        refused = restore.register(old)
+        registry.claim_checkpoint_registration = claim
+        assert refused == _Refused("epoch_stale", old, *advanced)
+        assert (restore.is_claimed, store.rows(restore.artifact).version) == (True, 1)
+        assert restore.register(registry.current_epoch()) == {"plan.md": 2}
