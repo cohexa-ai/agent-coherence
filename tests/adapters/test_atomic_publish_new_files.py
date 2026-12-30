@@ -20,7 +20,7 @@ from typing import Any
 import pytest
 
 from ccs.adapters.coherent_volume import CoherentVolume
-from ccs.core.exceptions import CasVersionConflict, CommitUnconfirmed, StaleView
+from ccs.core.exceptions import CasVersionConflict, CommitUnconfirmed, StaleView, ViewWedged
 from tests.adapters.test_coherent_volume_epoch_token import (
     _A,
     _B,
@@ -165,6 +165,46 @@ def test_a_file_that_is_on_disk_is_not_new_and_nothing_is_sent(https: bool, desk
     assert "does not track" in str(refused), "a version of 0 can come from a read too"
     assert desk.requests == []
     assert desk.on_disk(_A) == b"theirs" and not (desk.root / _N1).exists()
+
+
+@pytest.mark.parametrize("https", [True, False])
+@pytest.mark.parametrize(("then", "current"), [(None, 1), (b"edited outside", -1)], ids=["as recorded", "edited"])
+def test_one_file_that_is_on_disk_is_refused_with_the_same_reason(
+    then: bytes | None, current: int, https: bool, desks: Callable[..., _Desk]
+) -> None:
+    """A batch of one asks the coordinator, since an untracked file that was read
+    is at version 0 too. The coordinator knows this one, so 0 says that it is new."""
+    desk = desks(https=https)
+    desk.file(_A, b"theirs")
+    vol = desk.volume()
+    vol.read(_A)
+    if then is not None:
+        desk.file(_A, then)
+    desk.commits()
+    refused = _refused(vol, (_A, 0))
+    assert (refused.reason, refused.artifact_id, refused.current_version) == ("new_file_on_disk", _A, current)
+    assert desk.commits() == []
+    assert desk.on_disk(_A) == (then or b"theirs")
+
+
+def test_one_file_at_a_version_that_moved_is_no_question_of_a_new_one(comparing: _Desk) -> None:
+    comparing.file(_A)
+    vol = comparing.volume()
+    vol.read(_A)
+    assert _refused(vol, (_A, 3)).reason == "version_mismatch"
+    comparing.file(_A, b"edited outside")
+    with pytest.raises(ViewWedged):
+        _publish(vol, (_A, 1))
+
+
+def test_one_untracked_file_that_another_agent_is_writing_keeps_that_reason(
+    comparing: _Desk, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    comparing.file(_UNTRACKED)
+    vol = comparing.volume()
+    vol.read(_UNTRACKED)
+    _scripted(comparing, monkeypatch, "/hooks/post-edit-cas", lambda _answer: {"ok": False, "reason": "other_holder"})
+    assert _refused(vol, (_UNTRACKED, 0)).reason == "other_holder"
 
 
 def test_a_link_with_no_file_behind_it_is_not_taken_for_one(comparing: _Desk) -> None:

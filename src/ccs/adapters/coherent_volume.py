@@ -165,6 +165,8 @@ from ccs.core.exceptions import (
     SPLIT_PAIR_REASON,
     STALE_READ_GENERATION_REASON,
     UNAVAILABLE_REASON,
+    VERSION_MISMATCH_REASON,
+    VIEW_WEDGED_REASON,
     WORKSPACE_STATE_KIND,
     BackendBindRefused,
     BasisCheckAbsent,
@@ -5113,8 +5115,8 @@ class CoherentVolume:
         single CAS's — a lost race there is HELD (``StaleView``), never a silent
         torn commit. A multi-member set requires UTF-8 text content (the session
         commit wire is text); a single-member publish accepts arbitrary bytes.
-        One member named at version 0 goes the way of a larger set, here and
-        below: the coordinator has to say that the file is new.
+        One member named at version 0 that is not on disk goes the way of a
+        larger set, here and below: the coordinator has to say that it is new.
 
         **Single-host, cooperative** (like the rest of the volume): recovery from
         a HELD publish is ``reacquire`` + re-read + retry; the caller must write
@@ -5131,12 +5133,24 @@ class CoherentVolume:
         entries = self._normalize_publish_writes(writes)
         with self._single_op_guard():
             if len(entries) == 1 and not self._makes_a_file(entries[0]):
-                abs_path, rel, expected_version, disk_bytes = entries[0]
-                self._write_cas_at_impl(rel, expected_version, disk_bytes)
-                # The single-shot CAS committed against expected_version, so the
-                # member's new version is expected_version + 1.
-                return {rel: expected_version + 1}
+                return self._publish_one(entries[0])
             return self._atomic_publish_session_impl(entries)
+
+    def _publish_one(self, entry: tuple[Path, str, int, bytes]) -> dict[str, int]:
+        """Publish a file that is on disk by a single compare-and-swap. At
+        version 0 it lands only if the coordinator does not track it, which is
+        what a read of such a file answers. One it knows was expected to be new."""
+        _abs, rel, expected_version, disk_bytes = entry
+        try:
+            self._write_cas_at_impl(rel, expected_version, disk_bytes)
+        except (CasVersionConflict, ViewWedged) as refused:
+            if expected_version != 0 or refused.reason not in (VERSION_MISMATCH_REASON, VIEW_WEDGED_REASON):
+                raise
+            current = getattr(refused, "current_version", -1)
+            raise CasVersionConflict(rel, 0, current, reason=NEW_FILE_ON_DISK_REASON) from refused
+        # The single-shot CAS committed against expected_version, so the
+        # member's new version is expected_version + 1.
+        return {rel: expected_version + 1}
 
     def _normalize_publish_writes(
         self,
