@@ -449,6 +449,7 @@ starts a Postgres 17 server pinned by image digest, sets only
 pytest -m real_substrate -n 0 \
   tests/adapters/test_coherent_row.py \
   tests/conformance/test_cross_process_coordinator.py \
+  tests/conformance/test_pg_epoch.py \
   tests/conformance/test_pg_fan_in.py \
   tests/conformance/test_pg_three_leg_negative_controls.py \
   tests/conformance/test_pg_tier1.py \
@@ -486,7 +487,8 @@ reads the run's JUnit report and fails the job unless:
   from a plain and a custom-format dump; see
   [the guide](../guide.md#keeping-coordinator-state-in-postgres)), five
   cross-process coordinator cases run with the coordinator's state in Postgres,
-  and the races between separate processes on the coordinator's Postgres store:
+  the tests of the [coordinator epoch](../guide.md#the-coordinator-epoch), and the
+  races between separate processes on the coordinator's Postgres store:
   commits off one version, a commit against a new write grant, 8 and 16 sessions
   on one artifact, a commit ended by the statement timeout, and a control for
   each check of the commit decision, where a store without that check admits the

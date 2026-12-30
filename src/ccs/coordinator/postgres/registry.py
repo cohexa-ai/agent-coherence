@@ -51,9 +51,10 @@ counts), registration, removal and an artifact's body reads
 (``_lifecycle``), sessions, checkpoints, transfer records, caller
 principals, heartbeats, reclamation records and forgetting an agent
 (``_agents``), the sweep (``_liveness``), preemption notices (``_notices``), foreign-write detection
-(``_detection``), effect records (``_effects``), and the extended reads and
-the status snapshot (``_snapshot``). This module adds the constructor and the transfer
-decision, looked up here on every transfer.
+(``_detection``), effect records (``_effects``), the coordinator epoch
+(``_epoch``), and the extended reads and the status snapshot (``_snapshot``).
+This module adds the constructor and the transfer decision, looked up here on
+every transfer.
 
 Effect records. A record is kept per tenant, and the store keeps only its
 digests, never a payload or evidence body. A begin and a settle each read
@@ -70,6 +71,23 @@ keeps none, so on a tenant shared by coordinators each one's reconciler
 decides the settles it takes.
 A lost answer to a begin or a settle raises ``CasIndeterminate``: the record
 may have been written, so the caller reads it.
+
+Coordinator epoch. The store keeps one number per tenant that only rises, and
+``coordinator_epoch`` answers it in decimal as this registry last read it: at
+every bind, before a session's cut is taken, at ``current_epoch`` and at its
+own advance. So two registries on a tenant can answer different numbers for a
+while, never one above the store's. The first bind of a tenant writes the
+number at the store's clock; a restart, a reconnect and an upgrade leave it as
+it is. ``advance_epoch(reason)`` raises it to one above the last or to the
+clock, whichever is higher, and records the reason, the login and the store's
+time in the same step, with ``synchronous_commit`` on. Both are the
+``CoordinatorEpochStore`` capability. No commit compares the number, so an
+advance ends no grant, session or record, and a coordinator that was serving
+goes on serving. A store whose number is below one this registry read, or that
+lost it, went back to an earlier state: a reconnect and every call that reads
+the number then raise :class:`PostgresBindingError`. After a restore, advance
+the number once before a coordinator serves from the store: a registry that
+starts on it holds no earlier number to tell by.
 
 Hash-only. The store keeps content hashes, not bodies, as the SQLite registry
 does without retention: ``retention_meta()`` answers ``(False, None)``,
@@ -306,7 +324,8 @@ table added after provisioning is covered. A dev store whose
 function bodies differ under the same signatures, at the same schema
 version, passes the check: the upgrade script replaces every body. The
 timeouts are connection options, so they bound the bind check itself; a
-lock or statement timeout there raises ``CasRetryable``. Keys are
+lock or statement timeout there raises ``CasRetryable``. A connection that
+passed reads the coordinator epoch next, in a statement of its own. Keys are
 ``UUID.hex``, as the SQLite registry stores them, and states are stored by
 name.
 
@@ -366,6 +385,7 @@ from ccs.coordinator.postgres._arbitration import _TransitionFlags as _Transitio
 from ccs.coordinator.postgres._checkpoints import _CheckpointMixin
 from ccs.coordinator.postgres._detection import _DetectionMixin, _new_run_id
 from ccs.coordinator.postgres._effects import _EffectMixin
+from ccs.coordinator.postgres._epoch import _EpochMixin
 from ccs.coordinator.postgres._lifecycle import _LifecycleMixin
 from ccs.coordinator.postgres._liveness import _LivenessMixin
 from ccs.coordinator.postgres._notices import _NoticeMixin
@@ -407,6 +427,7 @@ class PostgresArtifactRegistry(
     _NoticeMixin,
     _DetectionMixin,
     _EffectMixin,
+    _EpochMixin,
     _SnapshotMixin,
 ):
     """The coordinator's registry on a shared Postgres store. See the module
@@ -449,6 +470,7 @@ class PostgresArtifactRegistry(
         # registries keep them: a plain list, never a property.
         self.conflict_callbacks: list[Callable[[UUID, UUID, str], None]] = []
         self._incarnation = None
+        self._epoch = None
         self._conn: Any = None
         # Reap handle to token, for the sessions this registry captured, so
         # its enumeration names them by token as the shipped registries do.

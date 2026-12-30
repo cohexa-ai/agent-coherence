@@ -270,12 +270,10 @@ class ArtifactRegistry:
         self._state_log = state_log
         self._agent_names = agent_names
         self._instance_id: str = instance_id if instance_id is not None else str(uuid4())
-        # coordinator_epoch: seeded for the CROSS-HOST fence follow-on
-        # (demand-gated; a client-carried token would compare it). NOT used in
-        # any guard yet -- the single-host fence keys only on owner_generation,
-        # and a wiped/recreated store also wipes the read_generation rows, so
-        # there is no pre-wipe claim for an epoch to fail. Kept so the durable
-        # store identity exists from day one.
+        # coordinator_epoch: a random label of this registry, stamped on
+        # answers and compared by read_at_version with expected_epoch. Nothing
+        # advances it, and it is no number a check of tokens could order
+        # (R12_EPOCH).
         self._coordinator_epoch: str = uuid4().hex
         self._seq: int = 0
         # Retention is active iff ``retain_versions`` is True. The attribute is

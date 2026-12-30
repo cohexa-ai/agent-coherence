@@ -499,8 +499,11 @@ _MEMBER_CONTRACTS: tuple[MemberContract, ...] = (
         "base",
         "PROPERTY (not a method) — included explicitly per the #133 "
         "property-omission lesson. Read (never written by the service) on the "
-        "read-fence and session paths to stamp results with the coordinator "
-        "incarnation. READ_ONLY as a registry SURFACE; its re-home disposition is "
+        "read-fence and session paths to stamp results with the epoch they were "
+        "read under. It does no I/O: a store that keeps the epoch answers the "
+        "number it last read, and moves it only through its own capability "
+        "(CoordinatorEpochStore), never through a member of this surface. "
+        "READ_ONLY as a registry SURFACE; its re-home disposition is "
         "the strongest MUST_REHOME (R12) — the classification and the "
         "statelessness disposition are orthogonal axes.",
     ),
@@ -1475,12 +1478,13 @@ STATELESSNESS_INVENTORY: tuple[StateItem, ...] = (
         "coordinator_epoch",
         Disposition.MUST_REHOME,
         "durable_registry",
-        "The fence token identifying the coordinator incarnation. NEVER eligible "
-        "for SAFELY_LOST (R12): losing it invalidates ALL client-carried tokens "
-        "(session tokens, versioned reads) at once. Always MUST_REHOME. NOTE: the "
+        "The number or label the coordinator's answers are stamped with; it "
+        "outlives a coordinator's restart. NEVER eligible for SAFELY_LOST (R12): "
+        "losing it invalidates every epoch a client holds at once. Always "
+        "MUST_REHOME. NOTE: the "
         "shipped LOCAL epoch is an opaque uuid4 string; the backend epoch must be "
-        "a monotonic-increasing integer (R12) — that str->int migration is "
-        "deferred to a re-home, out of this contract's scope.",
+        "a monotonic-increasing integer (R12), which PostgresArtifactRegistry "
+        "keeps in its store, one for each tenant.",
     ),
     StateItem(
         "caller-principal bindings (identity -> principal + mint nonce)",
@@ -1659,30 +1663,81 @@ def is_liveness_record(value: object) -> bool:
 
 @dataclass(frozen=True)
 class EpochObligation:
-    """R12 — the backend coordinator_epoch contract. Frozen documentation."""
+    """R12 — the backend coordinator_epoch contract. Frozen documentation.
+
+    ``advancing_events`` pairs each event that has to raise the epoch, beside a
+    restore (``restore_rule``), with who raises it; ``advance_cost`` is what any
+    of them costs the clients."""
 
     backend_contract: str
+    advancing_events: tuple[tuple[str, str], ...]
+    advance_cost: str
+    restore_rule: str
     shipped_local: str
-    migration_scope: str
+    unissued_token: str
 
 
 R12_EPOCH = EpochObligation(
     backend_contract=(
-        "When promoted to the shared backend, coordinator_epoch is a "
-        "MONOTONICALLY-INCREASING INTEGER across restarts and failovers — NEVER a "
-        "fresh random id (that would invalidate all client-carried session tokens "
-        "and versioned reads at once). A deposed coordinator is provably stale by "
-        "comparison."
+        "On a shared backend, coordinator_epoch is a MONOTONICALLY-INCREASING "
+        "INTEGER kept in the store — NEVER a fresh random id (that would invalidate "
+        "every epoch a client holds at once). A token "
+        "from before an advance is provably older by comparison. A coordinator's "
+        "restart over an intact store and a registry's reconnect leave it as it "
+        "is, and the first bind of a tenant starts it, which is no advance. "
+        "PostgresArtifactRegistry keeps one for each tenant. It is written at the "
+        "store's clock in whole seconds, and an advance sets one above the last or "
+        "the clock, whichever is higher, in one step that also records the reason, "
+        "the login and the time. The registry answers it in decimal, so two "
+        "compare as integers."
+    ),
+    advancing_events=(
+        (
+            "an explicit advance",
+            "An operator, or a program acting for one, calls advance_epoch(reason) on "
+            "a PostgresArtifactRegistry.",
+        ),
+        (
+            "a second coordinator taking over a tenant",
+            "The one that takes over has to advance the tenant's epoch before it "
+            "serves. No shipped registry does this by itself.",
+        ),
+        (
+            "another server taking over the store",
+            "Every tenant's epoch has to be advanced on that server before it takes a "
+            "commit. No shipped registry does this by itself.",
+        ),
+    ),
+    advance_cost=(
+        "Every token the tenant's clients hold is from before the advance, so each "
+        "client has to read again before a check of tokens would admit its write. "
+        "No commit compares the epoch in this version: an advance ends no grant, "
+        "session or record, and a coordinator that was serving goes on serving."
+    ),
+    restore_rule=(
+        "A store restored from an earlier copy holds that copy's number, so advance "
+        "every tenant's epoch once before a coordinator serves from it. The number "
+        "is then above every number given out since the copy was taken, once the "
+        "server's clock is past the last of them. It is not if the clock was set "
+        "back, if it runs behind the clock of the server that gave them out, or if "
+        "the epoch had been advanced more often than one a second. Until that "
+        "advance, a registry that already read a higher number refuses the store; "
+        "one that starts on it cannot tell."
     ),
     shipped_local=(
         "The shipped LOCAL epoch is an opaque uuid4().hex string, seeded in "
         "registry_meta. It stays as-is (an incarnation label, not a monotonic "
-        "counter) until a re-home."
+        "counter): nothing advances it, and a store made again gets another."
     ),
-    migration_scope=(
-        "The str->monotonic-int migration (and its client-carried-token "
-        "compatibility across the cutover) is a Gate-B re-home concern, OUT of "
-        "this contract's scope / deferred."
+    unissued_token=(
+        "A token can also be one the store cannot place: the uuid4 label of a "
+        "SQLite or in-memory registry, which clients still hold when their "
+        "workspace moves to a store that keeps a number; the store's own id, which "
+        "releases up to 0.18.0 answered on Postgres; any other text that is no "
+        "decimal number; or a number above the store's own, which another store "
+        "gave out, or this one after the copy it was restored from. It is neither stale nor "
+        "absent: the store cannot say what its holder read, so a check must refuse "
+        "it under a name of its own."
     ),
 )
 

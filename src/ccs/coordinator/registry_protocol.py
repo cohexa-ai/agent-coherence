@@ -1410,8 +1410,11 @@ class RegistryBase(Protocol):
 
     @property
     def coordinator_epoch(self) -> str:
-        """Fence token identifying this coordinator incarnation. A ``@property``
-        on both registries; read by :class:`CoordinatorService` on the read-fence
+        """What the coordinator's answers are stamped with. On the in-memory and
+        SQLite registries it is a random label of the store, and on one that
+        offers :class:`CoordinatorEpochStore` the store's number in decimal, as
+        that registry last read it. A ``@property`` on each of them, answered
+        without I/O; read by :class:`CoordinatorService` on the read-fence
         and session paths (``read_at_version`` / ``begin_session`` /
         ``session_read`` / ``session_commit``). Declared here so a backend typed
         against ``RegistryBase`` cannot omit it and pass ``isinstance`` yet fail
@@ -1917,6 +1920,31 @@ class LivenessSweepStore(Protocol):
 
     def store_clock(self) -> int:
         """The store's clock now, in the unit of its stamps."""
+        ...
+
+
+@runtime_checkable
+class CoordinatorEpochStore(Protocol):
+    """The coordinator epoch of a backend whose store keeps it as a number
+    that only rises, deliberately NOT part of :class:`RegistryBase` or
+    :class:`SqliteExtended`, for the reason :class:`EffectRecordStore` gives:
+    the in-memory and SQLite registries offer neither method, and label each
+    store with a random value that nothing advances.
+
+    Both methods answer the number in decimal, the form
+    :attr:`RegistryBase.coordinator_epoch` has, and two answers compare as
+    integers. Look each one up on the instance rather than by ``isinstance``,
+    as with :class:`LivenessSweepStore`.
+    """
+
+    def current_epoch(self) -> str:
+        """The number as the store last committed it, read now."""
+        ...
+
+    def advance_epoch(self, reason: str) -> str:
+        """Raise the number and record ``reason`` with it, in one atomic step
+        of the store, and return the new one. It ends nothing by itself: no
+        grant, session or record moves."""
         ...
 
 

@@ -116,7 +116,7 @@ does by default, needs no migration: this release keeps registry schema 11, so
 a 0.18.0 store opens as it is, and 0.18.0 still opens a store this release has
 written. Upgrade the coordinator and its clients together, as before.
 
-A store in Postgres is different: it moves to schema version 3, by hand, with
+A store in Postgres is different: it moves to schema version 4, by hand, with
 every coordinator on it stopped. See
 [Upgrade the store in Postgres](#upgrade-the-store-in-postgres).
 
@@ -137,6 +137,11 @@ What a 0.18.0 user can notice:
   host's, and the operator view adds `store_clock_unix_ts`, the time to compare
   them with. See
   [The store keeps the time](#the-store-keeps-the-time).
+- **With Postgres, `coordinator_epoch` is a number that rises when you advance
+  it.** It was the store's id, and it comes with the answers to a snapshot
+  session and to checkpoint and restore calls. A client that compares it sees it
+  change at the upgrade and at every advance. See
+  [The coordinator epoch](#the-coordinator-epoch).
 - **With Postgres, a start whose sweep is off is refused.** Only the sweep ends
   the grant of an agent that went silent, so a `LifecycleConfig` with
   `sweep_interval_sec` at `0`, or with one of its three timeouts below `1`, gets
@@ -161,7 +166,7 @@ What a 0.18.0 user can notice:
 
 ### Upgrade the store in Postgres
 
-One script moves a store at any earlier schema version to version 3, so a
+One script moves a store at any earlier schema version to version 4, so a
 store provisioned by 0.17.0 or 0.17.1 takes the same steps as one from 0.18.0.
 It keeps every row and the store's id, so each workspace's
 [pin](#the-workspace-pin) still matches. Nothing applies it for you: until it
@@ -4821,7 +4826,7 @@ keeps names apart; it does not separate access.
 `auto_explain` is loaded, set `auto_explain.log_parameter_max_length` to `0`.
 
 **A store from another build.** A store at an earlier schema version than this
-release's (3) is refused when the coordinator binds, and the refusal names the
+release's (4) is refused when the coordinator binds, and the refusal names the
 script `render_upgrade_sql` renders, which upgrades it in place;
 [Upgrade the store in Postgres](#upgrade-the-store-in-postgres) has the steps.
 The upgrade keeps every row and the store's id. A store that a later release
@@ -4830,7 +4835,7 @@ function this release calls. A store provisioned from an unreleased
 development build can pass with function bodies that differ under the same
 names. For both, apply the same script by the same steps: it replaces every
 function's body and puts back a missing function, on a store already at version
-3 too. It needs two functions to start, `schema_version` and `commit_cas`, and
+4 too. It needs two functions to start, `schema_version` and `commit_cas`, and
 cannot put those back. On a development store that lacks a table of its version,
 or whose functions differ in parameter names, defaults or result, it fails and
 changes nothing; only a new store helps there. Provisioning is no
@@ -4896,6 +4901,19 @@ and the coordinator's login exist, and retire the original:
 ```bash
 psql -d coherence_restored -v ON_ERROR_STOP=1 --single-transaction -f ccs-store.sql
 ```
+
+Then advance every tenant's [coordinator epoch](#the-coordinator-epoch) once,
+before any workspace starts on the copy, so that its number passes those given
+out after the dump ([when it does not](#the-coordinator-epoch)):
+
+```bash
+psql -d coherence_restored -v ON_ERROR_STOP=1 -c 'SET ROLE ccs_owner' -c "SELECT tenant_id, ccs.advance_epoch(tenant_id, 'restored from a dump') FROM ccs.coordinator_epochs"
+```
+
+A dump from an earlier release holds no such number, so leave this command out.
+To go back to that release, start it on the copy as it is. To serve the copy with
+this release, upgrade it first; each tenant's number then starts at the store's
+clock.
 
 Never serve from both copies: a start on either passes the check, and each would
 hold what the other does not. A restore also takes the coordination state back
@@ -5010,7 +5028,7 @@ no such check.
 A coordinator that serves from Postgres adds `"registry_backend": "postgres"` to
 every `/status` view, the [degraded](#when-the-registry-is-busy) answer
 included. A SQLite-backed coordinator never sends the key, so its absence means
-SQLite. `registry_schema_version` is then the Postgres store's schema version (3
+SQLite. `registry_schema_version` is then the Postgres store's schema version (4
 in this release), which counts different steps from the SQLite store's (11), so
 read it together with `registry_backend`. The operator view also carries
 `store_clock_unix_ts` (see [The store keeps the time](#the-store-keeps-the-time)).
@@ -5046,6 +5064,55 @@ them in `store_clock_unix_ts`; see
 - **The coordinator's own messages carry its own time.** In a "Concurrent edit
   detected" note, "detected at" is the coordinator's time and "since" is the
   store's.
+
+### The coordinator epoch
+
+The answers to a snapshot session, a checkpoint and a restore carry
+`coordinator_epoch`. With SQLite it is a random label of the store. With Postgres
+it is a whole number, sent as text, that the store keeps for each tenant and that
+only rises. The first start of a workspace on a store at schema version 4 sets it
+to the store's clock in seconds. A restart and a reconnect leave it as it is.
+
+Nothing in the coordinator raises it. You do, with the workspace's tenant from its
+[pin](#the-workspace-pin), a reason of at most 500 characters, and the
+administrator's or the coordinator's login:
+
+```sql
+SELECT ccs.advance_epoch('ws-0123456789abcdef0123456789abcdef', 'why you did it');
+```
+
+It answers the new number: one above the last, or the store's clock if that is
+higher. The same step adds a row to `ccs.epoch_advances` with the number, the
+reason, the login and the store's time. From Python,
+`PostgresArtifactRegistry.advance_epoch(reason)` does the same and
+`current_epoch()` reads it. If the answer to an advance is lost, `advance_epoch`
+raises `CasIndeterminate`: read the number, or advance again, which only raises it
+further.
+
+- **Nothing is refused because of it.** This release compares it with no commit,
+  so an advance ends no grant and no session, and a running coordinator goes on
+  serving. To stop one, drain it.
+- **An answer carries the number from when its work began.** A coordinator reads
+  it when it connects and at each `session/begin`, so the other answers can show
+  an older number for a while after an advance made elsewhere, never a higher one
+  than the store's.
+- **Advance it once after a restore,** before a workspace starts on the copy;
+  [Moving or restoring a store](#the-workspace-pin) has the command. The copy
+  holds the number it was dumped with. After one advance the number is above every
+  one given out since the dump, once the server's clock is past the last of them.
+  It is not if the clock was set back, if it runs behind the clock of the server
+  the dump came from, or if the number had been advanced more often than once a
+  second.
+- **A coordinator that read a higher number refuses a store that went back.** Its
+  next `session/begin` fails, and so does every request once it has to reconnect,
+  until the number is advanced; the refusal names the statement. One started on
+  the copy cannot tell.
+- **A refused start can leave a number behind.** A start that reached the store
+  and was then refused, because of its disk or because its pin names another
+  store, may have written a number for its tenant. Nothing reads that row, and it
+  does no harm.
+- **It is not a file's [ownership epoch](#trigger-vocabulary),** which moves when
+  a write grant on that file ends.
 
 ### What keeps using SQLite or memory
 
@@ -5220,7 +5287,7 @@ python -m examples.coherent_object.main --baseline # see the silent stale act th
 
 The demos run offline against a local coordinator with an in-memory substrate stand-in so the coordinator-mediated value (invalidation-before-act) is visible with zero setup. For production, point the same binding at a real Postgres / S3 and provision the least-privilege role/policy above. The tier-honesty conformance suite exercises both bindings against **real** substrates behind the `real_substrate` pytest marker (credentialed; `CCS_TEST_PG_DSN`, `CCS_REAL_S3_BUCKET`) — Moto/LocalStack are excluded because they serialize and would false-green a concurrency test.
 
-CI runs the Postgres half on every pull request: the **Real Postgres** job runs `tests/adapters/test_coherent_row.py`, `tests/conformance/test_cross_process_coordinator.py`, `tests/conformance/test_pg_fan_in.py`, `tests/conformance/test_pg_three_leg_negative_controls.py`, `tests/conformance/test_pg_tier1.py`, `tests/conformance/test_tier_honesty.py`, `tests/coordinator/test_postgres_liveness.py`, `tests/coordinator/test_postgres_provisioning.py`, `tests/coordinator/test_postgres_registry.py`, `tests/coordinator/test_registry_parity.py` and `tests/test_registry_selection.py` against a Postgres 17 server pinned by image digest, with only `CCS_TEST_PG_DSN` set. Since a real-substrate test skips itself without its variable, a guard (`tools/real_postgres_guard.py`) fails the job unless every test it lists as must-pass passed (five `CoherentRow` tests, among them an outside `UPDATE` that refuses the agent's compare-and-set and names the version that overtook it, the native compare-and-set conformance run, the checks of the provisioning script and of the registry binding that calls it, the selection tests (a coordinator started with its state in Postgres, its workspace pin and its start refusals, among them a pinned start on another store, one on a store upgraded from an earlier schema version and one on a store restored from a dump, through wrappers that run the server's own `pg_dump`, `pg_restore` and `psql`), five cross-process coordinator cases run with the coordinator's state in Postgres, and the races between separate processes on one artifact of the coordinator's store) and only three skipped, each for its own reason: the limited-role trigger test (no `CCS_TEST_PG_LIMITED_DSN`), the real S3 arm (no `CCS_REAL_S3_BUCKET`) and the password-file login test against a server that asks for SCRAM passwords (no `CCS_TEST_PG_SCRAM_DSN`). The job is not a required check. The [walkthrough](usage/byo-substrate.md#7-prove-it-against-a-real-substrate) lists the tests and what the outside-write test does not prove.
+CI runs the Postgres half on every pull request: the **Real Postgres** job runs `tests/adapters/test_coherent_row.py`, `tests/conformance/test_cross_process_coordinator.py`, `tests/conformance/test_pg_epoch.py`, `tests/conformance/test_pg_fan_in.py`, `tests/conformance/test_pg_three_leg_negative_controls.py`, `tests/conformance/test_pg_tier1.py`, `tests/conformance/test_tier_honesty.py`, `tests/coordinator/test_postgres_liveness.py`, `tests/coordinator/test_postgres_provisioning.py`, `tests/coordinator/test_postgres_registry.py`, `tests/coordinator/test_registry_parity.py` and `tests/test_registry_selection.py` against a Postgres 17 server pinned by image digest, with only `CCS_TEST_PG_DSN` set. Since a real-substrate test skips itself without its variable, a guard (`tools/real_postgres_guard.py`) fails the job unless every test it lists as must-pass passed (five `CoherentRow` tests, among them an outside `UPDATE` that refuses the agent's compare-and-set and names the version that overtook it, the native compare-and-set conformance run, the checks of the provisioning script and of the registry binding that calls it, the selection tests (a coordinator started with its state in Postgres, its workspace pin and its start refusals, among them a pinned start on another store, one on a store upgraded from an earlier schema version and one on a store restored from a dump, through wrappers that run the server's own `pg_dump`, `pg_restore` and `psql`), five cross-process coordinator cases run with the coordinator's state in Postgres, the tests of the coordinator epoch, and the races between separate processes on one artifact of the coordinator's store) and only three skipped, each for its own reason: the limited-role trigger test (no `CCS_TEST_PG_LIMITED_DSN`), the real S3 arm (no `CCS_REAL_S3_BUCKET`) and the password-file login test against a server that asks for SCRAM passwords (no `CCS_TEST_PG_SCRAM_DSN`). The job is not a required check. The [walkthrough](usage/byo-substrate.md#7-prove-it-against-a-real-substrate) lists the tests and what the outside-write test does not prove.
 
 ## Workspace versioning & restore (`WorkspaceVersioner`)
 
@@ -7150,7 +7217,7 @@ coordinator that keeps its state there. On that binding:
   each key's owner settle its key in that tenant.
 - **A store at an earlier schema version is refused at bind** until the script
   `render_upgrade_sql` in `ccs.coordinator.postgres.provisioning` renders has
-  moved it to version 3. The upgrade keeps every row, the records included, and
+  moved it to version 4. The upgrade keeps every row, the records included, and
   runs in one transaction; see
   [Upgrade the store in Postgres](#upgrade-the-store-in-postgres).
 

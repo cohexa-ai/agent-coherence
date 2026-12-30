@@ -7,7 +7,7 @@ Alpha — APIs may change before `v1.0`.
 ## [Unreleased]
 
 **Upgrade note for a store in Postgres:** the store moves from schema version 2
-to 3. Nothing upgrades it for you, and a start on an older store is refused
+to 4. Nothing upgrades it for you, and a start on an older store is refused
 (`BackendBindRefused`, cause `store_refused`). Upgrade the package for every
 workspace on the store, drain each one with `agent-coherence-coordinator
 --prepare-for-migration`, check that no coordinator is still connected, take a
@@ -67,6 +67,17 @@ gives each command.
   version. It replaces every function, so it also repairs a store that lacks
   one, other than `schema_version` or `commit_cas`. A second run changes
   nothing.
+- **On Postgres, `coordinator_epoch` is a number that only rises,** one for each
+  tenant, kept in the store. It was the store's id. It starts at the store's clock
+  in seconds, a restart leaves it as it is, and
+  `PostgresArtifactRegistry.advance_epoch(reason)`, or the store function of that
+  name, raises it and records the reason, the login and the time. No commit
+  compares it, so an advance refuses nothing and ends nothing. After restoring a
+  store from a dump, advance it once. The members are the
+  `CoordinatorEpochStore` capability of `ccs.coordinator.registry_protocol`, which
+  a backend of your own may offer and need not. The guide's
+  [The coordinator epoch](docs/guide.md#the-coordinator-epoch) section has the
+  command and the limits.
 - **`CoordinatorService.enforce_liveness` runs one sweep by the clock the
   registry's times are on:** the two passes there were, on a registry that
   keeps its callers' ticks, or the store's own sweep. It takes the three
@@ -191,8 +202,8 @@ gives each command.
   replaced by a read, and none is recorded once an edit of the file was admitted.
   From that read on, a change made outside the coordinator is reported, and in
   strict mode refused. `PostgresArtifactRegistry.record_first_content` returned
-  `False` in every case; it now answers whether it recorded the hash. The store
-  function behind it comes with schema version 3, so the upgrade above adds it.
+  `False` in every case; it now answers whether it recorded the hash. The upgrade
+  above adds the store function behind it.
 - **On Postgres, ending an identity no longer leaves a read behind.** A read
   granted to an identity while the coordinator was forgetting it could stay
   listed for good. The store now remembers an ended identity for at least 300

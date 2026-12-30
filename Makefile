@@ -14,11 +14,11 @@ cost-benchmark:  ## Run the change-rate × answer-sensitivity cost sweep and wri
 cost-benchmark-check: cost-benchmark  ## Re-run the cost sweep, then drift-check it against expected_cost.json
 	python tools/cost_drift_check.py
 
-PG_CONFORMANCE_FILES := tests/conformance/test_pg_fan_in.py tests/conformance/test_pg_three_leg_negative_controls.py tests/conformance/test_pg_tier1.py
+PG_CONFORMANCE_FILES := tests/conformance/test_pg_epoch.py tests/conformance/test_pg_fan_in.py tests/conformance/test_pg_three_leg_negative_controls.py tests/conformance/test_pg_tier1.py
 
 # Each of these tests skips itself without a database or the driver, so a run
 # that lacks either is refused here instead of passing with nothing run.
-conformance-pg:  ## Race separate processes on a throwaway Postgres; needs CCS_TEST_PG_DSN and psycopg
+conformance-pg:  ## Race separate processes and test the coordinator epoch on a throwaway Postgres; needs CCS_TEST_PG_DSN and psycopg
 	@test -n "$$CCS_TEST_PG_DSN" || { echo "ERROR: set CCS_TEST_PG_DSN to the owner DSN of a Postgres you can throw away"; exit 1; }
 	@python -c 'import psycopg' || { echo "ERROR: python on PATH cannot import psycopg: activate an environment with the coherent-row extra"; exit 1; }
 	python -m pytest -v -rs -m real_substrate -n 0 $(PG_CONFORMANCE_FILES)

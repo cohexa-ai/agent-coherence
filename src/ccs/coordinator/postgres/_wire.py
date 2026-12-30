@@ -17,6 +17,7 @@ from ccs.coordinator.postgres._vocab import (
     EFFECT_INPUT_SQLSTATE,
     FORGET_REFUSED_SQLSTATE,
     MISSING_ARTIFACT_SQLSTATE,
+    MISSING_EPOCH_SQLSTATE,
     NULL_COMPARAND_SQLSTATE,
     REGISTRATION_REFUSED_SQLSTATE,
     SENTINEL_TENANT_ID,
@@ -188,6 +189,12 @@ def _classify(exc: BaseException, call: _Call, lost: bool) -> Exception:
     if state == DUPLICATE_CHECKPOINT_SQLSTATE:
         return ValueError(
             f"create_checkpoint: duplicate checkpoint_id {call.about!r} or duplicate member path in the manifest"
+        )
+    if state == MISSING_EPOCH_SQLSTATE:
+        return PostgresBindingError(
+            "the store holds no coordinator epoch for this tenant, though this registry read one before: "
+            "its row was removed",
+            state,
         )
     if state == EFFECT_INPUT_SQLSTATE:
         # The binding checks every input first, so only a call that skipped
