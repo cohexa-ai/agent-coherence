@@ -175,6 +175,31 @@ def _child_read_then_race_commit(ctx, workspace_str: str, session_id: str, paylo
     return result
 
 
+def _read_with_epoch(endpoint: CoordinatorEndpoint, session_id: str) -> tuple[int, str]:
+    """The file's version, and the coordinator epoch to name with a commit of it."""
+    body = {"session_id": session_id, "path": _PATH, "want_coordinator_epoch": True}
+    answer = post(endpoint, "/hooks/pre-read", body)
+    return _version_of(answer), answer["coordinator_epoch"]
+
+
+def _commit_naming(endpoint: CoordinatorEndpoint, session_id: str, read: tuple[int, str], payload: str) -> dict:
+    version, epoch = read
+    commit = {"content_hash": sha256_hex(payload.encode()), "expected_version": version, "epoch_token": epoch}
+    return post(endpoint, "/hooks/post-edit-cas", {"session_id": session_id, "path": _PATH, **commit})
+
+
+def _child_commits_until_landed(ctx, workspace_str: str, session_id: str, times: int) -> list[dict]:
+    """Read, commit at that version and under that number, and after a refusal
+    read again: every answer, until ``times`` commits have landed."""
+    endpoint = resolve_endpoint(Path(workspace_str))
+    ctx.barrier_wait()
+    answers: list[dict] = []
+    while sum(answer.get("ok", False) for answer in answers) < times:
+        read = _read_with_epoch(endpoint, session_id)
+        answers.append(_commit_naming(endpoint, session_id, read, f"{session_id}:{len(answers)}"))
+    return answers
+
+
 def _child_commit_expect_unavailable(ctx, workspace_str: str, session_id: str) -> str:
     from ccs.cli._coherence_client import CoordinatorUnavailable, post, resolve_endpoint
 
@@ -644,6 +669,124 @@ def test_coordinator_killed_mid_run_yields_typed_unavailable_on_postgres(
     postgres_workspace_quiet_sweep: _OnPostgres,
 ) -> None:
     _run_on_postgres(postgres_workspace_quiet_sweep, _killed_coordinator_answers_typed_unavailable)
+
+
+# --- the coordinator epoch, through the coordinator and its store -----------------
+
+_CLIENTS, _COMMITS_EACH = 3, 8
+
+
+def _advance_as_operator(root: Path) -> None:
+    """The shipped command, beside the coordinator that serves this workspace."""
+    command = ["--root", str(root), "--advance-epoch", "--reason", "a drill"]
+    done = subprocess.run(
+        [sys.executable, "-m", "ccs.cli.coherence_coordinator", *command], capture_output=True, text=True, timeout=60
+    )
+    assert done.returncode == 0, done.stderr
+
+
+def _clients_that_keep_losing_races(root: Path, *, advances: int) -> list[dict]:
+    """Every answer to clients that commit the same file at once, while an
+    operator advances ``advances`` times. The file ends at one version for
+    each commit that landed."""
+    clients = [ContenderSpec(_child_commits_until_landed, (str(root), _sid(), _COMMITS_EACH)) for _ in range(_CLIENTS)]
+    operator = threading.Thread(target=lambda: [_advance_as_operator(root) for _ in range(advances)])
+    operator.start()
+    outcomes = ProcessRaceHarness(timeout_sec=60.0).race(clients).outcomes
+    operator.join()
+    assert not [one.error for one in outcomes if one.error]
+    version, _epoch = _read_with_epoch(resolve_endpoint(root), _sid())
+    assert version == 1 + _CLIENTS * _COMMITS_EACH
+    return [answer for one in outcomes for answer in one.value]
+
+
+def _no_epoch_refusal_without_an_advance(root: Path) -> None:
+    answers = _clients_that_keep_losing_races(root, advances=0)
+    refused = {answer["reason"] for answer in answers if not answer.get("ok")}
+    assert refused == {"version_mismatch"}, "every refusal is a peer's commit, and some client met one"
+
+
+def _refused_after_an_advance_until_read_again(root: Path) -> None:
+    endpoint, session_id = resolve_endpoint(root), _sid()
+    read = _read_with_epoch(endpoint, session_id)
+    _advance_as_operator(root)
+    refused = [_commit_naming(endpoint, session_id, read, "mine") for _ in range(2)]
+    again = _read_with_epoch(endpoint, session_id)
+    assert int(read[1]) < int(again[1]) and read[0] == again[0]
+    for answer in refused:
+        assert (answer["ok"], answer["reason"]) == (False, "epoch_stale")
+        assert answer["epochs"] == {"named": read[1], "store": again[1]}
+    landed = _commit_naming(endpoint, session_id, again, "mine")
+    assert (landed["ok"], landed["version"]) == (True, read[0] + 1)
+
+
+def _a_batch_names_the_number_its_session_began_under(root: Path) -> None:
+    """A later read of the session answers a newer number, and the cut the
+    batch rests on is still the one the session began with."""
+    endpoint, session_id = resolve_endpoint(root), _sid()
+
+    def ask(route: str, token: str | None = None, **fields: object) -> dict:
+        session = {"session_id": session_id, **({"session_token": token} if token else {})}
+        return post(endpoint, route, {**session, **fields})
+
+    _read_with_epoch(endpoint, session_id)
+    begun = ask("/session/begin", read_set=[_PATH])
+    _advance_as_operator(root)
+    other = ask("/session/begin", read_set=[_PATH])
+    write = {"path": _PATH, "content": "mine\n"}
+    refused = ask("/session/commit_all", begun["session_token"], writes=[write], epoch_token=begun["coordinator_epoch"])
+    epochs = {"named": begun["coordinator_epoch"], "store": other["coordinator_epoch"]}
+    member = refused["per_artifact"][_PATH]
+    assert (member["reason"], member["current_version"], member["epochs"]) == ("epoch_stale", 1, epochs), refused
+    landed = ask("/session/commit_all", other["session_token"], writes=[write], epoch_token=other["coordinator_epoch"])
+    assert landed["versions"] == {_PATH: 2}
+
+
+def _a_denied_read_carries_what_the_next_commit_needs(root: Path) -> None:
+    endpoint, reader, peer = resolve_endpoint(root), _sid(), _sid()
+    held = _read_with_epoch(endpoint, reader)
+    assert _commit_naming(endpoint, peer, _read_with_epoch(endpoint, peer), "the peer's")["ok"]
+    body = {"session_id": reader, "path": _PATH, "content_hash": sha256_hex(b"the peer's"), "want_coordinator_epoch": True}
+    denied = post(endpoint, "/hooks/pre-read", body)
+    assert denied["hookSpecificOutput"]["permissionDecision"] == "deny", denied
+    assert _commit_naming(endpoint, reader, held, "mine")["reason"] == "version_mismatch"
+    landed = _commit_naming(endpoint, reader, (_version_of(denied), denied["coordinator_epoch"]), "mine")
+    assert (landed["ok"], landed["version"]) == (True, 3)
+
+
+@pytest.mark.real_substrate
+@pytest.mark.parametrize("scenario", [
+    _no_epoch_refusal_without_an_advance,
+    _refused_after_an_advance_until_read_again,
+    _a_batch_names_the_number_its_session_began_under,
+], ids=lambda scenario: scenario.__name__.strip("_"))
+def test_clients_that_name_the_number_they_were_answered_with_on_postgres(
+    scenario: Callable[[Path], None], postgres_workspace_quiet_sweep: _OnPostgres
+) -> None:
+    _run_on_postgres(postgres_workspace_quiet_sweep, scenario)
+
+
+@pytest.mark.real_substrate
+def test_clients_land_every_commit_while_an_operator_advances_on_postgres(
+    postgres_workspace_quiet_sweep: _OnPostgres,
+) -> None:
+    def scenario(root: Path) -> None:
+        answers = _clients_that_keep_losing_races(root, advances=2)
+        assert {answer["reason"] for answer in answers if not answer.get("ok")} <= {"version_mismatch", "epoch_stale"}
+
+    _run_on_postgres(postgres_workspace_quiet_sweep, scenario)
+
+
+@pytest.mark.real_substrate
+def test_a_denied_read_carries_what_the_next_commit_needs_on_postgres(
+    tmp_path: Path, postgres_store: AppRoleStore
+) -> None:
+    write_start_policy(tmp_path, (_PATH,))
+    root = _spawn(tmp_path, sweep_interval_sec=0.2, heartbeat_timeout_sec=600)
+    try:
+        _run_on_postgres(_OnPostgres(root, postgres_store), _a_denied_read_carries_what_the_next_commit_needs)
+    finally:
+        stop_coordinator(root)
 
 
 # ---------------------------------------------------------------------------

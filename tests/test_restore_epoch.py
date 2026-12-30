@@ -26,7 +26,7 @@ from ccs.coordinator.service import CoordinatorService
 from ccs.coordinator.store_steps import epoch_refusal
 from ccs.core.exceptions import CasUnissuable, EpochRefused, StoreStepUnavailable
 from ccs.core.types import ConflictDetail, EpochClaim, MultiCommitConflict, WorkspaceRestoreWrite
-from tests.epoch_cases import never_given_out
+from ccs.testing.backend_conformance.kit import epochs_never_given_out
 from tests.test_basis_gate_http import _desk_at
 from tests.test_claude_code_coordinator_server import _bytes_hash, _PlanDesk
 
@@ -47,7 +47,7 @@ def test_a_number_is_compared_as_a_number(token: str, reason: str | None) -> Non
 
 @pytest.mark.parametrize("number", [1, 7, 10**18])
 def test_what_the_store_cannot_have_given_out_is_not_called_old(number: int) -> None:
-    for token in never_given_out(number):
+    for token in epochs_never_given_out(number):
         assert epoch_refusal(EpochClaim(token), str(number)) == "cas_unissuable", ascii(token)
 
 

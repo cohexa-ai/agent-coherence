@@ -11687,8 +11687,8 @@ scenarios register the same file names.
   registries. `SqliteFactory` opens its handles on one store without the
   store's single-writer lock, which would refuse the second handle, so the
   concurrency scenarios check what the store's own transactions decide.
-- The concurrency scenarios race two handles in one process. They do not
-  race processes. A factory with no `db_path` gets one handle, whose own lock
+- The concurrency scenarios race two handles in one process. Only
+  `assert_epoch_stale_rejected_inside_step` races processes. A factory with no `db_path` gets one handle, whose own lock
   then keeps the two writers apart, so a commit that reads and then writes can
   pass. If every call of your factory opens the same store, as with a database
   server, set `opens_one_store = True` on it.
@@ -11724,6 +11724,20 @@ scenarios register the same file names.
   is a `StoreClockArm`: `open_registry`, a callable that pickles and opens a
   registry on the same store, and `set_heartbeat_back(agent_id, seconds)`,
   which moves an agent's last heartbeat earlier in the store itself.
+- Three scenarios are only for a registry whose store compares the coordinator
+  epoch a commit names, and says so with `compares_coordinator_epoch = True`.
+  Such a registry offers `current_epoch()`, `advance_epoch(reason)` and
+  `commit_held`, and takes `epoch_claim` on all four commit calls.
+  `assert_epoch_stale_rejected_inside_step(factory, open_registry)` advances
+  the store from another process and commits under the old number. Then one
+  process commits file after file while another advances: a commit that lands
+  after an advance it did not take into account fails the backend. So a compare
+  in one transaction and a commit in the next does not pass. `open_registry` is
+  a callable that pickles and opens a registry on the same store.
+  `assert_absent_epoch_rejected_on_routed_write(factory)` commits without a
+  number, where one is required and where none is.
+  `assert_unissuable_comparand_is_rejected(factory)` names what the store cannot
+  have given out, such as a number above its own or another store's label.
 
 ### `gate(volume, path, *, decide, effect)`
 

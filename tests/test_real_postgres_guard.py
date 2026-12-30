@@ -1125,6 +1125,27 @@ MUST_PASS = frozenset(
         # A restore's registration under the number its status call answered.
         (_COMPARE, "test_a_restore_from_before_an_advance_registers_nothing"),
         (_COMPARE, "test_the_stores_commit_refuses_a_restore_that_an_advance_overtakes"),
+        # the coordinator epoch: the kit's scenarios, and clients of a coordinator
+        (_PAR, "test_no_commit_misses_an_advance_of_the_coordinator_epoch_on_postgres"),
+        (_PAR, "test_a_commit_without_an_epoch_is_refused_where_one_is_required_on_postgres"),
+        (_PAR, "test_a_number_the_store_never_gave_out_is_refused_on_postgres"),
+        (
+            _XPC,
+            "test_clients_that_name_the_number_they_were_answered_with_on_postgres"
+            "[no_epoch_refusal_without_an_advance]",
+        ),
+        (
+            _XPC,
+            "test_clients_that_name_the_number_they_were_answered_with_on_postgres"
+            "[refused_after_an_advance_until_read_again]",
+        ),
+        (
+            _XPC,
+            "test_clients_that_name_the_number_they_were_answered_with_on_postgres"
+            "[a_batch_names_the_number_its_session_began_under]",
+        ),
+        (_XPC, "test_clients_land_every_commit_while_an_operator_advances_on_postgres"),
+        (_XPC, "test_a_denied_read_carries_what_the_next_commit_needs_on_postgres"),
     }
 )
 LIMITED_ROLE = (_ROW, "test_it_limited_role_cannot_disable_the_trigger")

@@ -37,9 +37,9 @@ from ccs.core.types import (
     MultiCommitResult,
     WorkspaceRestoreWrite,
 )
+from ccs.testing.backend_conformance.kit import epochs_never_given_out
 from tests.conformance import _pg_races as races
 from tests.coordinator.test_postgres_provisioning import _kept_script
-from tests.epoch_cases import never_given_out
 
 pytestmark = pytest.mark.real_substrate
 
@@ -184,7 +184,7 @@ def test_a_number_the_store_cannot_have_given_out_is_no_old_one(store: races.Rac
     artifact, agent = _held_file(store)
     with store.registry() as registry:
         before = store.everything()
-        for value in never_given_out(int(registry.coordinator_epoch)):
+        for value in epochs_never_given_out(int(registry.coordinator_epoch)):
             refused = _Commit(call, artifact, agent, EpochClaim(value, required=True))(None, registry)
             assert refused == _Refused("cas_unissuable"), ascii(value)
         after = store.everything()

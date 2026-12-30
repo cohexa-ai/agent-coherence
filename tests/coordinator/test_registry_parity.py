@@ -535,7 +535,7 @@ class _PostgresArm:
     _handles: list[Any] = field(default_factory=list)
 
     @property
-    def _open(self) -> Callable[[], Any]:
+    def open_registry(self) -> Callable[[], Any]:
         """What opens one registry on the store, in this process or another."""
         from ccs.coordinator.postgres.registry import PostgresArtifactRegistry, PostgresRegistryConfig  # noqa: PLC0415
 
@@ -547,7 +547,7 @@ class _PostgresArm:
         return partial(PostgresArtifactRegistry, config)
 
     def __call__(self) -> Any:
-        handle = self._open()
+        handle = self.open_registry()
         self._handles.append(handle)
         return handle
 
@@ -572,7 +572,7 @@ class _PostgresArm:
     def store_clock_arm(self) -> kit.StoreClockArm:
         """What lets another process open this store, and a heartbeat be moved
         back in it as its owner."""
-        return kit.StoreClockArm(self._open, self._set_heartbeat_back)
+        return kit.StoreClockArm(self.open_registry, self._set_heartbeat_back)
 
     def _set_heartbeat_back(self, agent_id: UUID, seconds: int) -> None:
         self.store.run(
@@ -796,6 +796,25 @@ def test_no_callers_clock_decides_who_is_alive_on_postgres() -> None:
     backend that has one."""
     with _postgres_arm() as factory:
         kit.assert_liveness_is_backend_sourced(factory, factory.store_clock_arm())
+
+
+@pytest.mark.real_substrate
+def test_no_commit_misses_an_advance_of_the_coordinator_epoch_on_postgres() -> None:
+    """Of the registries here, the Postgres one alone compares the number."""
+    with _postgres_arm() as factory:
+        kit.assert_epoch_stale_rejected_inside_step(factory, factory.open_registry)
+
+
+@pytest.mark.real_substrate
+def test_a_commit_without_an_epoch_is_refused_where_one_is_required_on_postgres() -> None:
+    with _postgres_arm() as factory:
+        kit.assert_absent_epoch_rejected_on_routed_write(factory)
+
+
+@pytest.mark.real_substrate
+def test_a_number_the_store_never_gave_out_is_refused_on_postgres() -> None:
+    with _postgres_arm() as factory:
+        kit.assert_unissuable_comparand_is_rejected(factory)
 
 
 def test_every_kit_scenario_runs_here() -> None:
