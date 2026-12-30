@@ -174,7 +174,8 @@ def play(folder: Path, run: str, file: str) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run one of the two-host tests, and judge the run.")
-    parser.add_argument("scenario", nargs="?", choices=SCENARIOS, default="commit-race", help="Which one.")
+    which = "Which one; commit-race without a name."
+    parser.add_argument("scenario", nargs="?", choices=SCENARIOS, default="commit-race", help=which)
     parser.add_argument("--dir", type=Path, help="Where the run writes; empty or new, outside the checkout.")
     parser.add_argument("--report-to", type=Path, help="Where to copy the report of a run that passed.")
     args = parser.parse_args(argv)

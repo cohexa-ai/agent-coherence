@@ -303,7 +303,7 @@ class Volume:
         return {"body": body.decode(), "version": version}
 
     def commit(self, ask: dict[str, Any]) -> dict[str, Any]:
-        from ccs.core.exceptions import CasVersionConflict, CommitUnconfirmed, CoordinatorUnreachable  # noqa: PLC0415
+        from ccs.core.exceptions import CasVersionConflict, CoherenceError  # noqa: PLC0415
 
         self._calls += 1
         try:
@@ -311,7 +311,7 @@ class Volume:
             answer: dict[str, Any] = {"ok": True, "version": won.version}
         except CasVersionConflict as lost:
             answer = {"ok": False, "reason": lost.reason, "current_version": lost.current_version}
-        except (CommitUnconfirmed, CoordinatorUnreachable):
+        except CoherenceError:
             answer = {}
         return {"answer": answer, "body": (self._root / ask["path"]).read_text()}
 

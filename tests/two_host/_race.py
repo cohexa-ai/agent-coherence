@@ -42,7 +42,7 @@ class Verdict(NamedTuple):
 
 
 class Refuted(AssertionError):
-    """Something is wrong, and both clients' answers were in."""
+    """Something is wrong, and enough was seen to say so."""
 
 
 def settle(verdict: Verdict) -> None:

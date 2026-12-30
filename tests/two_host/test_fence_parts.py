@@ -24,7 +24,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from ccs.core.exceptions import CommitUnconfirmed, CoordinatorUnreachable
+from ccs.core.exceptions import CoherenceError, CommitUnconfirmed, CoordinatorFailed
 from tests.two_host import _agent, _fence, test_commit_fence
 from tests.two_host._fence import HELD, LANDED, RECLAIMED, Grant, Outcome, Reading, Sent
 from tests.two_host._hosts import Agent, Hidden, Host, HostFailed
@@ -153,10 +153,13 @@ def test_a_request_without_an_answer_still_says_which_epoch_it_named(
     assert writer.beat(asked) == {"answer": {}}
 
 
-@pytest.mark.parametrize("error", [CommitUnconfirmed("it may have landed"), CoordinatorUnreachable("nobody answered")])
-def test_a_client_that_was_not_told_is_no_answer_and_its_file_is_still_read(error: Exception, tmp_path: Path) -> None:
+@pytest.mark.parametrize("kind", [CommitUnconfirmed, CoordinatorFailed, CoherenceError])
+def test_a_client_that_was_not_told_is_no_answer_and_its_file_is_still_read(
+    kind: type[CoherenceError], tmp_path: Path
+) -> None:
+    """Whether its commit got no answer, or the read that it makes first failed."""
     client = _agent.Volume.__new__(_agent.Volume)
-    client._root, client._calls, client._volume = tmp_path, 0, Mock(write_cas_at=Mock(side_effect=error))
+    client._root, client._calls, client._volume = tmp_path, 0, Mock(write_cas_at=Mock(side_effect=kind("no answer")))
     (tmp_path / "plan.md").write_text(SEED)
 
     assert client.commit({"path": "plan.md", "expected": 1, "body": "late"}) == {"answer": {}, "body": SEED}
