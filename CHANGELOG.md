@@ -7,7 +7,7 @@ Alpha — APIs may change before `v1.0`.
 ## [Unreleased]
 
 **Upgrade note for a store in Postgres:** the store moves from schema version 2
-to 4. Nothing upgrades it for you, and a start on an older store is refused
+to 5. Nothing upgrades it for you, and a start on an older store is refused
 (`BackendBindRefused`, cause `store_refused`). Upgrade the package for every
 workspace on the store, drain each one with `agent-coherence-coordinator
 --prepare-for-migration`, check that no coordinator is still connected, take a
@@ -71,23 +71,43 @@ gives each command.
   tenant, kept in the store. It was the store's id. It starts at the store's clock
   in seconds, a restart leaves it as it is, and
   `PostgresArtifactRegistry.advance_epoch(reason)`, or the store function of that
-  name, raises it and records the reason, the login and the time. No commit
-  compares it, so an advance refuses nothing and ends nothing. After restoring a
-  store from a dump, advance it once. The members are the
-  `CoordinatorEpochStore` capability of `ccs.coordinator.registry_protocol`, which
-  a backend of your own may offer and need not. The guide's
-  [The coordinator epoch](docs/guide.md#the-coordinator-epoch) section has the
-  command and the limits.
+  name, raises it and records the reason, the login and the time. An advance ends
+  no grant and no session. After restoring a store from a dump, advance it once.
+  The members are the `CoordinatorEpochStore` capability of
+  `ccs.coordinator.registry_protocol`, which a backend of your own may offer and need
+  not. The guide's [The coordinator epoch](docs/guide.md#the-coordinator-epoch)
+  section has the command and the limits.
 - **A volume over https names, in each commit, the `coordinator_epoch` its read was
   answered with** (remote coordinator mode, experimental). It sends
   `want_coordinator_epoch` with a read or a write grant, and returns the answer's
-  number as `epoch_token`. Nothing compares the number: a commit that names an old
-  one, or none, is answered as before, so do not rely on it. Requests over plain
-  HTTP are unchanged. `ccs.core.exceptions` gains `EpochRefused` and
-  `CasUnissuable`, and `BASIS_TARGET_REFUSAL_REASONS` the reasons `epoch_stale`,
-  `epoch_required` and `cas_unissuable`; no registry in this package answers with
-  one. The guide's [The number a commit names](docs/guide.md#the-number-a-commit-names)
-  has the calls, the HTTP keys and the limits.
+  number as `epoch_token`. A read the coordinator denied keeps its number when the
+  bytes it gave are the content on record. Requests over plain HTTP are unchanged.
+- **On Postgres, a commit that names an old `coordinator_epoch` is refused,** in the
+  store's own step, so no commit lands under a number that was already advanced. A
+  coordinator on a non-loopback address also refuses a commit that names none, so
+  upgrade its clients before it. A client on the coordinator's own machine names none
+  and is not stopped by an advance. The reasons are `epoch_stale`, `epoch_required`
+  and, for a number the store has no record of giving out, `cas_unissuable`. They
+  reach a caller through the errors a lost compare-and-swap raises already, and as
+  `EpochRefused`, `CasUnissuable` and, from a volume's `write()`,
+  `CommitEpochRefused`, a `CommitPreempted`, all in `ccs.core.exceptions`. Over HTTP
+  the answer adds both numbers in `epochs`. SQLite compares nothing. The guide's
+  [The number a commit names](docs/guide.md#the-number-a-commit-names) has the calls,
+  the HTTP keys and the limits.
+- **`agent-coherence-coordinator --advance-epoch --reason TEXT`** advances the
+  `coordinator_epoch` of a workspace on Postgres, so that every remote client reads
+  again before it writes. It refuses a store that is not the one the workspace is
+  pinned to, starts and stops nothing, and exits `0` when it advanced, `2` when it did
+  not and `3` when it cannot tell.
+- **`CoherentVolume.atomic_publish` creates files together.** Name a file at version 0
+  and the batch lands only if the file is not on your disk and the coordinator has no
+  content on record for it. A refused batch says which file and why, in the `reason` of
+  `CasVersionConflict`. Over HTTP, `/session/begin` takes `must_be_new` and answers
+  `new_files`, and a write of `/session/commit_all` takes `must_be_new`.
+- **A workspace restore over HTTP names a number too.** `/workspace/restore/status`
+  answers the store's `coordinator_epoch`, and `/workspace/restore/register` takes it
+  as `epoch_token`: a restore that began before an advance is refused before it claims
+  the checkpoint.
 - **`CoordinatorService.enforce_liveness` runs one sweep by the clock the
   registry's times are on:** the two passes there were, on a registry that
   keeps its callers' ticks, or the store's own sweep. It takes the three
@@ -122,6 +142,12 @@ gives each command.
   optional: a factory written for an earlier release runs as before. The guide's
   [Backend conformance kit](docs/guide.md#backend-conformance-kit) section
   describes them.
+- **The conformance kit checks a backend that compares the coordinator epoch.** For a
+  registry that declares `compares_coordinator_epoch = True`,
+  `assert_epoch_stale_rejected_inside_step` commits in one process while another
+  advances the number, `assert_absent_epoch_rejected_on_routed_write` commits without
+  one, and `assert_unissuable_comparand_is_rejected` names numbers the store never
+  gave out. No other registry has to run them.
 
 ### Changed
 
