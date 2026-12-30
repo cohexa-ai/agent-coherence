@@ -69,22 +69,25 @@ _CALL_SET_AGENT_STATE = (
 _CALL_SET_TRANSIENT = "SELECT {sch}.set_agent_transient(%s, %s, %s, %s, %s)"
 _CALL_PERSIST = (
     "SELECT outcome, captured_generation, owner_gen "
-    "FROM {sch}.set_artifact_and_content(%s, %s, %s, %s, %s, %s, %s, %s, %s)"
+    "FROM {sch}.persist_artifact(%s, %s, %s, %s, %s, %s, %s, %s, %s)"
 )
 _CALL_CLEAR_TRANSIENT = "SELECT {sch}.clear_agent_transient(%s, %s, %s)"
 _CALL_COMMIT_IF_BASIS = (
     "SELECT outcome, current_version, captured_generation, owner_gen, invalidated, "
     "artifact_name, artifact_size_tokens, moved_ids, moved_versions "
-    "FROM {sch}.commit_cas_if_basis(%s, %s, %s, %s, %s, %s, %s, %s, %s)"
+    "FROM {sch}.commit_cas_if_basis(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
 )
 _CALL_COMMIT_ALL = (
     "SELECT member, outcome, current_version, captured_generation, owner_gen, invalidated "
-    "FROM {sch}.commit_all(%s, %s, %s, %s, %s, %s, %s)"
+    "FROM {sch}.commit_all(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
 )
 _CALL_COMMIT_CAS = (
     "SELECT outcome, current_version, captured_generation, owner_gen, invalidated, "
-    "artifact_name, artifact_size_tokens FROM {sch}.commit_cas(%s, %s, %s, %s, %s, %s, %s)"
+    "artifact_name, artifact_size_tokens FROM {sch}.commit_cas(%s, %s, %s, %s, %s, %s, %s, %s, %s)"
 )
+
+# What a commit sends for the coordinator epoch: no number, and none needed.
+_NO_EPOCH = (None, False)
 
 
 @dataclass(frozen=True)
@@ -244,7 +247,15 @@ class _ArbitrationMixin(_CounterMixin):
         are accepted and unused: the store keeps hashes, not bodies, and keeps
         no state log."""
         write = _CasWrite(expected_version, content_hash, size_tokens)
-        params = (_key(artifact_id), _key(agent_id), write.expected_version, content_hash, uuid4().hex, size_tokens)
+        params = (
+            _key(artifact_id),
+            _key(agent_id),
+            write.expected_version,
+            content_hash,
+            uuid4().hex,
+            size_tokens,
+            *_NO_EPOCH,
+        )
         (row,) = self._mutate(_CALL_COMMIT_CAS, artifact_id, params)
         return self._fire_if_refused(artifact_id, agent_id, _cas_result(artifact_id, row, content_hash))
 
@@ -286,6 +297,7 @@ class _ArbitrationMixin(_CounterMixin):
             size_tokens,
             list(keyed),
             list(keyed.values()),
+            *_NO_EPOCH,
         )
         (row,) = self._mutate(_CALL_COMMIT_IF_BASIS, artifact_id, params)
         if row[0] == OUTCOME_BASIS_MOVED:
@@ -339,6 +351,8 @@ class _ArbitrationMixin(_CounterMixin):
             [write.content_hash for write in checked],
             [write.size_tokens for write in checked],
             [uuid4().hex for _ in checked],
+            [False for _ in checked],
+            *_NO_EPOCH,
         )
         rows = self._mutate(_CALL_COMMIT_ALL, sorted(members.values()), params)
         result = _multi_result(members, rows)

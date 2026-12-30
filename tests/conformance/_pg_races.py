@@ -358,7 +358,7 @@ def agent_row_of(store: RaceStore, artifact: UUID, agent: UUID) -> Hold:
 def commit_by(store: RaceStore, artifact: UUID, agent: UUID) -> Hold:
     """The agent's commit off version 1, as :class:`Commit` makes it."""
     return Hold(
-        f"SELECT outcome FROM {store.roles.schema}.commit_cas(%s, %s, %s, 1, %s, %s)",
+        f"SELECT outcome FROM {store.roles.schema}.commit_cas(%s, %s, %s, 1, %s, %s, NULL, NULL, false)",
         (TENANT, artifact.hex, agent.hex, agent.hex, uuid4().hex),
     )
 

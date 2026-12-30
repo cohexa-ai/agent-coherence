@@ -44,16 +44,27 @@ _DECLARED = {
         "A commit, and every change of an agent's state on an artifact, first writes the artifact's anchor row and "
         "reads what it decides on in later statements, so such calls on one artifact go one at a time. One of them "
         "locks before it writes: commit_cas_if_basis locks the anchors of its target and its basis, in the order "
-        "of their ids, compares, and then commits as commit_cas does. No advisory lock orders a commit or a change "
-        "of an agent's state. The store does use them for other calls: to register, resolve or remove a name, to "
-        "capture or release a session, for one agent's notices, and for an upgrade of the schema."
+        "of their ids, compares, and then commits as commit_cas does. A commit that names a coordinator epoch, or "
+        "needs one, then takes an advisory lock on the tenant's epoch, shared with other commits and held to its "
+        "end, and compares the number in a later statement. An advance of the epoch takes that lock alone. No "
+        "advisory lock orders any other commit or a change of an agent's state. The store uses them for other "
+        "calls too: to register, resolve or remove a name, to capture or release a session, for one agent's "
+        "notices, and for an upgrade of the schema."
     ),
     "granularity": (
         "One artifact of one tenant. A commit that names the version it read decides the artifact's version, its "
         "one writer and its owner generation together, and a refused one moves none of them. commit_all decides "
         "each of its artifacts so, and lands all or none."
     ),
-    "leg_order": ("corruption", "version_mismatch", "other_holder", "stale_read_generation"),
+    "leg_order": (
+        "corruption",
+        "version_mismatch",
+        "other_holder",
+        "stale_read_generation",
+        "epoch_required",
+        "cas_unissuable",
+        "epoch_stale",
+    ),
     "holder_check": "predicate",
     "holder_check_limit": None,
     "holder_key": (
@@ -212,7 +223,7 @@ def test_nothing_holds_the_server_to_the_declared_durability_facts() -> None:
     assert declared & set(re.findall(r"current_setting\('(\w+)'\)", _SQL_BIND_CHECK)) == {
         "fsync", "synchronous_commit",
     }
-    for function in ("commit_cas", "commit_cas_if_basis", "commit_all", "set_artifact_and_content"):
+    for function in ("commit_cas", "commit_cas_if_basis", "commit_all", "persist_artifact", "commit_held"):
         assert "synchronous_commit" not in races.shipped_function(function, "ccs_legs")
 
 

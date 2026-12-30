@@ -630,7 +630,8 @@ def test_a_commit_from_a_version_the_store_never_had_is_refused(store: races.Rac
 
     with store.owner() as conn:
         answer = conn.execute(
-            f"SELECT outcome, current_version FROM {store.roles.schema}.commit_held(%s, %s, %s, %s, %s, 'late', 1, %s)",
+            f"SELECT outcome, current_version FROM {store.roles.schema}.commit_held("
+            "%s, %s, %s, %s, %s, 'late', 1, %s, NULL, false)",
             (races.TENANT, artifact.hex, agent.hex, agent.hex, read, uuid4().hex),
         ).fetchone()
 

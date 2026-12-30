@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from typing import Any
 from uuid import UUID, uuid4
 
-from ccs.coordinator.postgres._arbitration import _stale_read_generation
+from ccs.coordinator.postgres._arbitration import _NO_EPOCH, _stale_read_generation
 from ccs.coordinator.postgres._connection import _ConnectionMixin
 from ccs.coordinator.postgres._vocab import (
     OUTCOME_HANDED_OFF,
@@ -40,7 +40,7 @@ _CALL_ACQUIRE_WRITE = (
 _CALL_COMMIT_HELD = (
     "SELECT outcome, captured_generation, owner_gen, successor, version_at_transfer, held_state, "
     "reclaim_trigger, reclaim_tick, ended_agents, ended_states "
-    "FROM {sch}.commit_held(%s, %s, %s, %s, %s, %s, %s, %s)"
+    "FROM {sch}.commit_held(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
 )
 
 # The cause of a commit refused because the artifact is at another version than
@@ -145,6 +145,7 @@ class _WriteMixin(_ConnectionMixin):
             request.content_hash,
             size,
             uuid4().hex,
+            *_NO_EPOCH,
         )
         (row,) = self._mutate(_CALL_COMMIT_HELD, request.artifact_id, params)
         answer = _HeldCommitAnswer(*row)

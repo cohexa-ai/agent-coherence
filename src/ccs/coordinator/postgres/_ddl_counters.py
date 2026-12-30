@@ -12,10 +12,11 @@ from ccs.coordinator.postgres._vocab import _format_tables
 
 _COUNTER_TABLES_DDL = """\
 -- How many times each agent's commit of each artifact was refused, for each
--- refusal reason, counted by commit_cas and commit_all in the transaction
--- that refused. No foreign key: a removal leaves an artifact's counts, and
--- nothing else deletes them. The calling role may read the table: it holds no
--- secret, and every read names its tenant. Nothing in the script prunes it.
+-- refusal reason, counted by commit_cas, commit_all and commit_held in the
+-- transaction that refused. No foreign key: a removal leaves an artifact's
+-- counts, and nothing else deletes them. The calling role may read the table:
+-- it holds no secret, and every read names its tenant. Nothing in the script
+-- prunes it.
 CREATE TABLE {sch}.conflict_counters (
     tenant_id   text NOT NULL,
     artifact_id text NOT NULL,

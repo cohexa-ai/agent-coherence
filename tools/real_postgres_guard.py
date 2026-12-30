@@ -1138,6 +1138,24 @@ MUST_PASS = frozenset(
         (_REG, "test_bind_refuses_an_older_store_naming_the_upgrade_then_binds_after_it[from-version-3]"),
         (_REG, "test_an_upgrade_keeps_the_stores_incarnation_id[from-version-3]"),
         (_REG, "test_a_commit_under_a_grant_neither_sees_nor_ends_what_another_tenant_holds"),
+        # The upgrade from version 4, and the calls of an earlier version after it.
+        (_PROV, "test_the_upgrade_keeps_every_row_and_matches_a_fresh_store[from-version-4]"),
+        (_PROV, "test_a_failure_anywhere_in_the_upgrade_leaves_the_store_as_it_was[from-version-4]"),
+        (_PROV, "test_two_concurrent_upgrades_both_end_at_the_current_version[from-version-4]"),
+        (_PROV, "test_the_upgrade_runs_for_the_owner_when_no_other_role_is_granted[from-version-4]"),
+        (_PROV, "test_the_upgrade_runs_as_the_schema_owner_and_refuses_any_other_role[from-version-4]"),
+        (_PROV, "test_the_scripts_names_resolve_in_pg_catalog_whatever_the_sessions_path[from-version-4]"),
+        (
+            _PROV,
+            "test_the_upgrade_refuses_a_default_privilege_that_widens_the_new_objects"
+            "[execute-on-functions-from-version-4]",
+        ),
+        (_PROV, "test_the_upgrade_refuses_a_store_or_role_it_was_not_rendered_for[a-missing-table-at-version-4]"),
+        (_REG, "test_bind_refuses_an_older_store_naming_the_upgrade_then_binds_after_it[from-version-4]"),
+        (_REG, "test_an_upgrade_keeps_the_stores_incarnation_id[from-version-4]"),
+        (_PROV, "test_a_second_role_commits_again_once_the_upgrade_has_run_for_it"),
+        (_PROV, "test_a_commit_as_an_earlier_version_sends_it_lands_nothing_after_the_upgrade[from-version-2]"),
+        (_PROV, "test_a_commit_as_an_earlier_version_sends_it_lands_nothing_after_the_upgrade[from-version-4]"),
     }
 )
 # Each value is a fragment the skip's message must contain: the variable whose

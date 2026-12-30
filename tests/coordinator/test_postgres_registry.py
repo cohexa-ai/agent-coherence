@@ -1059,10 +1059,11 @@ def test_a_commit_under_a_grant_is_one_call_whose_row_names_what_it_ended(monkey
 
     (statement, about, params), (_, _, second) = sent
     assert "{sch}.commit_held(" in statement and about == artifact
-    *asked, token = params
+    *asked, token, named, needed = params
     assert asked == [artifact.hex, agent.hex, identity.hex, 3, "h4", 9]
+    assert (named, needed) == (None, False)
     assert statement.count("%s") == 1 + len(params)
-    assert UUID(hex=token).hex == token and second[-1] != token
+    assert UUID(hex=token).hex == token and second[-3] != token
 
 
 @pytest.mark.parametrize("value", ["3", True])
@@ -1148,7 +1149,7 @@ def test_the_stores_commit_moves_agents_with_the_flags_the_binding_would_send() 
     moves = re.findall(r"set_agent_state\(p_tenant_id, p_artifact_id, \w+, '(\w+)', 'commit', 0, (\w+), (\w+), (\w+)\)", ddl)
     meant = tuple(str(flag).lower() for flag in (flags.bumps_epoch, flags.reclaims, flags.captures_claim))
     assert moves == [("INVALID", *meant), ("MODIFIED", *meant)]
-    steps = ("UPDATE anchor ", "SELECT a.name", "'not_held'", "PERFORM set_artifact_and_content(", "'INVALID', 'commit'", "'MODIFIED', 'commit'")
+    steps = ("UPDATE anchor ", "SELECT a.name", "'not_held'", "PERFORM persist_artifact(", "'INVALID', 'commit'", "'MODIFIED', 'commit'")
     assert sorted(steps, key=ddl.index) == list(steps)
 
 
@@ -1888,7 +1889,7 @@ def test_commit_cas_refuses_a_missing_expected_version_before_sending(store) -> 
         assert _rows(cur, artifact) == before
         with pytest.raises(psycopg.DatabaseError) as raised:
             cur.execute(
-                f"SELECT * FROM {_SCHEMA}.commit_cas(%s, %s, 'w', NULL, 'h', 'k')", (_TENANT, artifact.hex)
+                f"SELECT * FROM {_SCHEMA}.commit_cas(%s, %s, 'w', NULL, 'h', 'k', NULL, NULL, false)", (_TENANT, artifact.hex)
             )
         assert raised.value.sqlstate == provisioning.NULL_COMPARAND_SQLSTATE
         assert _rows(cur, artifact) == before
@@ -2433,7 +2434,7 @@ def test_commit_all_refuses_a_missing_comparand_and_an_empty_batch(store) -> Non
         with pytest.raises(psycopg.DatabaseError) as raised:
             cur.execute(
                 f"SELECT * FROM {_SCHEMA}.commit_all(%s, 'w', ARRAY[%s], ARRAY[NULL]::bigint[], ARRAY['h'], "
-                "ARRAY[NULL]::bigint[], ARRAY['k'])",
+                "ARRAY[NULL]::bigint[], ARRAY['k'], ARRAY[false], NULL, false)",
                 (_TENANT, x.hex),
             )
         assert raised.value.sqlstate == provisioning.NULL_COMPARAND_SQLSTATE
@@ -3097,13 +3098,14 @@ def test_a_persist_records_its_token_at_the_version_it_wrote(store) -> None:
         assert sorted(tokens.values()) == [2, 2]
         assert tokens[_token(cur, artifact)] == 2
         cur.execute(
-            f"SELECT outcome FROM {_SCHEMA}.commit_cas(%s, %s, %s, 2, 'h', NULL)", (_TENANT, artifact.hex, holder.hex)
+            f"SELECT outcome FROM {_SCHEMA}.commit_cas(%s, %s, %s, 2, 'h', NULL, NULL, NULL, false)",
+            (_TENANT, artifact.hex, holder.hex),
         )
         assert cur.fetchone() == ("win",)
         assert len(_won_tokens(cur, artifact)) == 2
         reused = next(iter(tokens))
         cur.execute(
-            f"SELECT outcome FROM {_SCHEMA}.commit_cas(%s, %s, %s, 3, 'h', %s)",
+            f"SELECT outcome FROM {_SCHEMA}.commit_cas(%s, %s, %s, 3, 'h', %s, NULL, NULL, false)",
             (_TENANT, artifact.hex, holder.hex, reused),
         )
         assert cur.fetchone() == ("win",)
@@ -3275,7 +3277,7 @@ def test_a_batch_naming_an_artifact_twice_is_refused_and_writes_nothing(store) -
         with pytest.raises(psycopg.DatabaseError) as raised:
             cur.execute(
                 f"SELECT * FROM {_SCHEMA}.commit_all(%s, 'w', ARRAY[%s, %s], ARRAY[1, 1]::bigint[], "
-                "ARRAY['h', 'h'], ARRAY[NULL, NULL]::bigint[], ARRAY['k1', 'k2'])",
+                "ARRAY['h', 'h'], ARRAY[NULL, NULL]::bigint[], ARRAY['k1', 'k2'], ARRAY[false, false], NULL, false)",
                 (_TENANT, artifact.hex, artifact.hex),
             )
         assert raised.value.sqlstate == provisioning.DUPLICATE_MEMBER_SQLSTATE
@@ -3959,7 +3961,7 @@ def test_a_remove_waits_out_a_commit_holding_the_anchor(store) -> None:
     results: list[object] = []
     with _open_transaction(store) as writer:
         won = writer.execute(
-            f"SELECT outcome, current_version FROM {_SCHEMA}.commit_cas(%s, %s, %s, 1, 'h', 'k')",
+            f"SELECT outcome, current_version FROM {_SCHEMA}.commit_cas(%s, %s, %s, 1, 'h', 'k', NULL, NULL, false)",
             (_TENANT, artifact.hex, agent.hex),
         ).fetchone()
         assert won == ("win", 2)
@@ -4045,7 +4047,7 @@ def _read_without_content(
 # both have ended.
 _PEERS_BEFORE_A_FIRST_CONTENT = {
     "claim": ("set_agent_state(%s, %s, 'peer', 'EXCLUSIVE', 'write', 2, false, false, false, false, true)", None),
-    "commit": ("commit_cas(%s, %s, 'peer', 1, 'h-peer', 'k')", "h-peer"),
+    "commit": ("commit_cas(%s, %s, 'peer', 1, 'h-peer', 'k', NULL, NULL, false)", "h-peer"),
     "remove": ("remove_artifact(%s, %s)", None),
 }
 
@@ -4168,7 +4170,7 @@ def test_a_null_registration_argument_is_refused_before_any_write(store, arm: st
 _ANCHOR_WRITERS = {
     "commit": (
         MESIState.SHARED,
-        "SELECT outcome FROM {sch}.commit_cas(%s, %s, %s, 1, 'h', 'k')",
+        "SELECT outcome FROM {sch}.commit_cas(%s, %s, %s, 1, 'h', 'k', NULL, NULL, false)",
         lambda reg, artifact, agent: _commit(reg, artifact, agent, 1),
     ),
     "grant": (
