@@ -3876,7 +3876,8 @@ class CoordinatorService:
                 (``reason`` matched by identity); nothing resolved or minted.
             EpochRefused, CasUnissuable: the coordinator epoch ``epoch_claim``
                 names was refused, before the claim or in the commit. No version
-                moved.
+                moved; in the commit, reads the registration had already ended
+                stay ended, and nothing counts them.
             ValueError: blank/duplicate member paths or a blank fingerprint
                 (caller bugs, refused before any resolution). Two spellings
                 that resolve to one row are duplicates.

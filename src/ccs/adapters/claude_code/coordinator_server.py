@@ -5464,8 +5464,8 @@ def _handle_post_edit_cas(req: _RequestProtocol, coordinator: CoordinatorHTTPSer
       reason: "version_mismatch"|"other_holder"|"stale_read_generation"
       |"epoch_stale"|"epoch_required", current_version: N}`` — a clean typed
       conflict, NOT a degrade. The client re-reads + retries. The last two are
-      about the ``epoch_token`` a commit may carry, and no registry in this
-      package answers with them. ``stale_read_generation`` is the read-generation
+      about the ``epoch_token`` a commit may carry, and only the Postgres
+      registry answers with them. ``stale_read_generation`` is the read-generation
       fence: the caller's captured claim was superseded by a sweep reclamation.
       When the caller has a recorded claim the body also carries
       ``captured_generation`` and ``owner_generation``; otherwise neither key.
@@ -7006,8 +7006,9 @@ def _new_files_answer(
     coordinator: CoordinatorHTTPServer, names: list[RequestName], ids: list[UUID], asked: frozenset[str]
 ) -> dict[str, dict[str, str]]:
     """What the coordinator knows of the paths the opener expects to be new, or
-    nothing when it named none. Looked up after the cut, and only advice: the
-    commit decides (:mod:`~ccs.adapters.claude_code.new_files_wire`)."""
+    nothing when it named none. Looked up before the session is opened, so that a
+    failure here leaves none open, and only advice: the commit decides
+    (:mod:`~ccs.adapters.claude_code.new_files_wire`)."""
     if not asked:
         return {}
     return {NEW_FILES_KEY: {
@@ -7077,6 +7078,7 @@ def _handle_session_begin(req: _RequestProtocol, coordinator: CoordinatorHTTPSer
 
     def work() -> dict:
         read_set_ids = _resolve_read_set(coordinator, names)
+        new_files = _new_files_answer(coordinator, names, read_set_ids, new_paths)
         result = coordinator.service.begin_session(
             read_set=read_set_ids, owner=owner, created_at_tick=now, abort=abort,
         )
@@ -7096,7 +7098,7 @@ def _handle_session_begin(req: _RequestProtocol, coordinator: CoordinatorHTTPSer
             "cut": _cut_by_requested_name(names, read_set_ids, result.cut),
             "coordinator_epoch": result.coordinator_epoch,
             "retain_versions": result.retain_versions,
-            **_new_files_answer(coordinator, names, read_set_ids, new_paths),
+            **new_files,
         }
 
     # A6 (#340): a begin answered degraded carries no token, so its late body
@@ -7227,7 +7229,8 @@ def _handle_session_commit(req: _RequestProtocol, coordinator: CoordinatorHTTPSe
     """POST /session/commit — single-artifact OCC commit against the pinned base.
 
     Request: ``{session_id, session_token, path, content}``, and optionally
-    ``epoch_token``, which is carried and compared by no registry here.
+    ``epoch_token``, which the Postgres registry compares and the SQLite and
+    in-memory ones do not.
 
     Boundary lock: beside that, the request carries ONLY ``session_token`` +
     ``path`` + ``content`` — NO client-supplied cut / pinned version / expected_version /
@@ -7240,7 +7243,8 @@ def _handle_session_commit(req: _RequestProtocol, coordinator: CoordinatorHTTPSe
       - WIN → ``{ok: true, version: N+1, coordinator_epoch}``
       - retry-eligible ``ConflictDetail`` (HELD) → ``{ok: false, reason, current_version}``,
         plus ``captured_generation`` and ``owner_generation`` only when the committer
-        has a recorded claim
+        has a recorded claim, and ``epochs`` when ``reason`` is ``epoch_stale`` or
+        ``epoch_required``
       - typed validation rejection → ``{ok: false, reason, coordinator_epoch}``
       - corruption / foreign caller / dead session → ``{ok: false, reason}`` (raised
         ``CoherenceError`` / ``SessionInvalidated`` mapped to a fail-closed body)
@@ -8992,7 +8996,8 @@ def _handle_workspace_restore_register(
         ``cas_unissuable`` (no ``epochs``), and ``detail`` saying where the
         number comes from. Before the checkpoint is claimed, unless the store
         advanced after that look: then the claim stays with this controller,
-        and no version moved.
+        no version moved, and reads the registration had already ended stay
+        ended, which this answer does not count.
       - watchdog degrade → fail-closed
         :data:`_RESTORE_REGISTER_DEGRADED_RESPONSE`
     """

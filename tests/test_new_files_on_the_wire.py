@@ -14,9 +14,12 @@ from __future__ import annotations
 import uuid
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 
+from ccs.adapters.claude_code import coordinator_server
+from ccs.core.exceptions import CoherenceError
 from tests.test_basis_gate_http import _desk_at
 from tests.test_claude_code_coordinator_server import _bytes_hash, _PlanDesk
 
@@ -80,6 +83,26 @@ def test_a_path_somebody_committed_is_recorded(desk: _PlanDesk) -> None:
 
 def test_a_path_the_coordinator_does_not_track_is_called_that(desk: _PlanDesk) -> None:
     assert _state(desk, _UNTRACKED) == "untracked"
+
+
+def test_a_look_that_fails_leaves_no_session_open(desk: _PlanDesk, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The caller gets no token, so it could never close one."""
+    opened: list[object] = []
+    begin = desk.coordinator.service.begin_session
+
+    def recording(**kwargs: Any) -> object:
+        opened.append(kwargs)
+        return begin(**kwargs)
+
+    def lost(*_args: object, **_kwargs: object) -> str:
+        raise CoherenceError("the store did not answer")
+
+    monkeypatch.setattr(desk.coordinator.service, "begin_session", recording)
+    assert "session_token" in _begin(desk, [_PLAN], must_be_new=[_PLAN])[1]
+    assert len(opened) == 1
+    monkeypatch.setattr(coordinator_server, "file_state", lost)
+    assert "session_token" not in _begin(desk, [_PLAN], must_be_new=[_PLAN])[1]
+    assert len(opened) == 1
 
 
 def test_only_the_paths_asked_about_are_answered(desk: _PlanDesk) -> None:
