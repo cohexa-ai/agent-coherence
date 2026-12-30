@@ -75,6 +75,8 @@ FENCE_LEG = """\
         outcome := 'stale_read_generation'; RETURN;
     END IF;
 """
+# How far in the comparison of the coordinator epoch stands in each of the store's commits.
+_EPOCH_CHECK_AT = {DECIDE_FUNCTION: 4, "commit_held": 4, "commit_all": 8}
 
 
 def shipped_function(name: str, schema: str) -> str:
@@ -93,6 +95,13 @@ def decision_without(leg: str, schema: str) -> str:
     """The shipped decision with ``leg`` removed and nothing else changed,
     replacing the one in the schema."""
     return _without(leg, shipped_decision(schema))
+
+
+def function_without_epoch_check(name: str, schema: str) -> str:
+    """One of the store's commits as shipped, without its comparison of the
+    coordinator epoch, replacing the one in the schema."""
+    indent = _EPOCH_CHECK_AT[name]
+    return _without(" " * indent + _epoch_check(schema, indent) + "\n", shipped_function(name, schema))
 
 
 def _without(leg: str, shipped: str) -> str:
@@ -241,12 +250,10 @@ def weaken_held_commit(store: RaceStore, refusal: str) -> None:
         conn.execute(_without(found, shipped))
 
 
-def weaken_epoch_check(store: RaceStore, function: str, indent: int) -> None:
-    """Remove from one of the store's commits the comparison of the coordinator
-    epoch, which stands there at ``indent``."""
-    check = " " * indent + _epoch_check(store.roles.schema, indent) + "\n"
+def weaken_epoch_check(store: RaceStore, function: str) -> None:
+    """Remove from one of the store's commits the comparison of the coordinator epoch."""
     with store.owner() as conn:
-        conn.execute(_without(check, shipped_function(function, store.roles.schema)))
+        conn.execute(function_without_epoch_check(function, store.roles.schema))
 
 
 # --- contenders ------------------------------------------------------------------------
