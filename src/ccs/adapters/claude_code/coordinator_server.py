@@ -129,6 +129,12 @@ from ccs.adapters.claude_code.epoch_wire import (
     read_row,
     wants_epoch,
 )
+from ccs.adapters.claude_code.new_files_wire import (
+    NEW_FILES_KEY,
+    file_state,
+    read_new_mark,
+    read_new_paths,
+)
 from ccs.adapters.claude_code.policy import (
     MAX_POLICY_YAML_BYTES,
     POLICY_LOAD_ERRORS,
@@ -6993,10 +6999,27 @@ def _cut_by_requested_name(
     return {name.requested: cut[aid] for name, aid in zip(names, ids)}
 
 
+def _new_files_answer(
+    coordinator: CoordinatorHTTPServer, names: list[RequestName], ids: list[UUID], asked: frozenset[str]
+) -> dict[str, dict[str, str]]:
+    """What the coordinator knows of the paths the opener expects to be new, or
+    nothing when it named none. Looked up after the cut, and only advice: the
+    commit decides (:mod:`~ccs.adapters.claude_code.new_files_wire`)."""
+    if not asked:
+        return {}
+    return {NEW_FILES_KEY: {
+        name.requested: file_state(
+            coordinator.registry.get_artifact(artifact_id), is_tracked=is_tracked_request(coordinator, name))
+        for name, artifact_id in zip(names, ids)
+        if name.requested in asked
+    }}
+
+
 def _handle_session_begin(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) -> None:
     """POST /session/begin — open a consistent multi-artifact snapshot session.
 
-    Request: ``{session_id, read_set: [<repo-rel path>, ...]}``.
+    Request: ``{session_id, read_set: [<repo-rel path>, ...]}``, and optionally
+    ``must_be_new``, the paths of the read set the caller means to create.
 
     The CALLER/OWNER is derived from the caller-asserted ``session_id``
     (R9/R13) — the client does NOT supply a separate owner field. The server
@@ -7009,7 +7032,8 @@ def _handle_session_begin(req: _RequestProtocol, coordinator: CoordinatorHTTPSer
 
     Responses:
       - WIN → ``{ok: true, session_token, cut: {path: version}, coordinator_epoch,
-        retain_versions}``
+        retain_versions}``, with ``new_files: {path: "new" | "recorded" |
+        "untracked"}`` for the paths of ``must_be_new``
       - typed rejection (unknown id / caps) → ``{ok: false, reason, ...}``
       - watchdog timeout → ``{ok: true, degraded: true}`` with no token; a
         late body still waiting for the registry lock stops there before
@@ -7036,6 +7060,10 @@ def _handle_session_begin(req: _RequestProtocol, coordinator: CoordinatorHTTPSer
         if path_err:
             req._json(400, {"error": path_err})
             return
+    new_paths = read_new_paths(body, read_set)
+    if isinstance(new_paths, str):
+        req._json(400, {"error": new_paths})
+        return
     names = [file_request(coordinator, path) for path in read_set]
 
     # OWNER derived from the caller-asserted session_id, never an owner field (R9/R13).
@@ -7065,6 +7093,7 @@ def _handle_session_begin(req: _RequestProtocol, coordinator: CoordinatorHTTPSer
             "cut": _cut_by_requested_name(names, read_set_ids, result.cut),
             "coordinator_epoch": result.coordinator_epoch,
             "retain_versions": result.retain_versions,
+            **_new_files_answer(coordinator, names, read_set_ids, new_paths),
         }
 
     # A6 (#340): a begin answered degraded carries no token, so its late body
@@ -7326,7 +7355,9 @@ def _handle_session_commit_all(req: _RequestProtocol, coordinator: CoordinatorHT
 
     Request: ``{session_id, session_token, writes: [{path, content}, ...]}``,
     and optionally one ``epoch_token`` for the whole batch, as in
-    ``/session/commit``.
+    ``/session/commit``. A write may carry ``must_be_new: true``: the batch is
+    then refused, that member as ``version_mismatch``, once content has been
+    recorded for its file.
 
     The batch analog of ``/session/commit``: all-or-nothing over the write-set —
     either every member advances or none do, and a torn batch is never
@@ -7367,6 +7398,7 @@ def _handle_session_commit_all(req: _RequestProtocol, coordinator: CoordinatorHT
         return
     names: list[RequestName] = []
     contents: list[str] = []
+    new_marks: list[bool] = []
     for item in writes:
         if not isinstance(item, dict):
             req._json(400, {"error": "each write must be a {path, content} object"})
@@ -7380,8 +7412,13 @@ def _handle_session_commit_all(req: _RequestProtocol, coordinator: CoordinatorHT
         if not isinstance(content, str):
             req._json(400, {"error": "content must be a string"})
             return
+        new_mark = read_new_mark(item)
+        if isinstance(new_mark, str):
+            req._json(400, {"error": new_mark})
+            return
         names.append(file_request(coordinator, path))
         contents.append(content)
+        new_marks.append(new_mark)
     # A duplicate path would collapse in the id-keyed map — reject it up front so
     # a silently-dropped member can't turn an all-or-nothing batch into a partial.
     # Two spellings of one file reach one row, so they repeat by key.
@@ -7407,13 +7444,16 @@ def _handle_session_commit_all(req: _RequestProtocol, coordinator: CoordinatorHT
         path_by_id: dict[UUID, str] = {}
         name_by_id: dict[UUID, RequestName] = {}
         writes_map: dict[UUID, tuple[str, int | None]] = {}
-        for name, content in zip(names, contents):
+        must_be_new: set[UUID] = set()
+        for name, content, new_mark in zip(names, contents, new_marks):
             artifact_id = find_requested(coordinator, name)
             if artifact_id is None:
                 return {"ok": False, "reason": "artifact_not_in_cut"}
             path_by_id[artifact_id] = name.requested
             name_by_id[artifact_id] = name
             writes_map[artifact_id] = (content, None)
+            if new_mark:
+                must_be_new.add(artifact_id)
         # Pinned bases read BEFORE the commit for the content-free WIN audit.
         cut = coordinator.registry.get_session_cut(session_token)
         # #670: the client writes every member's bytes after the win, so the
@@ -7425,6 +7465,7 @@ def _handle_session_commit_all(req: _RequestProtocol, coordinator: CoordinatorHT
             result = coordinator.service.session_commit_all(
                 session_token, writes_map, caller=caller, issued_at_tick=now,
                 abort=abort, landing_claims=landing_claims, epoch_claim=epoch_claim,
+                must_be_new=must_be_new,
             )
         except GiverFenced as exc:
             # One handed-off member refuses the whole batch (#185); the

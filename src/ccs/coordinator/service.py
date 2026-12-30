@@ -16,7 +16,7 @@ import warnings
 from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
-from typing import Callable, Iterable, Iterator, Literal, Mapping, Optional, Sequence
+from typing import Callable, Collection, Iterable, Iterator, Literal, Mapping, Optional, Sequence
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from ccs.coordinator.retention import collectible_versions
@@ -3352,6 +3352,7 @@ class CoordinatorService:
         abort: threading.Event | None = None,
         landing_claims: Mapping[UUID, LandingClaim] | None = None,
         epoch_claim: EpochClaim | None = None,
+        must_be_new: Collection[UUID] = (),
     ) -> (
         tuple[MultiCommitResult, list[InvalidationSignal]]
         | MultiCommitConflict
@@ -3376,7 +3377,10 @@ class CoordinatorService:
 
         ``landing_claims`` passes to :meth:`commit_all` unchanged: a claim
         names the caller as committer, never the token-derived committer id. So
-        does ``epoch_claim``.
+        does ``epoch_claim``. ``must_be_new`` names the members the caller means
+        to create: opening the session registered them, so the cut cannot say
+        whether anything was recorded for one, and the store looks again in the
+        step that commits (:class:`~ccs.core.types.CommitAllEntry`).
         """
         if not writes:
             raise CoherenceError("session_commit_all requires a non-empty write-set")
@@ -3404,6 +3408,7 @@ class CoordinatorService:
                 content_hash=compute_content_hash(content),
                 size_tokens=size_tokens,
                 content=content,
+                must_be_new=artifact_id in must_be_new,
             )
             for artifact_id, (content, size_tokens) in writes.items()
         }

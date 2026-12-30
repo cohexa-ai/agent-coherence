@@ -77,6 +77,13 @@ from ccs.adapters.claude_code.lifecycle import (
     connect_or_spawn,
     running_coordinator_port,
 )
+from ccs.adapters.claude_code.new_files_wire import (
+    FILE_IS_NEW,
+    FILE_IS_RECORDED,
+    FILE_IS_UNTRACKED,
+    MUST_BE_NEW_FIELD,
+    NEW_FILES_KEY,
+)
 from ccs.adapters.claude_code.policy import PolicyMatchContext, TrackedArtifactPolicy
 from ccs.adapters.claude_code.regular_file import NotRegularFile
 from ccs.adapters.claude_code.state_dir import check_coherence_dir, is_state_name
@@ -147,6 +154,10 @@ from ccs.core.exceptions import (
     HANDOFF_NOT_GIVER_REASON,
     HANDOFF_NOT_LIVE_REASON,
     HANDOFF_NOT_SUCCESSOR_REASON,
+    NEW_FILE_ON_DISK_REASON,
+    NEW_FILE_RECORDED_REASON,
+    NEW_FILE_UNCHECKED_REASON,
+    NEW_FILE_UNTRACKED_REASON,
     OCC_CALLER_TRANSIENT_REASON,
     OCC_IS_SHARED_OR_INVALID_ONLY_REASON,
     OTHER_HOLDER_REASON,
@@ -476,9 +487,27 @@ _PUBLISH_EPOCH_HELD_REASON = (
     "atomic publish held: a member of this write-set was read under an old "
     "coordinator epoch, or this volume holds no epoch for the version the batch "
     "names, so the batch was NOT published (all-or-nothing — no file was "
-    "written). reacquire() every member and rebuild the publish from what that "
-    "returns."
+    "written). reacquire() every member that is on disk and rebuild the publish "
+    "from what that returns. Name version 0 for a file that must not exist yet. "
+    "A file the coordinator does not track brings no epoch: have it tracked and "
+    "then read it again, or leave it out."
 )
+
+#: The same hold when the member was expected to be new and somebody else was
+#: quicker. There may be no file here to reacquire.
+_PUBLISH_NOT_NEW_HELD_REASON = (
+    "atomic publish held: a file this batch expected to be new is being written, "
+    "or has been recorded, by another agent, so the batch was NOT published "
+    "(all-or-nothing — no file was written). Look for the file: if it is there, "
+    "read it and name the version that read returns; if it is not, publish again."
+)
+
+#: What the coordinator says of a file a batch expects to be new, as the reason
+#: the batch is refused for. ``new`` is the one word that lets it go on.
+_NOT_NEW_REASONS: dict[str, str] = {
+    FILE_IS_RECORDED: NEW_FILE_RECORDED_REASON,
+    FILE_IS_UNTRACKED: NEW_FILE_UNTRACKED_REASON,
+}
 
 # The committer's own branch of every compare-and-swap commit's
 # CommitUnconfirmed (#670), the rule the MCP swg_write_cas next step gives. A
@@ -4988,6 +5017,15 @@ class CoherentVolume:
         state ever observable. Returns ``{path: new_version}`` for every member on
         success.
 
+        **A file that must not exist yet** is named at version 0. The batch then
+        lands only if there is no such file here, the coordinator tracks the path,
+        and it has no content recorded for it when the batch is committed. At
+        version 1, which a file read once has as well, the batch cannot tell the
+        two apart, and a coordinator that requires a coordinator epoch refuses it.
+        A read of a file the coordinator does not track answers 0 too: a batch of
+        one with such a file on disk is committed as before, and a larger one is
+        refused.
+
         Outcomes:
           - every member at its ``expected_version`` → the batch COMMITS at the
             coordinator as one unit, then every file is materialized to disk; new
@@ -4995,6 +5033,9 @@ class CoherentVolume:
           - a member is already behind at capture →
             :class:`~ccs.core.exceptions.CasVersionConflict` (the caller's view
             was stale before the publish began); NOTHING committed, NO file written.
+          - a member named at version 0 is on disk here, is recorded or is not
+            tracked → ``CasVersionConflict`` too, whose ``reason`` and message
+            say which and what to do; NOTHING committed, NO file written.
           - a peer commits a member in the capture→commit window →
             :class:`~ccs.core.exceptions.StaleView` (HELD; recover via
             :meth:`reacquire` + re-decide + retry); NOTHING committed, NO file written.
@@ -5085,7 +5126,7 @@ class CoherentVolume:
         """
         entries = self._normalize_publish_writes(writes)
         with self._single_op_guard():
-            if len(entries) == 1:
+            if len(entries) == 1 and not self._makes_a_file(entries[0]):
                 abs_path, rel, expected_version, disk_bytes = entries[0]
                 self._write_cas_at_impl(rel, expected_version, disk_bytes)
                 # The single-shot CAS committed against expected_version, so the
@@ -5123,6 +5164,58 @@ class CoherentVolume:
             resolved.append((abs_path, rel, int(expected_version), disk_bytes))
         return resolved
 
+    @staticmethod
+    def _makes_a_file(entry: tuple[Path, str, int, bytes]) -> bool:
+        """Is this member named at version 0, with no file at its path? A place
+        that cannot be looked at raises: it is not known to be free."""
+        abs_path, _rel, expected_version, _bytes = entry
+        if expected_version != 0:
+            return False
+        try:
+            abs_path.lstat()
+        except FileNotFoundError:
+            return True
+        return False
+
+    def _refuse_new_files_on_disk(self, entries: list[tuple[Path, str, int, bytes]]) -> None:
+        """Refuse a batch that expects a file to be new which is on disk here,
+        before anything is sent. The coordinator may not know of the file: its
+        store may have been put back from before it was made."""
+        for entry in entries:
+            _abs, rel, expected_version, _b = entry
+            if expected_version == 0 and not self._makes_a_file(entry):
+                raise CasVersionConflict(rel, 0, -1, reason=NEW_FILE_ON_DISK_REASON)
+
+    @staticmethod
+    def _refuse_stale_or_not_new(entries: list[tuple[Path, str, int, bytes]], begin: dict) -> None:
+        """Hold the whole batch to what the session it opened found: every member
+        still at the version the caller names, and every file expected to be new
+        said to be new. Nothing is committed, no file is written."""
+        cut = begin.get("cut") or {}
+        said = begin.get(NEW_FILES_KEY)
+        for _abs, rel, expected_version, _b in entries:
+            pinned = cut.get(rel)
+            current = pinned if isinstance(pinned, int) else -1
+            if expected_version != 0:
+                if pinned != expected_version:
+                    raise CasVersionConflict(rel, expected_version, current)
+                continue
+            state = said.get(rel) if isinstance(said, dict) else None
+            if state != FILE_IS_NEW:
+                reason = _NOT_NEW_REASONS.get(state) if isinstance(state, str) else None
+                raise CasVersionConflict(rel, 0, current, reason=reason or NEW_FILE_UNCHECKED_REASON)
+
+    def _batch_epoch(self, entries: list[tuple[Path, str, int, bytes]], begin: dict) -> str | None:
+        """The coordinator epoch a batch names: the lowest of its members'. A
+        member that was read brings its read's, and never the session's, which
+        is newer than the read. A file expected to be new was never read, and
+        what is known of it is what the session found, so it brings that one."""
+        opened = answered_epoch(begin) if self._names_epochs else None
+        return lowest_epoch(
+            opened if expected == 0 else self._epochs.for_version(self._key_of(rel), expected)
+            for _abs, rel, expected, _b in entries
+        )
+
     def _atomic_publish_session_impl(
         self, entries: list[tuple[Path, str, int, bytes]]
     ) -> dict[str, int]:
@@ -5148,8 +5241,12 @@ class CoherentVolume:
         # fails with zero coordinator I/O rather than mid-session.
         try:
             wire = [
-                {"path": rel, "content": disk_bytes.decode("utf-8")}
-                for _abs, rel, _ev, disk_bytes in entries
+                {
+                    "path": rel,
+                    "content": disk_bytes.decode("utf-8"),
+                    **({MUST_BE_NEW_FIELD: True} if expected == 0 else {}),
+                }
+                for _abs, rel, expected, disk_bytes in entries
             ]
         except UnicodeDecodeError as exc:
             raise ValueError(
@@ -5158,12 +5255,18 @@ class CoherentVolume:
                 f"cannot be batch-published ({exc})."
             ) from None
 
+        self._refuse_new_files_on_disk(entries)
+        new_files = [rel for _abs, rel, expected, _b in entries if expected == 0]
         # Re-mint first: pin the cut under a fresh, non-INVALID identity — never
         # reacquire()-then-trust (KTD-LU split-comparand hole).
         self._remint()
         begin = self._post(
             "/session/begin",
-            {"session_id": self._session_id, "read_set": [rel for _a, rel, _e, _b in entries]},
+            {
+                "session_id": self._session_id,
+                "read_set": [rel for _a, rel, _e, _b in entries],
+                **({MUST_BE_NEW_FIELD: new_files} if new_files else {}),
+            },
         )
         if begin is None:
             raise CommitUnconfirmed(
@@ -5178,23 +5281,11 @@ class CoherentVolume:
             raise CoherenceError(
                 f"atomic_publish could not pin the write-set: {self._deny_reason(begin)}"
             )
-        cut = begin.get("cut") or {}
-        # Fractured-read-safe staleness gate: every member's pinned version must
-        # still equal the caller's expected_version. A mismatch means a peer moved
-        # that member before the session opened → the caller's view is stale; hold
-        # the WHOLE publish (nothing committed, no file written).
-        for _abs, rel, expected_version, _b in entries:
-            pinned = cut.get(rel)
-            if pinned != expected_version:
-                raise CasVersionConflict(
-                    rel, expected_version, pinned if isinstance(pinned, int) else -1
-                )
-
-        # Not the number the session's answer carries: that one is newer than the
-        # reads this batch was built on.
-        epoch = lowest_epoch(
-            self._epochs.for_version(self._key_of(rel), expected) for _abs, rel, expected, _b in entries
-        )
+        # Fractured-read-safe staleness gate: a member whose pinned version is not
+        # the caller's was moved by a peer before the session opened, so the
+        # caller's view is stale and the WHOLE publish is held.
+        self._refuse_stale_or_not_new(entries, begin)
+        epoch = self._batch_epoch(entries, begin)
         try:
             commit = self._post(
                 "/session/commit_all",
@@ -5329,7 +5420,8 @@ class CoherentVolume:
             written[rel] = (
                 resolved_version
                 if isinstance(resolved_version, int)
-                else expected_version + 1
+                # A new file was registered at version 1 before it was committed.
+                else max(expected_version, 1) + 1
             )
             self._record_own_commit(rel, self._sha256_bytes(disk_bytes), written[rel], epoch)
             landed.append(rel)
@@ -5351,9 +5443,12 @@ class CoherentVolume:
         # CAS carries. The HOLD's own ``reason`` stays the batch-level
         # constant, so this rides alongside it.
         member_reason = self._member_reason(detail)
-        held = StaleView(
-            _PUBLISH_EPOCH_HELD_REASON if member_reason in EPOCH_REFUSAL_REASONS else _PUBLISH_HELD_REASON
-        )
+        text = _PUBLISH_HELD_REASON
+        if member_reason in EPOCH_REFUSAL_REASONS:
+            text = _PUBLISH_EPOCH_HELD_REASON
+        elif expected_by_rel.get(rel) == 0:
+            text = _PUBLISH_NOT_NEW_HELD_REASON
+        held = StaleView(text)
         held.expected_version = expected_by_rel.get(rel)
         held.member_reason = member_reason
         if isinstance(detail, dict):

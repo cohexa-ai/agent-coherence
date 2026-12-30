@@ -2357,6 +2357,15 @@ class InternalConcurrencyError(CoherenceError):
     reason = INTERNAL_CONCURRENCY_REASON
 
 
+#: Why a batch refused a member it named at version 0, a file that must not
+#: exist yet. A client says these itself, before the batch is committed.
+NEW_FILE_ON_DISK_REASON = "new_file_on_disk"
+NEW_FILE_RECORDED_REASON = "new_file_recorded"
+NEW_FILE_UNTRACKED_REASON = "new_file_untracked"
+NEW_FILE_UNCHECKED_REASON = "new_file_unchecked"
+
+_UNTRACKED_ADVICE = "have it tracked and then read it again, or leave it out of the batch"
+
 #: Per-reason recovery advice for :class:`CasVersionConflict`'s message. The
 #: reasons do not share a recovery: only a genuine lost race is fixed by
 #: re-reading and re-merging.
@@ -2378,6 +2387,29 @@ _CAS_CONFLICT_ADVICE: dict[str, str] = {
         "and its CAS — recover with a fresh identity)"
     ),
     **_EPOCH_ADVICE,
+    NEW_FILE_ON_DISK_REASON: (
+        "(nothing was published; version 0 in a batch means a file that must not "
+        "exist yet, and this one is on disk — read it, make the change on what that "
+        "returns and name the version it returns; if that is 0 too, the coordinator "
+        f"does not track the file: {_UNTRACKED_ADVICE})"
+    ),
+    NEW_FILE_RECORDED_REASON: (
+        "(nothing was published; version 0 in a batch means a file that must not "
+        "exist yet, and the coordinator has content recorded for this one, though it "
+        "is not on disk here: it was deleted, another agent made it, or an earlier "
+        "publish of it landed without an answer — if it is still to be made, write() "
+        "it, read it, and publish at the version that read returns, and do so for each "
+        "such file of the batch)"
+    ),
+    NEW_FILE_UNTRACKED_REASON: (
+        "(nothing was published; the coordinator does not track this file, so it "
+        f"cannot say that it is new — {_UNTRACKED_ADVICE})"
+    ),
+    NEW_FILE_UNCHECKED_REASON: (
+        "(nothing was published; this coordinator does not say whether a file is new, "
+        "as an earlier release does not — upgrade it, or write() the file, read it, and "
+        "publish at the version that read returns)"
+    ),
 }
 
 #: Used when the coordinator reports a reason this table does not know.
@@ -2425,7 +2457,9 @@ class CasVersionConflict(_CarriesGenerationPair, CoherenceError):
     ``caller_in_transient_state`` means a peer invalidated this session between
     its read and its CAS: recover with a fresh identity. ``epoch_stale`` and
     ``epoch_required`` are about the coordinator epoch the commit names, which
-    the Postgres registry compares: reacquire, then re-read.
+    the Postgres registry compares: reacquire, then re-read. The four
+    ``new_file_…`` reasons are a batch's, about a member named at version 0, a
+    file that must not exist yet: the message says what each asks for.
 
     ``current_version`` is authoritative when the coordinator itself reported it
     (a volume's refused compare-and-swap). On a substrate-side CAS loss — where

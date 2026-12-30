@@ -8,8 +8,9 @@ request is recorded on its way, so a test reads what was sent. The number is
 moved by hand, which stands for a store another process advanced: the
 registries that can serve here keep one label for life.
 
-No registry in this package compares the number. The tests of what follows a
-refusal therefore have the coordinator compare it in front of its own commit
+The registry these coordinators keep does not compare the number; the Postgres
+one does, in its store. The tests of what follows a refusal therefore have the
+coordinator compare it in front of its own commit
 (:meth:`_Desk.compare`), so that what it refuses has changed nothing and what
 it admits lands as usual.
 """
