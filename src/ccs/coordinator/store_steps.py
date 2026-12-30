@@ -18,13 +18,27 @@ A registry whose commits compare the coordinator epoch a commit names with the
 store's own says so with ``compares_coordinator_epoch = True``. Every commit
 call it takes then gets the keyword ``epoch_claim``, an
 :class:`~ccs.core.types.EpochClaim`, and a call that does not accept it fails
-before it reaches the store. No registry in this package declares it, so each
-gets the calls its protocol names.
+before it reaches the store. The Postgres registry declares it. The in-memory
+and the SQLite one keep a label that no advance raises, so they get the calls
+their protocol names.
+
+A registration of a restore takes its checkpoint for good before it commits, so
+the service looks at the number once before that as well
+(:func:`refuse_outlived_epoch`). The commit decides.
 """
 
 from __future__ import annotations
 
-from ccs.core.exceptions import StoreStepUnavailable
+import re
+
+from ccs.core.exceptions import (
+    CAS_UNISSUABLE_REASON,
+    EPOCH_REQUIRED_REASON,
+    EPOCH_STALE_REASON,
+    CasUnissuable,
+    EpochRefused,
+    StoreStepUnavailable,
+)
 from ccs.core.types import EpochClaim
 
 from .registry_protocol import HeldCommitStore, WriteAcquireStore
@@ -56,6 +70,42 @@ def epoch_argument(registry: object, claim: EpochClaim | None) -> dict[str, Epoc
     a registry that does not compare the coordinator epoch. A commit made in
     this process brings no claim, and none is required of it."""
     return {"epoch_claim": claim or EpochClaim()} if _compares_epoch(registry) else {}
+
+
+# The form a Postgres store gives its number out in, and accepts it in.
+_EPOCH_NUMBER = re.compile(r"[1-9][0-9]{0,18}", re.ASCII)
+
+
+def epoch_refusal(claim: EpochClaim, store_epoch: str) -> str | None:
+    """Why a store at ``store_epoch`` refuses ``claim``, or ``None``: what the
+    Postgres commit functions decide, in the same order. A number that is named
+    is compared whether or not one is required."""
+    if claim.token is None:
+        return None if claim.required is False else EPOCH_REQUIRED_REASON
+    if not _EPOCH_NUMBER.fullmatch(claim.token) or int(claim.token) > int(store_epoch):
+        return CAS_UNISSUABLE_REASON
+    return EPOCH_STALE_REASON if int(claim.token) < int(store_epoch) else None
+
+
+def refuse_outlived_epoch(registry: object, claim: EpochClaim | None) -> None:
+    """Raise what the store's commit would over the coordinator epoch alone, as
+    the store has it now. Nothing on a registry that does not compare it, or
+    for a claim that names none and needs none. An advance can still come
+    between this and the commit."""
+    if claim is None or (claim.token is None and claim.required is False) or not _compares_epoch(registry):
+        return
+    read = getattr(registry, "current_epoch", None)
+    if read is None:
+        raise StoreStepUnavailable(
+            f"the registry in use ({type(registry).__name__}) declares that its commits compare the "
+            "coordinator epoch, and does not offer current_epoch"
+        )
+    store_epoch = read()
+    reason = epoch_refusal(claim, store_epoch)
+    if reason == CAS_UNISSUABLE_REASON:
+        raise CasUnissuable(None, "epoch_token")
+    if reason is not None:
+        raise EpochRefused(reason, named_epoch=claim.token, store_epoch=store_epoch)
 
 
 def _compares_epoch(registry: object) -> bool:

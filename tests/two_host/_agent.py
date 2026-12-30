@@ -177,6 +177,7 @@ class Drive:
     def __init__(self, arg: dict[str, Any]) -> None:
         self._endpoint, self._address = _endpoint(arg), (arg["address"], arg["port"])
         self._session, self._requests = str(uuid.uuid4()), 0
+        self._epochs: dict[str, str] = {}
         self.hello: dict[str, Any] = {}
 
     def _post(self, route: str, body: dict[str, Any]) -> dict[str, Any]:
@@ -192,16 +193,20 @@ class Drive:
         return {"backend": get(self._endpoint, "/status").get("registry_backend")}
 
     def read(self, ask: dict[str, Any]) -> dict[str, Any]:
-        """The version the coordinator holds, and whether it differs from ``hash``."""
+        """The version the coordinator holds, and whether it differs from
+        ``hash``. The coordinator epoch in the answer goes back with a commit."""
         session = str(uuid.uuid4()) if ask.get("fresh") else self._session
-        got = self._post("/hooks/pre-read", {"session_id": session, "path": ask["path"], "content_hash": ask["hash"]})
+        body = {"session_id": session, "path": ask["path"], "content_hash": ask["hash"], "want_coordinator_epoch": True}
+        got = self._post("/hooks/pre-read", body)
+        self._epochs[ask["path"]] = got["coordinator_epoch"]
         summary = got.get("summary") or {}
         version = got.get("version", summary.get("current_version"))
         return {"version": version, "differs": got.get("hash_differs", summary.get("hash_differs"))}
 
     def commit(self, ask: dict[str, Any]) -> dict[str, Any]:
         body = {"path": ask["path"], "success": True, "expected_version": ask["expected"], "content_hash": ask["hash"]}
-        return {"answer": self._post("/hooks/post-edit-cas", {"session_id": self._session, **body})}
+        number = {"epoch_token": self._epochs[ask["path"]]} if ask["path"] in self._epochs else {}
+        return {"answer": self._post("/hooks/post-edit-cas", {"session_id": self._session, **body, **number})}
 
     def requests(self, _: dict[str, Any]) -> dict[str, Any]:
         return {"requests": self._requests}

@@ -171,7 +171,10 @@ _MEMBER_CONTRACTS: tuple[MemberContract, ...] = (
         "(version-CAS + other_holder + fence per member) then applies EVERY member "
         "or NONE, in one serialized step (sqlite: one BEGIN IMMEDIATE; in-memory: "
         "one _lock hold with snapshot-restore). All-or-nothing -- a partial "
-        "batch is never observable (NoPartialPublish). Returns a MultiCasResult; "
+        "batch is never observable (NoPartialPublish). A member marked "
+        "must_be_new whose row has recorded content is refused as a version "
+        "mismatch in that step, because a first read records content without "
+        "moving the version. Returns a MultiCasResult; "
         "the aggregated invalidation broadcasts only after the commit. A genuinely "
         "new atomic op, never a loop of commit_cas. Each refused member's "
         "ConflictDetail carries that member's own captured_generation and "
@@ -1700,8 +1703,9 @@ R12_EPOCH = EpochObligation(
     advancing_events=(
         (
             "an explicit advance",
-            "An operator, or a program acting for one, calls advance_epoch(reason) on "
-            "a PostgresArtifactRegistry.",
+            "An operator runs agent-coherence-coordinator --advance-epoch in a "
+            "workspace, which advances that workspace's tenant, or a program acting "
+            "for one calls advance_epoch(reason) on a PostgresArtifactRegistry.",
         ),
         (
             "a second coordinator taking over a tenant",
@@ -1716,11 +1720,14 @@ R12_EPOCH = EpochObligation(
     ),
     advance_cost=(
         "Every token the tenant's clients hold is from before the advance, so each "
-        "client has to read again before a check of tokens would admit its write. "
-        "No commit compares the epoch in this version: an advance ends no grant, "
-        "session or record, and a coordinator that was serving goes on serving. "
-        "A commit may name the epoch its view was read under (epoch_token), and "
-        "the coordinator carries that no further than the service."
+        "client that names one has to read again before a commit of its lands. An "
+        "advance ends no grant, session or record, and a coordinator that was "
+        "serving goes on serving. A commit names the epoch its view was read under "
+        "(epoch_token). PostgresArtifactRegistry compares it in the step that "
+        "commits, after every other check, and such a commit and an advance take "
+        "turns, so the later of the two sees the earlier. A commit that rests on a session's cut names the epoch the "
+        "session began under. A client on the coordinator's own machine names none, "
+        "and an advance does not stop it."
     ),
     restore_rule=(
         "A store restored from an earlier copy holds that copy's number, so advance "

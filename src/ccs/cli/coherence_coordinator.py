@@ -57,7 +57,8 @@ checks both files itself, before it spawns a worker, and the worker checks them
 again. This command's own requests to that coordinator trust the CA in
 ``CCS_REMOTE_CA_FILE``, as any client does, else the system trust store. With
 Postgres selected, a certificate those requests would refuse is refused before
-the spawn.
+the spawn. On SQLite, which does not compare the coordinator epoch a commit
+names, such a start is refused.
 
 ## Store check (#345)
 
@@ -82,6 +83,26 @@ with a new key while no coordinator serves the workspace
 coordinator to start accepts only the new key. While one serves, it refuses
 and names the step that stops it; it never stops one itself. It prints the
 key file's path, never a key.
+
+## Coordinator epoch
+
+``--advance-epoch --reason TEXT`` starts nothing. In the Postgres store this
+workspace is pinned to, it raises the coordinator epoch of the workspace's
+tenant (:mod:`ccs.cli._advance_epoch`), so a commit that names the old number
+is refused. It connects with the coordinator's own settings, so
+``CCS_REGISTRY_URL`` and ``CCS_REGISTRY_SCHEMA`` have to be set as they are for
+the coordinator, and the store records that login with the reason. It refuses
+a store that is not the pinned one and a pin written elsewhere, as a start
+does. A coordinator may be running, and goes on serving.
+
+Exit codes (``--advance-epoch``):
+- 0: the epoch was advanced
+- 1: not in a git repository (no coordinator root resolved)
+- 2: refused or not advanced, in this store or another: no Postgres pin, a pin
+     or a store that is not this workspace's, a store that could not be
+     reached, an advance the store did not make in time, or a usage error
+- 3: cannot tell whether it was advanced: the store's answer was lost, or did
+     not fit what this command read before. Advancing again is safe
 
 Exit codes (``--rotate-secret``):
 - 0: a new key was written, and ``server.pid`` was still the empty file the
@@ -151,7 +172,7 @@ from ccs.adapters.claude_code.auth import (
     is_loopback_host,
     validate_bind_host,
 )
-from ccs.adapters.claude_code.backend_pin import check_start
+from ccs.adapters.claude_code.backend_pin import check_start, refuse_uncompared_epoch
 from ccs.adapters.claude_code.effect_reconciler import read_effect_reconciler
 from ccs.adapters.claude_code.lifecycle import (
     LifecycleConfig,
@@ -179,6 +200,7 @@ from ccs.adapters.claude_code.store_check import (
     store_is_held,
     workspace_lock_held,
 )
+from ccs.cli._advance_epoch import reason_refusal, run_advance_epoch
 from ccs.cli._coherence_client import CoordinatorUnavailable, err, escape_nonprintable, get
 from ccs.cli._routed_start import (
     command_endpoint,
@@ -290,9 +312,9 @@ def build_parser() -> argparse.ArgumentParser:
         default="127.0.0.1",
         help=(
             "Address to bind the coordinator to (default: 127.0.0.1). A non-loopback "
-            "private-range address (RFC-1918) requires CCS_REMOTE_COORDINATOR=1 and a "
-            "certificate and key (--tls-cert, --tls-key); wildcard / public / "
-            "loopback-alias are rejected."
+            "private-range address (RFC-1918) requires CCS_REMOTE_COORDINATOR=1, a "
+            "certificate and key (--tls-cert, --tls-key) and a store in Postgres "
+            "(CCS_REGISTRY_URL); wildcard / public / loopback-alias are rejected."
         ),
     )
     parser.add_argument(
@@ -353,6 +375,24 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--advance-epoch",
+        action="store_true",
+        help=(
+            "Start nothing: raise the coordinator epoch of this workspace in the "
+            "Postgres store it is pinned to, so a commit made on an earlier read is "
+            "refused. Do it once after a restore, before any coordinator starts on "
+            "the copy. Needs --reason and the coordinator's CCS_REGISTRY_* settings. "
+            "Exits 0 when advanced, 2 when refused or not advanced, 3 when it cannot "
+            "tell, 1 when no --root is given and no git repository is found."
+        ),
+    )
+    parser.add_argument(
+        "--reason",
+        default=None,
+        metavar="TEXT",
+        help="With --advance-epoch: why, in one line; the store keeps it with the login and the time.",
+    )
+    parser.add_argument(
         "--_daemonized",
         action="store_true",
         help=argparse.SUPPRESS,  # hidden — internal detached-worker flag
@@ -370,6 +410,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     _reject_rotate_secret_misuse(parser, args)
     _reject_check_store_misuse(parser, args)
+    _reject_advance_epoch_misuse(parser, args)
 
     root_arg = args.root if args.root is not None else find_coordinator_root()
     if root_arg is None:
@@ -388,6 +429,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     # and dials nothing, and must never start the coordinator it waits on.
     if args.rotate_secret:
         return _run_rotate_secret(root, quiet=args.quiet)
+    # Here for the same reason, and it checks .coherence itself: its refusals
+    # say that nothing was advanced.
+    if args.advance_epoch:
+        return run_advance_epoch(root, args.reason, quiet=args.quiet)
 
     # Validate here, not only in the forked child's server construction:
     # the parent dials this host directly for the reuse/spawn probes, and
@@ -436,7 +481,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     # can spawn + assert in the same Python process. Not for users.
     if args.no_detach:
         try:
-            _precheck_start(root)
+            _precheck_start(root, args.bind_host)
             port = ensure_coordinator(root, bind_host=args.bind_host, tls=tls)
         except (CoherenceDirRefused, StoreHeldError, BackendBindRefused, TlsConfigError) as exc:
             return _print_refusal(exc)
@@ -469,7 +514,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     # No live coordinator, so this invocation starts one: its start checks run
     # here, where their refusal reaches the user.
     try:
-        _precheck_start(root)
+        _precheck_start(root, args.bind_host)
         if tls is not None and selected_backend_kind() == POSTGRES_BACKEND:
             # The port is reported only once /status is read, over https.
             refuse_unverifiable_certificate(tls, args.bind_host)
@@ -501,18 +546,20 @@ def _print_refusal(exc: Exception) -> int:
     return 2
 
 
-def _precheck_start(root: Path) -> None:
-    """The start's own checks of the registry backend the environment selects,
-    of the workspace's backend pin and of its reconciler file, run where this
-    invocation would start a coordinator: a detached worker's refusal would
-    reach no one until the port wait ran out. Raises
-    :class:`BackendBindRefused`, or :class:`CoherenceDirRefused` for a
-    reconciler file the start cannot read as one reconciler.
+def _precheck_start(root: Path, bind_host: str) -> None:
+    """The start's own checks of the registry backend the environment selects
+    and whether it may serve ``bind_host``, of the workspace's backend pin and
+    of its reconciler file, run where this invocation would start a
+    coordinator: a detached worker's refusal would reach no one until the port
+    wait ran out. Raises :class:`BackendBindRefused`, or
+    :class:`CoherenceDirRefused` for a reconciler file the start cannot read as
+    one reconciler.
 
     A ``.coherence`` this user cannot search leaves the pin to the worker,
     which repairs the mode of its own directory before its start reads it,
     as the ``.coherence`` check leaves such a directory to the worker."""
     selection = read_backend_selection()
+    refuse_uncompared_epoch(selection.kind, bind_host)
     coherence_dir = root / ".coherence"
     if coherence_dir.is_dir() and not os.access(coherence_dir, os.X_OK):
         return
@@ -623,6 +670,33 @@ def _reject_rotate_secret_misuse(
     ):
         if given:
             parser.error(f"--rotate-secret cannot be combined with {flag}")
+
+
+def _reject_advance_epoch_misuse(
+    parser: argparse.ArgumentParser, args: argparse.Namespace
+) -> None:
+    """Usage errors (exit 2) for ``--advance-epoch``: it starts and stops
+    nothing, so it never combines with a mode that does, nor with another
+    check, and a reason the store would refuse is refused before the store is
+    asked."""
+    if not args.advance_epoch:
+        if args.reason is not None:
+            parser.error("--reason requires --advance-epoch")
+        return
+    for flag, given in (
+        ("--check-store", args.check_store),
+        ("--rotate-secret", args.rotate_secret),
+        ("--prepare-for-migration", args.prepare_for_migration),
+        ("--no-detach", args.no_detach),
+        ("--_daemonized", args._daemonized),
+    ):
+        if given:
+            parser.error(f"--advance-epoch cannot be combined with {flag}")
+    if args.reason is None:
+        parser.error("--advance-epoch requires --reason")
+    refusal = reason_refusal(args.reason)
+    if refusal is not None:
+        parser.error(refusal)
 
 
 def _run_rotate_secret(root: Path, *, quiet: bool) -> int:

@@ -38,6 +38,7 @@ from uuid import UUID, uuid4
 import pytest
 
 from ccs.coordinator.postgres._arbitration import _TransitionFlags
+from ccs.coordinator.postgres._vocab import _epoch_check
 from ccs.coordinator.postgres.provisioning import DECIDE_FUNCTION, render_provisioning_sql
 from ccs.coordinator.postgres.registry import PostgresArtifactRegistry, PostgresRegistryConfig
 from ccs.core.states import MESIState
@@ -240,6 +241,14 @@ def weaken_held_commit(store: RaceStore, refusal: str) -> None:
         conn.execute(_without(found, shipped))
 
 
+def weaken_epoch_check(store: RaceStore, function: str, indent: int) -> None:
+    """Remove from one of the store's commits the comparison of the coordinator
+    epoch, which stands there at ``indent``."""
+    check = " " * indent + _epoch_check(store.roles.schema, indent) + "\n"
+    with store.owner() as conn:
+        conn.execute(_without(check, shipped_function(function, store.roles.schema)))
+
+
 # --- contenders ------------------------------------------------------------------------
 
 
@@ -358,7 +367,7 @@ def agent_row_of(store: RaceStore, artifact: UUID, agent: UUID) -> Hold:
 def commit_by(store: RaceStore, artifact: UUID, agent: UUID) -> Hold:
     """The agent's commit off version 1, as :class:`Commit` makes it."""
     return Hold(
-        f"SELECT outcome FROM {store.roles.schema}.commit_cas(%s, %s, %s, 1, %s, %s)",
+        f"SELECT outcome FROM {store.roles.schema}.commit_cas(%s, %s, %s, 1, %s, %s, NULL, NULL, false)",
         (TENANT, artifact.hex, agent.hex, agent.hex, uuid4().hex),
     )
 

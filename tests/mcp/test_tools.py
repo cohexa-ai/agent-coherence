@@ -44,6 +44,7 @@ from ccs.core.exceptions import (
     CasVersionConflict,
     CoherenceDirRefused,
     CoherenceError,
+    CommitEpochRefused,
     CommitLanding,
     EffectInputInvalid,
     EffectRecordUnsupported,
@@ -594,10 +595,12 @@ def _instances(kind: type) -> list[BaseException]:
 
 def _refusals(kinds: Iterable[type]) -> list[BaseException]:
     """Every refusal of ``kinds``, each compare-and-set refusal by the reason
-    it carries, each caller-principal refusal settled or not, and a plain
+    it carries, as each write refused over its epoch, each caller-principal
+    refusal settled or not, and a plain
     ``CoherenceError``, which no row recognises."""
     found = [exc for kind in kinds for exc in _instances(kind)]
     found += [CasVersionConflict("data/x.md", 1, 2, reason=reason) for reason in deny._CAS_TERMINALS]
+    found += [CommitEpochRefused(reason) for reason in deny._WRITE_EPOCH_TERMINALS]
     found += [
         CallerPrincipalRefused(reason, "detail", settled=settled)
         for reason in sorted(CALLER_PRINCIPAL_REASONS)

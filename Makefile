@@ -14,7 +14,7 @@ cost-benchmark:  ## Run the change-rate × answer-sensitivity cost sweep and wri
 cost-benchmark-check: cost-benchmark  ## Re-run the cost sweep, then drift-check it against expected_cost.json
 	python tools/cost_drift_check.py
 
-PG_CONFORMANCE_FILES := tests/conformance/test_pg_epoch.py tests/conformance/test_pg_fan_in.py tests/conformance/test_pg_three_leg_negative_controls.py tests/conformance/test_pg_tier1.py
+PG_CONFORMANCE_FILES := tests/conformance/test_pg_epoch.py tests/conformance/test_pg_epoch_compare.py tests/conformance/test_pg_fan_in.py tests/conformance/test_pg_three_leg_negative_controls.py tests/conformance/test_pg_tier1.py
 
 # Each of these tests skips itself without a database or the driver, so a run
 # that lacks either is refused here instead of passing with nothing run.

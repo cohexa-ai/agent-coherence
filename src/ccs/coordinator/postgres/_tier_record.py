@@ -9,7 +9,10 @@ from __future__ import annotations
 
 from ccs.coordinator.backend_contract import BackendTierRecord, Exemption, SessionBounds, ThroughputBudget, Tier
 from ccs.coordinator.postgres._vocab import (
+    OUTCOME_CAS_UNISSUABLE,
     OUTCOME_CORRUPTION,
+    OUTCOME_EPOCH_REQUIRED,
+    OUTCOME_EPOCH_STALE,
     OUTCOME_OTHER_HOLDER,
     OUTCOME_STALE_READ_GENERATION,
     OUTCOME_VERSION_MISMATCH,
@@ -109,16 +112,27 @@ POSTGRES_TIER_RECORD = BackendTierRecord(
         "A commit, and every change of an agent's state on an artifact, first writes the artifact's anchor row and "
         "reads what it decides on in later statements, so such calls on one artifact go one at a time. One of them "
         "locks before it writes: commit_cas_if_basis locks the anchors of its target and its basis, in the order of "
-        "their ids, compares, and then commits as commit_cas does. No advisory lock orders a commit or a change of "
-        "an agent's state. The store does use them for other calls: to register, resolve or remove a name, to "
-        "capture or release a session, for one agent's notices, and for an upgrade of the schema."
+        "their ids, compares, and then commits as commit_cas does. A commit that names a coordinator epoch, or needs "
+        "one, then takes an advisory lock on the tenant's epoch, shared with other commits and held to its end, and "
+        "compares the number in a later statement. An advance of the epoch takes that lock alone. No advisory lock "
+        "orders any other commit or a change of an agent's state. The store uses them for other calls too: to "
+        "register, resolve or remove a name, to capture or release a session, for one agent's notices, and for an "
+        "upgrade of the schema."
     ),
     granularity=(
         "One artifact of one tenant. A commit that names the version it read decides the artifact's version, its "
         "one writer and its owner generation together, and a refused one moves none of them. commit_all decides "
         "each of its artifacts so, and lands all or none."
     ),
-    leg_order=(OUTCOME_CORRUPTION, OUTCOME_VERSION_MISMATCH, OUTCOME_OTHER_HOLDER, OUTCOME_STALE_READ_GENERATION),
+    leg_order=(
+        OUTCOME_CORRUPTION,
+        OUTCOME_VERSION_MISMATCH,
+        OUTCOME_OTHER_HOLDER,
+        OUTCOME_STALE_READ_GENERATION,
+        OUTCOME_EPOCH_REQUIRED,
+        OUTCOME_CAS_UNISSUABLE,
+        OUTCOME_EPOCH_STALE,
+    ),
     holder_check="predicate",
     holder_check_limit=None,
     holder_key=(

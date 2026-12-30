@@ -35,7 +35,8 @@ from ccs.adapters.claude_code.backend_pin import (
     stamp_of,
     write_pin,
 )
-from ccs.core.exceptions import BIND_CAUSE_PIN_UNREADABLE, BackendBindRefused
+from ccs.coordinator import backend_selection
+from ccs.core.exceptions import BIND_CAUSE_CONFIG, BIND_CAUSE_PIN_UNREADABLE, BackendBindRefused
 from tests.workspace_pin_helpers import pin_for
 
 _TENANT = "ws-" + "0123456789abcdef" * 2
@@ -208,3 +209,56 @@ def test_a_machine_id_where_present_feeds_the_stamp(monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr(backend_pin, "MACHINE_ID_FILE", machine_id)
     assert host_stamp() == stamp_of(HostIdentity("4f1d0c2e9a7b4e1f8d3c6b5a49372819", socket.gethostname()))
     assert host_stamp() != stamp_of(HostIdentity("", socket.gethostname()))
+
+
+# --- which store may serve beyond loopback --------------------------------------
+
+
+class _Compares:
+    compares_coordinator_epoch = True
+
+
+class _InheritsIt(_Compares):
+    pass
+
+
+class _SaysNothing:
+    pass
+
+
+class _SaysNo(_Compares):
+    compares_coordinator_epoch = False
+
+
+class _SaysSomethingElse:
+    compares_coordinator_epoch = 1
+
+
+@pytest.mark.parametrize("backend", [_Compares, _InheritsIt])
+def test_a_store_that_compares_the_epoch_may_serve_beyond_loopback(
+    backend: type, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(backend_selection._BACKENDS, "sqlite", lambda: backend)
+    backend_pin.refuse_uncompared_epoch("sqlite", "10.0.0.5")
+
+
+@pytest.mark.parametrize("backend", [_SaysNothing, _SaysNo, _SaysSomethingElse])
+def test_a_store_that_does_not_declare_it_may_not(backend: type, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(backend_selection._BACKENDS, "sqlite", lambda: backend)
+    with pytest.raises(BackendBindRefused) as refused:
+        backend_pin.refuse_uncompared_epoch("sqlite", "10.0.0.5")
+    assert refused.value.cause == BIND_CAUSE_CONFIG
+    told = str(refused.value)
+    assert "CCS_REGISTRY_URL and CCS_REGISTRY_SCHEMA" in told and "10.0.0.5" not in told
+    assert "not pinned to Postgres can serve on 127.0.0.1" in told, "a pinned one is refused there as well"
+
+
+@pytest.mark.parametrize("address", ["127.0.0.1", "localhost"])
+def test_on_loopback_no_store_is_asked(address: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(backend_selection._BACKENDS, "sqlite", lambda: pytest.fail("the store was asked"))
+    backend_pin.refuse_uncompared_epoch("sqlite", address)
+
+
+@pytest.mark.parametrize(("kind", "compares"), [("sqlite", False), ("postgres", True)])
+def test_the_shipped_stores_declare_what_they_do(kind: str, compares: bool) -> None:
+    assert backend_selection.backend_compares_epoch(kind) is compares

@@ -127,6 +127,10 @@ def test_commit_all_refusals_carry_each_members_generation_pair(factory: Registr
     kit.assert_commit_all_refusals_carry_each_members_generation_pair(factory)
 
 
+def test_commit_all_refuses_a_recorded_member_that_must_be_new(factory: RegistryFactory) -> None:
+    kit.assert_commit_all_refuses_a_recorded_member_that_must_be_new(factory)
+
+
 def test_fenced_persist_raise_carries_the_generation_pair(factory: RegistryFactory) -> None:
     kit.assert_fenced_persist_raise_carries_the_generation_pair(factory)
 
@@ -183,3 +187,13 @@ def test_declared_restart_survival(
     factory: RegistryFactory, declared_restart: RestartDeclaration
 ) -> None:
     kit.assert_declared_restart_survival(factory, declared_restart)
+
+
+def test_these_registries_are_exempt_from_the_epoch_scenarios(factory: RegistryFactory) -> None:
+    """Neither compares the coordinator epoch a commit names: it labels each
+    store with a value that nothing advances, and has one coordinator, which no
+    other can outlive. What would let one in by accident is a declaration, so
+    this fails with it, and the three scenarios are owed from then on."""
+    registry = factory()
+    assert not getattr(registry, "compares_coordinator_epoch", False)
+    assert not hasattr(registry, "advance_epoch")

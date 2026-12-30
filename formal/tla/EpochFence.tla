@@ -1,7 +1,7 @@
 ----------------------------- MODULE EpochFence -----------------------------
 (* The coordinator-epoch fence: a sibling amendment to Fencing.tla (which it
-   EXTENDS). A design model: the package compares no coordinator epoch on a
-   commit.
+   EXTENDS). The Postgres store makes this check on a commit; the SQLite and
+   the in-memory registry make none.
 
    Fencing.tla refuses a writer whose own claim was taken back. This module
    covers a second way for a claim to end: the coordinator that gave it is

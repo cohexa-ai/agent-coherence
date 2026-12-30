@@ -295,9 +295,11 @@ def test_a_call_that_waited_for_a_preemption_is_judged_after_it(store: races.Rac
 
 class _AsksInSteps(PostgresArtifactRegistry):
     """The shipped binding, naming none of the calls its store takes whole, so
-    the coordinator checks and grants by itself."""
+    the coordinator checks and grants by itself. Its writes in steps carry no
+    coordinator epoch, so it does not say that it compares one."""
 
     one_step_operations = frozenset()
+    compares_coordinator_epoch = False
 
 
 @dataclass(frozen=True)
@@ -630,7 +632,8 @@ def test_a_commit_from_a_version_the_store_never_had_is_refused(store: races.Rac
 
     with store.owner() as conn:
         answer = conn.execute(
-            f"SELECT outcome, current_version FROM {store.roles.schema}.commit_held(%s, %s, %s, %s, %s, 'late', 1, %s)",
+            f"SELECT outcome, current_version FROM {store.roles.schema}.commit_held("
+            "%s, %s, %s, %s, %s, 'late', 1, %s, NULL, false)",
             (races.TENANT, artifact.hex, agent.hex, agent.hex, read, uuid4().hex),
         ).fetchone()
 

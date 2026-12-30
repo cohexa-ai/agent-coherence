@@ -25,9 +25,9 @@
 
    THE COORDINATOR EPOCH. A signal issued by a coordinator that has since been
    deposed must not end a write claim either, whatever version it announces
-   (EpochFence.tla models the epoch and the depose). Like that module, this half
-   is a design model: the package's pin (service._revoke_is_superseded) compares
-   versions only. No variable is added for it. A depose changes nothing that
+   (EpochFence.tla models the epoch and the depose). Unlike that module's check,
+   this half is a design model: the package's pin (service._revoke_is_superseded)
+   compares versions only. No variable is added for it. A depose changes nothing that
    this module keeps, so in every state here a signal from before a depose may
    be the next one to land: whether a signal was issued under the current
    coordinator epoch is chosen freely when it lands (issuedNow). Three limits

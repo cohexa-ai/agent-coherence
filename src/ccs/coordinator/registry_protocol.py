@@ -1464,7 +1464,9 @@ class RegistryBase(Protocol):
         all-or-nothing — every member advances to its next version or none do and
         the batch is HELD. A genuinely new atomic multi-row op, never a loop of
         :meth:`commit_cas`. Implemented on BOTH backends with identical outcomes
-        (parity)."""
+        (parity). A member whose entry says ``must_be_new`` is refused as a
+        ``version_mismatch`` once its row has recorded content, decided in the
+        same step as its version."""
         ...
 
     def create_checkpoint(
@@ -2082,7 +2084,12 @@ class HeldCommitStore(Protocol):
         :data:`INVALIDATION_MARKS` says, and the agent goes MODIFIED, having
         observed the version it wrote. Returns each agent it ended with the
         state that copy had. A refusal changes no version, state or mark. A
-        missing artifact raises ``KeyError``."""
+        missing artifact raises ``KeyError``.
+
+        A registry that declares ``compares_coordinator_epoch`` also takes the
+        keyword ``epoch_claim``, and compares it after the version: it refuses
+        with ``EpochRefused``, or with ``CasUnissuable`` for a number it never
+        gave out."""
         ...
 
 

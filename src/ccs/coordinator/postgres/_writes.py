@@ -13,9 +13,12 @@ from dataclasses import dataclass
 from typing import Any
 from uuid import UUID, uuid4
 
-from ccs.coordinator.postgres._arbitration import _stale_read_generation
-from ccs.coordinator.postgres._connection import _ConnectionMixin
+from ccs.coordinator.postgres._arbitration import _EPOCH_COMPARAND, _epoch_params, _stale_read_generation
+from ccs.coordinator.postgres._counters import _CounterMixin
 from ccs.coordinator.postgres._vocab import (
+    OUTCOME_CAS_UNISSUABLE,
+    OUTCOME_EPOCH_REQUIRED,
+    OUTCOME_EPOCH_STALE,
     OUTCOME_HANDED_OFF,
     OUTCOME_NOT_HELD,
     OUTCOME_OTHER_HOLDER,
@@ -30,8 +33,9 @@ from ccs.coordinator.registry_protocol import (
     WriteGrant,
     WriteRequest,
 )
-from ccs.core.exceptions import CasRetryable, GiverFenced, OtherHolder
+from ccs.core.exceptions import CasRetryable, CasUnissuable, EpochRefused, GiverFenced, OtherHolder
 from ccs.core.states import MESIState
+from ccs.core.types import EpochClaim
 
 _CALL_ACQUIRE_WRITE = (
     "SELECT outcome, current_version, holder, successor, version_at_transfer, ended_agents, ended_states "
@@ -39,8 +43,8 @@ _CALL_ACQUIRE_WRITE = (
 )
 _CALL_COMMIT_HELD = (
     "SELECT outcome, captured_generation, owner_gen, successor, version_at_transfer, held_state, "
-    "reclaim_trigger, reclaim_tick, ended_agents, ended_states "
-    "FROM {sch}.commit_held(%s, %s, %s, %s, %s, %s, %s, %s)"
+    "reclaim_trigger, reclaim_tick, ended_agents, ended_states, store_epoch "
+    "FROM {sch}.commit_held(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
 )
 
 # The cause of a commit refused because the artifact is at another version than
@@ -79,8 +83,9 @@ class _HeldCommitAnswer:
     reclaim_tick: int | None
     ended_agents: Sequence[str] | None
     ended_states: Sequence[str] | None
+    store_epoch: int | None
 
-    def refusal(self, request: HeldCommitRequest) -> Exception | None:
+    def refusal(self, request: HeldCommitRequest, claim: EpochClaim | None) -> Exception | None:
         """The typed refusal, or None when the commit landed."""
         if self.outcome == OUTCOME_WIN:
             return None
@@ -93,6 +98,11 @@ class _HeldCommitAnswer:
             return _stale_read_generation(request.artifact_id, request.agent_id, pair)
         if self.outcome == OUTCOME_VERSION_MISMATCH:
             return CasRetryable(request.artifact_id, _COMMIT_VERSION_MOVED)
+        if self.outcome in (OUTCOME_EPOCH_STALE, OUTCOME_EPOCH_REQUIRED):
+            named = claim.token if claim else None
+            return EpochRefused(self.outcome, named_epoch=named, store_epoch=str(self.store_epoch))
+        if self.outcome == OUTCOME_CAS_UNISSUABLE:
+            return CasUnissuable(request.artifact_id, _EPOCH_COMPARAND)
         return _unknown_outcome(self.outcome)
 
     def _not_held(self, request: HeldCommitRequest) -> Exception:
@@ -106,7 +116,7 @@ class _HeldCommitAnswer:
         ).refusal()
 
 
-class _WriteMixin(_ConnectionMixin):
+class _WriteMixin(_CounterMixin):
     """The members of ``WriteAcquireStore`` and ``HeldCommitStore``."""
 
     def acquire_write(self, request: WriteRequest) -> WriteGrant:
@@ -128,11 +138,16 @@ class _WriteMixin(_ConnectionMixin):
         (row,) = self._mutate(_CALL_ACQUIRE_WRITE, request.artifact_id, params)
         return _write_grant(request.artifact_id, row)
 
-    def commit_held(self, request: HeldCommitRequest) -> tuple[tuple[UUID, MESIState], ...]:
+    def commit_held(
+        self, request: HeldCommitRequest, *, epoch_claim: EpochClaim | None = None
+    ) -> tuple[tuple[UUID, MESIState], ...]:
         """Commit under a write grant in one call to the store, as
         :class:`~ccs.coordinator.registry_protocol.HeldCommitStore` states;
-        ``issued_at_tick`` is checked and not stored. When the answer is lost
-        it raises
+        ``issued_at_tick`` is checked and not stored. The coordinator epoch it
+        names is compared last: an old or a missing one raises
+        ``EpochRefused``, which is counted and fires the conflict callbacks as
+        a refused compare-and-swap does, and one the store cannot have given
+        out ``CasUnissuable``. When the answer is lost it raises
         :class:`~ccs.core.exceptions.CasIndeterminate`: the whole commit
         landed, or none of it."""
         _require_int("issued_at_tick", request.issued_at_tick)
@@ -145,10 +160,13 @@ class _WriteMixin(_ConnectionMixin):
             request.content_hash,
             size,
             uuid4().hex,
+            *_epoch_params(epoch_claim),
         )
         (row,) = self._mutate(_CALL_COMMIT_HELD, request.artifact_id, params)
         answer = _HeldCommitAnswer(*row)
-        refusal = answer.refusal(request)
+        refusal = answer.refusal(request, epoch_claim)
+        if isinstance(refusal, EpochRefused):
+            self._fire_conflict_callbacks([(request.artifact_id, request.agent_id, refusal.reason)])
         if refusal is not None:
             raise refusal
         return _ended_copies(answer.ended_agents, answer.ended_states)

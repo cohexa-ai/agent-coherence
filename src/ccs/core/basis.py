@@ -41,6 +41,7 @@ from .exceptions import (
     OCC_IS_SHARED_OR_INVALID_ONLY_REASON,
     OTHER_HOLDER_REASON,
     STALE_READ_GENERATION_REASON,
+    _epoch_fields,
 )
 from .substrate import SHA256_HEX_RE
 
@@ -427,13 +428,25 @@ class CommittedTarget:
     version: int
 
 
+def epochs_from_wire(epochs: object) -> tuple[str | None, str | None]:
+    """The two numbers of an ``epochs`` key, the named one and the store's. They
+    explain the refusal and decide nothing, so a value that is not text is left
+    out and never fails the answer that carries it."""
+    if not isinstance(epochs, Mapping):
+        return None, None
+    named, store = (value if isinstance(value, str) else None for value in (epochs.get("named"), epochs.get("store")))
+    return named, store
+
+
 @dataclass(frozen=True)
 class TargetRefusal:
     """Why the target's own compare-and-swap was refused while the basis held.
 
     ``reason`` is one of :data:`BASIS_TARGET_REFUSAL_REASONS`. The generation
     pair is carried both or neither; ``successor`` and ``version_at_transfer``
-    ride only a fenced giver's refusal.
+    ride only a fenced giver's refusal, and ``named_epoch`` and
+    ``store_epoch``, as one ``epochs`` key, only a refusal over the coordinator
+    epoch.
     """
 
     path: str
@@ -443,6 +456,8 @@ class TargetRefusal:
     owner_generation: int | None = None
     successor: str | None = None
     version_at_transfer: int | None = None
+    named_epoch: str | None = None
+    store_epoch: str | None = None
 
     def __post_init__(self) -> None:
         if self.reason not in BASIS_TARGET_REFUSAL_REASONS:
@@ -463,11 +478,14 @@ class TargetRefusal:
             "version_at_transfer": self.version_at_transfer,
         }
         body.update({key: value for key, value in optional.items() if value is not None})
-        return body
+        return {**body, **_epoch_fields(self)}
 
     @classmethod
     def from_wire(cls, fields: Mapping[str, Any]) -> TargetRefusal:
+        named_epoch, store_epoch = epochs_from_wire(fields.get("epochs"))
         return cls(
+            named_epoch=named_epoch,
+            store_epoch=store_epoch,
             path=fields["path"],
             reason=fields["reason"],
             current_version=_int_or_none(fields["current_version"], what="current_version"),

@@ -117,8 +117,23 @@ CREATE TABLE IF NOT EXISTS {sch}.epoch_advances (
     CHECK (reason ~ '[^[:space:]]' AND char_length(reason) <= 500)
 );"""
 
+# Every function of an earlier version that moves an artifact's version, as each
+# of those versions calls it. The ones that replace them take the coordinator
+# epoch a commit names, or have another name, so a coordinator left running
+# through the upgrade fails at its next commit instead of landing one that
+# compares nothing.
+_COMMITS_BEFORE_V5 = (
+    "decide_commit_cas(text, text, text, bigint, text, text, bigint)",
+    "commit_cas(text, text, text, bigint, text, text, bigint)",
+    "commit_cas_if_basis(text, text, text, bigint, text, text, bigint, text[], bigint[])",
+    "commit_all(text, text, text[], bigint[], text[], bigint[], text[])",
+    "commit_held(text, text, text, text, bigint, text, bigint, text)",
+    "set_artifact_and_content(text, text, text, text, bigint, text, bigint, text, text)",
+)
+
 UPGRADE_STEPS = (
     UpgradeStep(version=2, tables=("effect_records",), ddl=_EFFECT_RECORDS_V2),
     UpgradeStep(version=3, tables=("forgotten_agents",), ddl=_FORGOTTEN_AGENTS_V3),
     UpgradeStep(version=4, tables=("coordinator_epochs", "epoch_advances"), ddl=_COORDINATOR_EPOCH_V4),
+    UpgradeStep(version=5, dropped=_COMMITS_BEFORE_V5),
 )

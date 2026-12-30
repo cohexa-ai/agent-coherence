@@ -825,6 +825,21 @@ class _OneStoreFactory:
         return None
 
 
+class _IgnoresMustBeNew(ArtifactRegistry):
+    """Decides a batch by its versions alone, as a backend does that does not
+    know the mark."""
+
+    def commit_all(self, agent_id, writes, **kwargs):  # type: ignore[no-untyped-def]
+        unmarked = {artifact_id: replace(entry, must_be_new=False) for artifact_id, entry in writes.items()}
+        return super().commit_all(agent_id, unmarked, **kwargs)
+
+
+def test_a_store_that_ignores_must_be_new_fails_the_scenario_for_it() -> None:
+    """It would land a new file over what a peer's first read recorded."""
+    with pytest.raises(AssertionError, match="a member that must be new landed over recorded content"):
+        kit.assert_commit_all_refuses_a_recorded_member_that_must_be_new(_OneStoreFactory(_IgnoresMustBeNew))
+
+
 def test_pairless_cas_stub_fails_commit_cas_pair_scenario() -> None:
     """THE TEETH for the ``commit_cas`` refusal-pair scenario. A binding that
     refuses the right commit with the right reason but drops the pair MUST FAIL

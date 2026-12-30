@@ -44,6 +44,7 @@ _XPC = "tests.conformance.test_cross_process_coordinator"
 _TIER1 = "tests.conformance.test_pg_tier1"
 _LEGS = "tests.conformance.test_pg_three_leg_negative_controls"
 _EPOCH = "tests.conformance.test_pg_epoch"
+_COMPARE = "tests.conformance.test_pg_epoch_compare"
 _FAN = "tests.conformance.test_pg_fan_in"
 _PAIR = "tests.two_host.test_one_machine"
 _EFF = "tests.coordinator.test_registry_parity.TestEffectRecordContract"
@@ -560,6 +561,7 @@ MUST_PASS = frozenset(
         (_PAR, "test_fence_admits_absent_read_generation[postgres]"),
         (_PAR, "test_commit_cas_refusals_carry_the_generation_pair[postgres]"),
         (_PAR, "test_commit_all_refusals_carry_each_members_generation_pair[postgres]"),
+        (_PAR, "test_commit_all_refuses_a_recorded_member_that_must_be_new[postgres]"),
         (_PAR, "test_fenced_persist_raise_carries_the_generation_pair[postgres]"),
         (_PAR, "test_commit_refusal_pairs_come_from_the_decision_snapshot[postgres]"),
         (_PAR, "test_fenced_persist_raise_pair_comes_from_the_decision_snapshot[postgres]"),
@@ -977,7 +979,6 @@ MUST_PASS = frozenset(
         (_PAR, "test_fence_admits_absent_read_generation_beside_a_named_epoch[postgres]"),
         (_PAR, "test_local_write_without_epoch_token_is_admitted[postgres-None]"),
         (_PAR, "test_local_write_without_epoch_token_is_admitted[postgres-EpochClaim(token=None, required=False)]"),
-        (_PAR, "test_local_write_without_epoch_token_is_admitted[postgres-EpochClaim(token=None, required=True)]"),
         (_SEL, "test_a_pinned_start_after_the_upgrade_serves_a_grant_and_settles_a_key_from_before_it"),
         (_SEL, "test_a_pinned_start_serves_once_its_version_1_store_is_upgraded"),
         (_PROV, "test_the_upgrade_refuses_a_store_or_role_it_was_not_rendered_for[a-missing-table]"),
@@ -997,7 +998,7 @@ MUST_PASS = frozenset(
         (_EPOCH, "test_the_store_refuses_a_bad_reason_and_keeps_the_number[501-characters]"),
         (_EPOCH, "test_every_advance_raises_the_epoch_and_leaves_its_record"),
         (_EPOCH, "test_two_advances_at_once_give_two_numbers"),
-        (_EPOCH, "test_an_advance_is_seen_when_it_commits_and_nobody_waits_for_it"),
+        (_EPOCH, "test_an_advance_is_seen_when_it_commits_and_no_read_waits_for_it"),
         (_EPOCH, "test_a_session_carries_an_epoch_another_registry_advanced"),
         (_EPOCH, "test_a_reconnect_and_a_new_process_keep_the_epoch"),
         (_EPOCH, "test_a_store_that_lost_its_epoch_is_refused_and_a_fresh_bind_starts_it_again"),
@@ -1047,6 +1048,105 @@ MUST_PASS = frozenset(
         (_REG, "test_bind_refuses_an_older_store_naming_the_upgrade_then_binds_after_it[from-version-3]"),
         (_REG, "test_an_upgrade_keeps_the_stores_incarnation_id[from-version-3]"),
         (_REG, "test_a_commit_under_a_grant_neither_sees_nor_ends_what_another_tenant_holds"),
+        # The upgrade from version 4, and the calls of an earlier version after it.
+        (_PROV, "test_the_upgrade_keeps_every_row_and_matches_a_fresh_store[from-version-4]"),
+        (_PROV, "test_a_failure_anywhere_in_the_upgrade_leaves_the_store_as_it_was[from-version-4]"),
+        (_PROV, "test_two_concurrent_upgrades_both_end_at_the_current_version[from-version-4]"),
+        (_PROV, "test_the_upgrade_runs_for_the_owner_when_no_other_role_is_granted[from-version-4]"),
+        (_PROV, "test_the_upgrade_runs_as_the_schema_owner_and_refuses_any_other_role[from-version-4]"),
+        (_PROV, "test_the_scripts_names_resolve_in_pg_catalog_whatever_the_sessions_path[from-version-4]"),
+        (
+            _PROV,
+            "test_the_upgrade_refuses_a_default_privilege_that_widens_the_new_objects"
+            "[execute-on-functions-from-version-4]",
+        ),
+        (_PROV, "test_the_upgrade_refuses_a_store_or_role_it_was_not_rendered_for[a-missing-table-at-version-4]"),
+        (_REG, "test_bind_refuses_an_older_store_naming_the_upgrade_then_binds_after_it[from-version-4]"),
+        (_REG, "test_an_upgrade_keeps_the_stores_incarnation_id[from-version-4]"),
+        (_PROV, "test_a_second_role_commits_again_once_the_upgrade_has_run_for_it"),
+        (_PROV, "test_a_commit_as_an_earlier_version_sends_it_lands_nothing_after_the_upgrade[from-version-2]"),
+        (_PROV, "test_a_commit_as_an_earlier_version_sends_it_lands_nothing_after_the_upgrade[from-version-4]"),
+        # The coordinator epoch a commit names, compared by the store.
+        (_COMPARE, "test_a_commit_that_names_a_number_from_before_an_advance_is_refused[commit_cas]"),
+        (_COMPARE, "test_a_commit_that_names_a_number_from_before_an_advance_is_refused[commit_cas_if_basis]"),
+        (_COMPARE, "test_a_commit_that_names_a_number_from_before_an_advance_is_refused[commit_all]"),
+        (_COMPARE, "test_a_commit_that_names_a_number_from_before_an_advance_is_refused[commit_held]"),
+        (_COMPARE, "test_a_commit_that_names_none_is_refused_only_where_one_is_required[commit_cas]"),
+        (_COMPARE, "test_a_commit_that_names_none_is_refused_only_where_one_is_required[commit_cas_if_basis]"),
+        (_COMPARE, "test_a_commit_that_names_none_is_refused_only_where_one_is_required[commit_all]"),
+        (_COMPARE, "test_a_commit_that_names_none_is_refused_only_where_one_is_required[commit_held]"),
+        (_COMPARE, "test_the_store_itself_takes_a_missing_word_as_required"),
+        (_COMPARE, "test_a_number_the_store_cannot_have_given_out_is_no_old_one[commit_cas]"),
+        (_COMPARE, "test_a_number_the_store_cannot_have_given_out_is_no_old_one[commit_cas_if_basis]"),
+        (_COMPARE, "test_a_number_the_store_cannot_have_given_out_is_no_old_one[commit_all]"),
+        (_COMPARE, "test_a_number_the_store_cannot_have_given_out_is_no_old_one[commit_held]"),
+        (_COMPARE, "test_a_number_is_compared_as_a_number"),
+        (_COMPARE, "test_every_other_check_comes_before_the_epoch[old-commit_cas]"),
+        (_COMPARE, "test_every_other_check_comes_before_the_epoch[old-commit_cas_if_basis]"),
+        (_COMPARE, "test_every_other_check_comes_before_the_epoch[old-commit_all]"),
+        (_COMPARE, "test_every_other_check_comes_before_the_epoch[old-commit_held]"),
+        (_COMPARE, "test_every_other_check_comes_before_the_epoch[none-commit_cas]"),
+        (_COMPARE, "test_every_other_check_comes_before_the_epoch[none-commit_cas_if_basis]"),
+        (_COMPARE, "test_every_other_check_comes_before_the_epoch[none-commit_all]"),
+        (_COMPARE, "test_every_other_check_comes_before_the_epoch[none-commit_held]"),
+        (_COMPARE, "test_every_other_check_comes_before_the_epoch[never-given-out-commit_cas]"),
+        (_COMPARE, "test_every_other_check_comes_before_the_epoch[never-given-out-commit_cas_if_basis]"),
+        (_COMPARE, "test_every_other_check_comes_before_the_epoch[never-given-out-commit_all]"),
+        (_COMPARE, "test_every_other_check_comes_before_the_epoch[never-given-out-commit_held]"),
+        (_COMPARE, "test_a_batch_is_judged_against_one_number_after_every_members_own_checks"),
+        (_COMPARE, "test_a_tenant_without_a_number_takes_no_commit_that_names_or_needs_one[commit_cas]"),
+        (_COMPARE, "test_a_tenant_without_a_number_takes_no_commit_that_names_or_needs_one[commit_cas_if_basis]"),
+        (_COMPARE, "test_a_tenant_without_a_number_takes_no_commit_that_names_or_needs_one[commit_all]"),
+        (_COMPARE, "test_a_tenant_without_a_number_takes_no_commit_that_names_or_needs_one[commit_held]"),
+        (_COMPARE, "test_a_commit_behind_an_advance_in_flight_waits_and_is_refused[commit_cas]"),
+        (_COMPARE, "test_a_commit_behind_an_advance_in_flight_waits_and_is_refused[commit_cas_if_basis]"),
+        (_COMPARE, "test_a_commit_behind_an_advance_in_flight_waits_and_is_refused[commit_all]"),
+        (_COMPARE, "test_a_commit_behind_an_advance_in_flight_waits_and_is_refused[commit_held]"),
+        (_COMPARE, "test_an_advance_behind_a_commit_in_flight_waits_and_comes_after_it[commit_cas]"),
+        (_COMPARE, "test_an_advance_behind_a_commit_in_flight_waits_and_comes_after_it[commit_cas_if_basis]"),
+        (_COMPARE, "test_an_advance_behind_a_commit_in_flight_waits_and_comes_after_it[commit_all]"),
+        (_COMPARE, "test_an_advance_behind_a_commit_in_flight_waits_and_comes_after_it[commit_held]"),
+        (_COMPARE, "test_an_advance_of_an_upgraded_store_waits_for_a_commit_too"),
+        (_COMPARE, "test_a_commit_that_names_none_does_not_wait_for_an_advance[commit_cas]"),
+        (_COMPARE, "test_a_commit_that_names_none_does_not_wait_for_an_advance[commit_cas_if_basis]"),
+        (_COMPARE, "test_a_commit_that_names_none_does_not_wait_for_an_advance[commit_all]"),
+        (_COMPARE, "test_a_commit_that_names_none_does_not_wait_for_an_advance[commit_held]"),
+        (_COMPARE, "test_an_advance_of_another_tenant_is_not_waited_for"),
+        (_COMPARE, "test_a_store_without_the_check_lands_what_it_refuses[commit_cas]"),
+        (_COMPARE, "test_a_store_without_the_check_lands_what_it_refuses[commit_cas_if_basis]"),
+        (_COMPARE, "test_a_store_without_the_check_lands_what_it_refuses[commit_all]"),
+        (_COMPARE, "test_a_store_without_the_check_lands_what_it_refuses[commit_held]"),
+        (_COMPARE, "test_a_member_that_must_be_new_sees_the_content_another_coordinator_records"),
+        (_COMPARE, "test_first_content_is_not_recorded_over_a_batch_that_lands_it_new"),
+        (_PAR, "test_a_member_that_must_be_new_is_refused_once_it_has_recorded_content[postgres]"),
+        # The operator's command on a real store.
+        (_EPOCH, "test_the_command_advances_the_pinned_tenant_while_its_coordinator_serves"),
+        (_EPOCH, "test_the_command_advances_nothing_in_a_store_the_workspace_is_not_pinned_to"),
+        (_EPOCH, "test_a_command_held_up_by_an_open_advance_says_so_and_its_query_names_the_holder"),
+        # A restore's registration under the number its status call answered.
+        (_COMPARE, "test_a_restore_from_before_an_advance_registers_nothing"),
+        (_COMPARE, "test_the_stores_commit_refuses_a_restore_that_an_advance_overtakes"),
+        # the coordinator epoch: the kit's scenarios, and clients of a coordinator
+        (_PAR, "test_no_commit_misses_an_advance_of_the_coordinator_epoch_on_postgres"),
+        (_PAR, "test_a_commit_without_an_epoch_is_refused_where_one_is_required_on_postgres"),
+        (_PAR, "test_a_number_the_store_never_gave_out_is_refused_on_postgres"),
+        (
+            _XPC,
+            "test_clients_that_name_the_number_they_were_answered_with_on_postgres"
+            "[no_epoch_refusal_without_an_advance]",
+        ),
+        (
+            _XPC,
+            "test_clients_that_name_the_number_they_were_answered_with_on_postgres"
+            "[refused_after_an_advance_until_read_again]",
+        ),
+        (
+            _XPC,
+            "test_clients_that_name_the_number_they_were_answered_with_on_postgres"
+            "[a_batch_names_the_number_its_session_began_under]",
+        ),
+        (_XPC, "test_clients_land_every_commit_while_an_operator_advances_on_postgres"),
+        (_XPC, "test_a_denied_read_carries_what_the_next_commit_needs_on_postgres"),
     }
 )
 LIMITED_ROLE = (_ROW, "test_it_limited_role_cannot_disable_the_trigger")
@@ -1070,6 +1170,7 @@ JOB_FILES = (
     "tests/adapters/test_coherent_row.py",
     "tests/conformance/test_cross_process_coordinator.py",
     "tests/conformance/test_pg_epoch.py",
+    "tests/conformance/test_pg_epoch_compare.py",
     "tests/conformance/test_pg_fan_in.py",
     "tests/conformance/test_pg_three_leg_negative_controls.py",
     "tests/conformance/test_pg_tier1.py",

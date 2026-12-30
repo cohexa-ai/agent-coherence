@@ -23,12 +23,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from ccs.adapters.claude_code import coordinator_server, lifecycle
+from ccs.adapters.claude_code import backend_pin, coordinator_server, lifecycle
 from ccs.adapters.claude_code.lifecycle import LifecycleConfig, ensure_coordinator, stop_coordinator
 from ccs.adapters.claude_code.server_tls import TlsServerConfig
 from ccs.cli import _coherence_client as cc
 from ccs.cli import _routed_start, coherence_coordinator
-from ccs.core.exceptions import InsecureTransportRefused, RedirectRefused, TlsConfigError
+from ccs.core.exceptions import BackendBindRefused, InsecureTransportRefused, RedirectRefused, TlsConfigError
 from tests.tls_cert_helpers import CA_EXTENSIONS, OPENSSL, Issued, issue, server_extensions
 
 ROUTED = "10.0.0.5"
@@ -64,7 +64,14 @@ def workspace(tmp_path: Path) -> Iterator[Path]:
 
 
 @pytest.fixture
-def routed(monkeypatch: pytest.MonkeyPatch) -> None:
+def routed(routed_on_its_store: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The address, with SQLite in the place of a store that may serve it."""
+    monkeypatch.setattr(backend_pin, "backend_compares_epoch", lambda _kind: True)
+
+
+@pytest.fixture
+def routed_on_its_store(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The address, for a start on the store the environment selects."""
     monkeypatch.setenv("CCS_REMOTE_COORDINATOR", "1")
     for name in ("bind", "connect"):
         real = getattr(socket.socket, name)
@@ -307,6 +314,57 @@ def test_a_start_on_loopback_refuses_tls_before_it_writes_anything(workspace: Pa
 
 
 # ----------------------------------------------------------------------
+# The store behind the address
+# ----------------------------------------------------------------------
+
+
+@START_MODES
+def test_a_start_beyond_loopback_on_sqlite_is_refused_before_a_store_opens(
+    workspace: Path, certs: _Certs, spawns: _Spawns, routed_on_its_store: None,
+    capsys: pytest.CaptureFixture[str], mode: tuple[str, ...],
+) -> None:
+    assert _run(workspace, *mode, "--bind-host", ROUTED, *certs.flags) == 2
+    line = _refused_line(capsys)
+    assert "CCS_REGISTRY_URL" in line and "sqlite" in line
+    assert spawns.argv == []
+    assert not (workspace / ".coherence" / "state.db").exists()
+    recorded = coherence_coordinator._recorded_refusal(workspace, os.getpid())
+    assert (recorded is not None and recorded in line) if mode == ("--_daemonized",) else recorded is None
+
+
+def test_a_detached_start_is_refused_over_its_store_with_no_look_into_a_closed_directory(
+    workspace: Path, certs: _Certs, spawns: _Spawns, routed_on_its_store: None, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The other checks of a detached start are the worker's when this user
+    cannot search ``.coherence``; this one needs nothing from there."""
+    closed = workspace / ".coherence"
+    closed.mkdir(mode=0o600)
+    try:
+        assert _run(workspace, "--bind-host", ROUTED, *certs.flags) == 2
+        assert "CCS_REGISTRY_URL" in _refused_line(capsys)
+        assert spawns.argv == []
+    finally:
+        closed.chmod(0o700)
+
+
+def test_the_server_itself_refuses_the_store_and_leaves_nothing(
+    workspace: Path, certs: _Certs, routed_on_its_store: None
+) -> None:
+    with pytest.raises(BackendBindRefused) as refused:
+        coordinator_server.CoordinatorHTTPServer(workspace, bind_host=ROUTED, tls=certs.config)
+    assert refused.value.cause == "config"
+    assert list(workspace.iterdir()) == []
+
+
+def test_the_store_is_refused_by_the_address_and_not_by_the_transport(
+    workspace: Path, routed_on_its_store: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(coordinator_server, "assert_serve_transport_acknowledged", lambda *_args, **_kwargs: None)
+    with pytest.raises(BackendBindRefused, match="CCS_REGISTRY_URL"):
+        ensure_coordinator(workspace, config=RUN_ONCE, bind_host=ROUTED)
+
+
+# ----------------------------------------------------------------------
 # The command's own requests
 # ----------------------------------------------------------------------
 
@@ -444,7 +502,7 @@ def test_a_drain_the_client_refuses_prints_one_line(
 @pytest.fixture
 def postgres_selected(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("CCS_REGISTRY_URL", "postgresql://store.example/coherence")
-    monkeypatch.setattr(coherence_coordinator, "_precheck_start", lambda _root: None)
+    monkeypatch.setattr(coherence_coordinator, "_precheck_start", lambda *_args: None)
 
 
 def _own_client_ca(certs: _Certs, tmp_path: Path, cause: str) -> tuple[Issued, str | None]:

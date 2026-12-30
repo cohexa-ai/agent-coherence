@@ -96,7 +96,7 @@ def test_one_definer_function_judges_and_moves_a_pair() -> None:
         assert "synchronous_commit" not in ddl and "clock_timestamp" not in ddl
 
 
-_COMMIT_FUNCTIONS = ("decide_commit_cas", "commit_cas", "commit_cas_if_basis", "commit_all", "set_artifact_and_content")
+_COMMIT_FUNCTIONS = ("decide_commit_cas", "commit_cas", "commit_cas_if_basis", "commit_all", "persist_artifact")
 _STAMPED = re.compile(r"\b\w+ = now\(\)")
 _CLOCK_USE = re.compile(r"\bnow\(\)|clock_timestamp|current_timestamp|statement_timestamp|\b\w*_tick\b|\bheartbeats\b")
 

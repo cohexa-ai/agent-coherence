@@ -6,9 +6,9 @@ requests carry it back, and what a commit route answers when it is refused.
 
 A pre-read or a pre-edit that asks is answered with the number its answer rests
 on: a pre-read's comes from the same read as the row, a pre-edit's is read
-before the acquire. No other answer changes. A commit may name one, and is
-admitted whatever it names, because no registry in this package compares it.
-The refusals are therefore scripted here, at the service the routes call.
+before the acquire. No other answer changes. A commit may name one. The
+registries here do not compare it, so a commit is admitted whatever it names,
+and the refusals of one that does are scripted at the service the routes call.
 """
 
 from __future__ import annotations
@@ -151,11 +151,60 @@ def test_a_pre_read_that_reports_no_version_carries_no_number(read: Callable[...
     assert read(desk, **_ASK) == {"status": "fresh"}
 
 
-@pytest.mark.parametrize("read", [_stale, _held_with_other_bytes], ids=lambda read: read.__name__.strip("_"))
-def test_a_strict_deny_carries_no_number(read: Callable[..., dict], strict_desk: _PlanDesk) -> None:
+def _stale_with_other_bytes(desk: _PlanDesk, **ask: Any) -> dict:
+    return _stale(desk, content_hash=_bytes_hash(b"edited by hand"), **ask)
+
+
+def _stale_with_no_hash(desk: _PlanDesk, **ask: Any) -> dict:
+    return _stale(desk, content_hash=None, **ask)
+
+
+def _stale_on_a_file_with_no_recorded_content(desk: _PlanDesk, **ask: Any) -> dict:
+    """The coordinator knows the file and no content of it, so it cannot tell
+    what the bytes are. The deny's ``hash_differs`` is false here too."""
+    reader = _sid()
+    desk.read(reader, content_hash=None)
+    desk.edit(_sid())
+    return desk.read(reader, **_WIDE, **ask)
+
+
+def test_a_strict_deny_carries_the_number_of_a_version_whose_content_was_read(strict_desk: _PlanDesk) -> None:
+    reader, _writer = _stale_reader(strict_desk)
+    unasked = strict_desk.read(reader, **_WIDE)
+    answer = strict_desk.read(reader, **_WIDE, **_ASK)
+    assert _denied(answer) and _denied(unasked)
+    assert (answer.pop("coordinator_epoch"), answer["summary"]["current_version"]) == ("5", 2)
+    assert answer["summary"]["hash_differs"] is False
+    assert _stable(answer) == _stable(unasked)
+
+
+@pytest.mark.parametrize(
+    "read",
+    [_held_with_other_bytes, _stale_with_other_bytes, _stale_with_no_hash, _stale_on_a_file_with_no_recorded_content],
+    ids=lambda read: read.__name__.strip("_"),
+)
+def test_a_strict_deny_of_bytes_that_are_not_known_to_be_that_content_carries_no_number(
+    read: Callable[..., dict], strict_desk: _PlanDesk
+) -> None:
     answer = read(strict_desk, **_ASK)
     assert _denied(answer)
     assert "coordinator_epoch" not in answer
+
+
+def test_the_number_of_a_strict_deny_is_the_one_its_row_was_read_under(strict_desk: _PlanDesk) -> None:
+    """The store advances once the row was read: the answer is about that row."""
+    reader, _writer = _stale_reader(strict_desk)
+    registry = strict_desk.coordinator.registry
+    read = registry.get_agent_state
+
+    def advanced(*args: object) -> object:
+        _set_epoch(strict_desk, "6")
+        return read(*args)
+
+    registry.get_agent_state = advanced
+    answer = strict_desk.read(reader, **_WIDE, **_ASK)
+    assert _denied(answer)
+    assert answer["coordinator_epoch"] == "5"
 
 
 @_NOT_ASKED
@@ -429,7 +478,7 @@ def test_a_token_is_required_by_the_address_served_and_by_no_request(
 @pytest.mark.parametrize("bind_host", ["127.0.0.1", "192.0.2.5"])
 @pytest.mark.parametrize("fields", [{}, {"epoch_token": "4"}, {"epoch_token": "never a number"}], ids=repr)
 def test_no_commit_is_refused_over_the_number(route: str, bind_host: str, fields: dict, desk: _PlanDesk) -> None:
-    """The number is carried and not compared: a commit that names an old one,
+    """On a registry that does not compare it, a commit that names an old one,
     or none, lands, whatever address is served."""
     desk.coordinator.bind_host = bind_host
     who = _sid()
@@ -458,18 +507,27 @@ def test_a_basis_check_takes_no_token(desk: _PlanDesk) -> None:
 # --- a commit refused over it ---------------------------------------------------------
 
 _RAISED = {
-    "epoch_stale": EpochRefused("epoch_stale"),
-    "epoch_required": EpochRefused("epoch_required"),
+    "epoch_stale": EpochRefused("epoch_stale", named_epoch="5", store_epoch="7"),
+    "epoch_required": EpochRefused("epoch_required", store_epoch="7"),
     "cas_unissuable": CasUnissuable("ephemeral", "epoch"),
+}
+# What an answer says of the two numbers. A value the store never gave out is
+# not repeated.
+_NUMBERS = {
+    "epoch_stale": {"epochs": {"named": "5", "store": "7"}},
+    "epoch_required": {"epochs": {"named": None, "store": "7"}},
+    "cas_unissuable": {},
 }
 
 
 @pytest.mark.parametrize("route", [route for route in _COMMIT_ROUTES if route != "/basis/commit"])
 @pytest.mark.parametrize("reason", _RAISED)
-def test_a_raised_refusal_is_answered_by_its_reason_alone(route: str, reason: str, desk: _PlanDesk) -> None:
+def test_a_raised_refusal_is_answered_by_its_reason_and_the_two_numbers(
+    route: str, reason: str, desk: _PlanDesk
+) -> None:
     desk.read(_sid())
     _Commits(desk, _RAISED[reason])
-    assert desk.client.post(route, _commit_body(route)) == (200, {"ok": False, "reason": reason})
+    assert desk.client.post(route, _commit_body(route)) == (200, {"ok": False, "reason": reason, **_NUMBERS[reason]})
 
 
 @pytest.mark.parametrize("reason", _RAISED)
@@ -479,23 +537,27 @@ def test_a_basis_commit_answers_a_raised_refusal_as_the_targets(reason: str, des
     _Commits(desk, _RAISED[reason])
     status, answer = desk.client.post("/basis/commit", _commit_body("/basis/commit"))
     assert (status, answer) == (200, {
-        "answer": "hold", "moved": [], "target": {"path": _PATH, "reason": reason, "current_version": 1},
+        "answer": "hold", "moved": [],
+        "target": {"path": _PATH, "reason": reason, "current_version": 1, **_NUMBERS[reason]},
     })
 
 
 @pytest.mark.parametrize("reason", _REASONS)
-def test_an_answered_refusal_carries_its_reason_and_the_version(reason: str, desk: _PlanDesk) -> None:
+def test_an_answered_refusal_carries_its_reason_the_version_and_the_two_numbers(
+    reason: str, desk: _PlanDesk
+) -> None:
     desk.read(_sid())
-    detail = ConflictDetail(reason=reason, current_version=1)
+    raised = _RAISED[reason]
+    detail = ConflictDetail(reason, 1, named_epoch=raised.named_epoch, store_epoch=raised.store_epoch)
+    told = {"reason": reason, "current_version": 1, **_NUMBERS[reason]}
     _Commits(desk, detail)
     for route in ("/hooks/post-edit-cas", "/session/commit"):
-        assert desk.client.post(route, _commit_body(route)) == (
-            200, {"ok": False, "reason": reason, "current_version": 1})
+        assert desk.client.post(route, _commit_body(route)) == (200, {"ok": False, **told})
     artifact_id, _states = _rows(desk)
     _Commits(desk, MultiCommitConflict(per_artifact={artifact_id: detail}))
     assert desk.client.post("/session/commit_all", _commit_body("/session/commit_all")) == (200, {
         "ok": False, "reason": "conflict",
-        "per_artifact": {_PATH: {"reason": reason, "current_version": 1}},
+        "per_artifact": {_PATH: told},
     })
 
 
@@ -507,7 +569,7 @@ def test_a_refused_post_edit_leaves_the_grant_it_came_under(reason: str, desk: _
     before = _rows(desk)
     assert MESIState.EXCLUSIVE in before[1].values()
     refused = desk.post("/hooks/post-edit", writer, success=True, content_hash=_bytes_hash(b"new"))
-    assert refused == {"ok": False, "reason": reason}
+    assert refused == {"ok": False, "reason": reason, **_NUMBERS[reason]}
     assert _rows(desk) == before
 
 
@@ -522,7 +584,7 @@ def test_a_refused_post_edit_leaves_the_preemption_notice(reason: str, desk: _Pl
     commits = _Commits(desk, _RAISED[reason])
     before = _rows(desk)
     refused = desk.post("/hooks/post-edit", writer, success=True, content_hash=_bytes_hash(b"new"))
-    assert refused == {"ok": False, "reason": reason}
+    assert refused == {"ok": False, "reason": reason, **_NUMBERS[reason]}
     assert _rows(desk) == before
     assert len(commits.claims) == 1
 

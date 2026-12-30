@@ -61,7 +61,7 @@ import warnings
 import weakref
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, replace
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Literal, NamedTuple, TypeVar
 
 from ccs.adapters._epoch_tokens import EpochTokens, answered_epoch, epoch_field, lowest_epoch
@@ -76,6 +76,13 @@ from ccs.adapters.claude_code.lifecycle import (
     LifecycleConfig,
     connect_or_spawn,
     running_coordinator_port,
+)
+from ccs.adapters.claude_code.new_files_wire import (
+    FILE_IS_NEW,
+    FILE_IS_RECORDED,
+    FILE_IS_UNTRACKED,
+    MUST_BE_NEW_FIELD,
+    NEW_FILES_KEY,
 )
 from ccs.adapters.claude_code.policy import PolicyMatchContext, TrackedArtifactPolicy
 from ccs.adapters.claude_code.regular_file import NotRegularFile
@@ -125,6 +132,7 @@ from ccs.core.basis import (
     CommittedTarget,
     EffectBasisMember,
     TargetRefusal,
+    epochs_from_wire,
 )
 from ccs.core.disk_spelling import native_spelling
 from ccs.core.effect_wire import (
@@ -147,12 +155,18 @@ from ccs.core.exceptions import (
     HANDOFF_NOT_GIVER_REASON,
     HANDOFF_NOT_LIVE_REASON,
     HANDOFF_NOT_SUCCESSOR_REASON,
+    NEW_FILE_ON_DISK_REASON,
+    NEW_FILE_RECORDED_REASON,
+    NEW_FILE_UNCHECKED_REASON,
+    NEW_FILE_UNTRACKED_REASON,
     OCC_CALLER_TRANSIENT_REASON,
     OCC_IS_SHARED_OR_INVALID_ONLY_REASON,
     OTHER_HOLDER_REASON,
     SPLIT_PAIR_REASON,
     STALE_READ_GENERATION_REASON,
     UNAVAILABLE_REASON,
+    VERSION_MISMATCH_REASON,
+    VIEW_WEDGED_REASON,
     WORKSPACE_STATE_KIND,
     BackendBindRefused,
     BasisCheckAbsent,
@@ -163,6 +177,7 @@ from ccs.core.exceptions import (
     CoherenceDegradedWarning,
     CoherenceDirRefused,
     CoherenceError,
+    CommitEpochRefused,
     CommitLanding,
     CommitPreempted,
     CommitUnconfirmed,
@@ -241,10 +256,11 @@ class _ReadResult(NamedTuple):
     #: was read from, or ``None`` when it reported ``null`` (the coordinator
     #: records no content for the file) or none at all.
     registration: str | None = None
-    #: The answer registered this read as the view of the attempt that sent it.
-    registered: bool = False
     #: The coordinator epoch the answer carried, asked for over https only.
     epoch: str | None = None
+    #: ``epoch``, or its absence, is that of ``version`` with ``data`` as its
+    #: content (:meth:`CoherentVolume._epoch_stands`).
+    epoch_stands: bool = False
     #: The file the read opened, as the volume keys what it keeps per path. The
     #: path the caller gave can name another file by the time the answer is in.
     key: str = ""
@@ -475,9 +491,27 @@ _PUBLISH_EPOCH_HELD_REASON = (
     "atomic publish held: a member of this write-set was read under an old "
     "coordinator epoch, or this volume holds no epoch for the version the batch "
     "names, so the batch was NOT published (all-or-nothing — no file was "
-    "written). reacquire() every member and rebuild the publish from what that "
-    "returns."
+    "written). reacquire() every member that is on disk and rebuild the publish "
+    "from what that returns. Name version 0 for a file that must not exist yet. "
+    "A file the coordinator does not track brings no epoch: have it tracked and "
+    "then read it again, or leave it out."
 )
+
+#: The same hold when the member was expected to be new and somebody else was
+#: quicker. There may be no file here to reacquire.
+_PUBLISH_NOT_NEW_HELD_REASON = (
+    "atomic publish held: a file this batch expected to be new is being written, "
+    "or has been recorded, by another agent, so the batch was NOT published "
+    "(all-or-nothing — no file was written). Look for the file: if it is there, "
+    "read it and name the version that read returns; if it is not, publish again."
+)
+
+#: What the coordinator says of a file a batch expects to be new, as the reason
+#: the batch is refused for. ``new`` is the one word that lets it go on.
+_NOT_NEW_REASONS: dict[str, str] = {
+    FILE_IS_RECORDED: NEW_FILE_RECORDED_REASON,
+    FILE_IS_UNTRACKED: NEW_FILE_UNTRACKED_REASON,
+}
 
 # The committer's own branch of every compare-and-swap commit's
 # CommitUnconfirmed (#670), the rule the MCP swg_write_cas next step gives. A
@@ -2939,6 +2973,7 @@ class CoherentVolume:
                 raise StaleView(self._deny_reason(resp))
             if self._read_registered(resp):
                 self._read_incarnations[key] = reader
+            if self._epoch_stands(resp):
                 self._epochs.note_read(key, self._pre_read_version(resp), answered_epoch(resp))
             else:
                 # The caller has the bytes, as in _note_callers_read.
@@ -4130,7 +4165,7 @@ class CoherentVolume:
             self._last_observed_hash[self._key_of(rel)] = self._sha256_bytes(current_bytes)
             self._note_callers_read(result)
             # The number of this read, whatever make_content reads on its own.
-            epoch = result.epoch if result.registered else None
+            epoch = result.epoch if result.epoch_stands else None
             data = bytes(make_content(current_bytes))
             new_hash = self._sha256_bytes(data)
 
@@ -4986,6 +5021,15 @@ class CoherentVolume:
         state ever observable. Returns ``{path: new_version}`` for every member on
         success.
 
+        **A file that must not exist yet** is named at version 0. The batch then
+        lands only if there is no such file here, the coordinator tracks the path,
+        and it has no content recorded for it when the batch is committed. At
+        version 1, which a file read once has as well, the batch cannot tell the
+        two apart, and a coordinator that requires a coordinator epoch refuses it.
+        A read of a file the coordinator does not track answers 0 too: a batch of
+        one with such a file on disk is committed as before, and a larger one is
+        refused.
+
         Outcomes:
           - every member at its ``expected_version`` → the batch COMMITS at the
             coordinator as one unit, then every file is materialized to disk; new
@@ -4993,6 +5037,9 @@ class CoherentVolume:
           - a member is already behind at capture →
             :class:`~ccs.core.exceptions.CasVersionConflict` (the caller's view
             was stale before the publish began); NOTHING committed, NO file written.
+          - a member named at version 0 is on disk here, is recorded or is not
+            tracked → ``CasVersionConflict`` too, whose ``reason`` and message
+            say which and what to do; NOTHING committed, NO file written.
           - a peer commits a member in the capture→commit window →
             :class:`~ccs.core.exceptions.StaleView` (HELD; recover via
             :meth:`reacquire` + re-decide + retry); NOTHING committed, NO file written.
@@ -5068,6 +5115,8 @@ class CoherentVolume:
         single CAS's — a lost race there is HELD (``StaleView``), never a silent
         torn commit. A multi-member set requires UTF-8 text content (the session
         commit wire is text); a single-member publish accepts arbitrary bytes.
+        One member named at version 0 that is not on disk goes the way of a
+        larger set, here and below: the coordinator has to say that it is new.
 
         **Single-host, cooperative** (like the rest of the volume): recovery from
         a HELD publish is ``reacquire`` + re-read + retry; the caller must write
@@ -5083,22 +5132,35 @@ class CoherentVolume:
         """
         entries = self._normalize_publish_writes(writes)
         with self._single_op_guard():
-            if len(entries) == 1:
-                abs_path, rel, expected_version, disk_bytes = entries[0]
-                self._write_cas_at_impl(rel, expected_version, disk_bytes)
-                # The single-shot CAS committed against expected_version, so the
-                # member's new version is expected_version + 1.
-                return {rel: expected_version + 1}
+            if len(entries) == 1 and not self._makes_a_file(entries[0]):
+                return self._publish_one(entries[0])
             return self._atomic_publish_session_impl(entries)
+
+    def _publish_one(self, entry: tuple[Path, str, int, bytes]) -> dict[str, int]:
+        """Publish a file that is on disk by a single compare-and-swap. At
+        version 0 it lands only if the coordinator does not track it, which is
+        what a read of such a file answers. One it knows was expected to be new."""
+        _abs, rel, expected_version, disk_bytes = entry
+        try:
+            self._write_cas_at_impl(rel, expected_version, disk_bytes)
+        except (CasVersionConflict, ViewWedged) as refused:
+            if expected_version != 0 or refused.reason not in (VERSION_MISMATCH_REASON, VIEW_WEDGED_REASON):
+                raise
+            current = getattr(refused, "current_version", -1)
+            raise CasVersionConflict(rel, 0, current, reason=NEW_FILE_ON_DISK_REASON) from refused
+        # The single-shot CAS committed against expected_version, so the
+        # member's new version is expected_version + 1.
+        return {rel: expected_version + 1}
 
     def _normalize_publish_writes(
         self,
         writes: Sequence[tuple[str | os.PathLike[str], int, bytes | bytearray | str]],
     ) -> list[tuple[Path, str, int, bytes]]:
         """Validate + resolve the write-set to ``[(abs_path, rel, expected_version,
-        disk_bytes), ...]``. Rejects an empty set, a bad content type, or a
+        disk_bytes), ...]``. Rejects an empty set, a bad content type, a
         DUPLICATE path — a duplicate would silently collapse a member out of an
-        all-or-nothing batch, so it fails loud before any coordinator I/O."""
+        all-or-nothing batch — or a file inside another member, so each fails
+        loud before any coordinator I/O."""
         if not writes:
             raise ValueError("atomic_publish requires a non-empty write-set")
         resolved: list[tuple[Path, str, int, bytes]] = []
@@ -5119,7 +5181,62 @@ class CoherentVolume:
                 raise ValueError(f"atomic_publish write-set has a duplicate path: {rel}")
             seen.add(key)
             resolved.append((abs_path, rel, int(expected_version), disk_bytes))
+        for key in seen:
+            if any(str(folder) in seen for folder in PurePosixPath(key).parents):
+                raise ValueError(f"atomic_publish cannot make {key}: the write-set makes a file of a folder above it")
         return resolved
+
+    @staticmethod
+    def _makes_a_file(entry: tuple[Path, str, int, bytes]) -> bool:
+        """Is this member named at version 0, with no file at its path? A place
+        that cannot be looked at raises: it is not known to be free."""
+        abs_path, _rel, expected_version, _bytes = entry
+        if expected_version != 0:
+            return False
+        try:
+            abs_path.lstat()
+        except FileNotFoundError:
+            return True
+        return False
+
+    def _refuse_new_files_on_disk(self, entries: list[tuple[Path, str, int, bytes]]) -> None:
+        """Refuse a batch that expects a file to be new which is on disk here,
+        before anything is sent. The coordinator may not know of the file: its
+        store may have been put back from before it was made."""
+        for entry in entries:
+            _abs, rel, expected_version, _b = entry
+            if expected_version == 0 and not self._makes_a_file(entry):
+                raise CasVersionConflict(rel, 0, -1, reason=NEW_FILE_ON_DISK_REASON)
+
+    @staticmethod
+    def _refuse_stale_or_not_new(entries: list[tuple[Path, str, int, bytes]], begin: dict) -> None:
+        """Hold the whole batch to what the session it opened found: every member
+        still at the version the caller names, and every file expected to be new
+        said to be new. Nothing is committed, no file is written."""
+        cut = begin.get("cut") or {}
+        said = begin.get(NEW_FILES_KEY)
+        for _abs, rel, expected_version, _b in entries:
+            pinned = cut.get(rel)
+            current = pinned if isinstance(pinned, int) else -1
+            if expected_version != 0:
+                if pinned != expected_version:
+                    raise CasVersionConflict(rel, expected_version, current)
+                continue
+            state = said.get(rel) if isinstance(said, dict) else None
+            if state != FILE_IS_NEW:
+                reason = _NOT_NEW_REASONS.get(state) if isinstance(state, str) else None
+                raise CasVersionConflict(rel, 0, current, reason=reason or NEW_FILE_UNCHECKED_REASON)
+
+    def _batch_epoch(self, entries: list[tuple[Path, str, int, bytes]], begin: dict) -> str | None:
+        """The coordinator epoch a batch names: the lowest of its members'. A
+        member that was read brings its read's, and never the session's, which
+        is newer than the read. A file expected to be new was never read, and
+        what is known of it is what the session found, so it brings that one."""
+        opened = answered_epoch(begin) if self._names_epochs else None
+        return lowest_epoch(
+            opened if expected == 0 else self._epochs.for_version(self._key_of(rel), expected)
+            for _abs, rel, expected, _b in entries
+        )
 
     def _atomic_publish_session_impl(
         self, entries: list[tuple[Path, str, int, bytes]]
@@ -5146,22 +5263,32 @@ class CoherentVolume:
         # fails with zero coordinator I/O rather than mid-session.
         try:
             wire = [
-                {"path": rel, "content": disk_bytes.decode("utf-8")}
-                for _abs, rel, _ev, disk_bytes in entries
+                {
+                    "path": rel,
+                    "content": disk_bytes.decode("utf-8"),
+                    **({MUST_BE_NEW_FIELD: True} if expected == 0 else {}),
+                }
+                for _abs, rel, expected, disk_bytes in entries
             ]
         except UnicodeDecodeError as exc:
             raise ValueError(
-                "atomic_publish of a multi-file set requires UTF-8 text content "
+                "atomic_publish of several files, or of a new one, requires UTF-8 text content "
                 "(the snapshot-session commit wire is text); a non-UTF-8 member "
                 f"cannot be batch-published ({exc})."
             ) from None
 
+        self._refuse_new_files_on_disk(entries)
+        new_files = [rel for _abs, rel, expected, _b in entries if expected == 0]
         # Re-mint first: pin the cut under a fresh, non-INVALID identity — never
         # reacquire()-then-trust (KTD-LU split-comparand hole).
         self._remint()
         begin = self._post(
             "/session/begin",
-            {"session_id": self._session_id, "read_set": [rel for _a, rel, _e, _b in entries]},
+            {
+                "session_id": self._session_id,
+                "read_set": [rel for _a, rel, _e, _b in entries],
+                **({MUST_BE_NEW_FIELD: new_files} if new_files else {}),
+            },
         )
         if begin is None:
             raise CommitUnconfirmed(
@@ -5172,27 +5299,21 @@ class CoherentVolume:
             self._fail_closed_or_degrade(
                 "coordinator watchdog timeout opening the publish session"
             )
+            # Degrade mode has warned. This answer names no session and no
+            # version, so nothing in it says that a member moved or is not new.
+            raise CommitUnconfirmed(
+                "atomic_publish could not open a snapshot session (the coordinator "
+                "did not answer in time); nothing was published. retry."
+            )
         if not begin.get("ok"):
             raise CoherenceError(
                 f"atomic_publish could not pin the write-set: {self._deny_reason(begin)}"
             )
-        cut = begin.get("cut") or {}
-        # Fractured-read-safe staleness gate: every member's pinned version must
-        # still equal the caller's expected_version. A mismatch means a peer moved
-        # that member before the session opened → the caller's view is stale; hold
-        # the WHOLE publish (nothing committed, no file written).
-        for _abs, rel, expected_version, _b in entries:
-            pinned = cut.get(rel)
-            if pinned != expected_version:
-                raise CasVersionConflict(
-                    rel, expected_version, pinned if isinstance(pinned, int) else -1
-                )
-
-        # Not the number the session's answer carries: that one is newer than the
-        # reads this batch was built on.
-        epoch = lowest_epoch(
-            self._epochs.for_version(self._key_of(rel), expected) for _abs, rel, expected, _b in entries
-        )
+        # Fractured-read-safe staleness gate: a member whose pinned version is not
+        # the caller's was moved by a peer before the session opened, so the
+        # caller's view is stale and the WHOLE publish is held.
+        self._refuse_stale_or_not_new(entries, begin)
+        epoch = self._batch_epoch(entries, begin)
         try:
             commit = self._post(
                 "/session/commit_all",
@@ -5327,7 +5448,8 @@ class CoherentVolume:
             written[rel] = (
                 resolved_version
                 if isinstance(resolved_version, int)
-                else expected_version + 1
+                # A new file was registered at version 1 before it was committed.
+                else max(expected_version, 1) + 1
             )
             self._record_own_commit(rel, self._sha256_bytes(disk_bytes), written[rel], epoch)
             landed.append(rel)
@@ -5349,9 +5471,12 @@ class CoherentVolume:
         # CAS carries. The HOLD's own ``reason`` stays the batch-level
         # constant, so this rides alongside it.
         member_reason = self._member_reason(detail)
-        held = StaleView(
-            _PUBLISH_EPOCH_HELD_REASON if member_reason in EPOCH_REFUSAL_REASONS else _PUBLISH_HELD_REASON
-        )
+        text = _PUBLISH_HELD_REASON
+        if member_reason in EPOCH_REFUSAL_REASONS:
+            text = _PUBLISH_EPOCH_HELD_REASON
+        elif expected_by_rel.get(rel) == 0:
+            text = _PUBLISH_NOT_NEW_HELD_REASON
+        held = StaleView(text)
         held.expected_version = expected_by_rel.get(rel)
         held.member_reason = member_reason
         if isinstance(detail, dict):
@@ -5713,6 +5838,19 @@ class CoherentVolume:
         if isinstance(hook_output, dict) and hook_output.get("permissionDecision") == "deny":
             return False
         return resp.get("status") in ("fresh", "stale")
+
+    @classmethod
+    def _epoch_stands(cls, resp: object) -> bool:
+        """Is the number this pre-read was answered with, or its absence, that
+        of the bytes the caller now holds? An admitted read's is. A strict
+        deny's is only where it says that the bytes are the content of the
+        version it names. Bytes it says differ, or says nothing of, may be from
+        before that version, and a commit at it would land over what they lack."""
+        if cls._read_registered(resp):
+            return True
+        summary = resp.get("summary") if isinstance(resp, dict) else None
+        same = isinstance(summary, dict) and summary.get("hash_differs") is False
+        return same and answered_epoch(resp) is not None
 
     @staticmethod
     def _relayed_reason(resp: dict) -> str:
@@ -6194,11 +6332,10 @@ class CoherentVolume:
     def _note_callers_read(self, result: _ReadResult) -> None:
         """Keep the coordinator epoch of a read whose bytes the caller is given
         now. Never for a read this volume sends for itself: a comparand read of
-        :meth:`write_cas_at`, or a verification. A read the coordinator refused
-        to register says nothing about the bytes, and on a strict path it can
-        go on refusing for good, so what an earlier read left must not outlive
-        it."""
-        if result.registered:
+        :meth:`write_cas_at`, or a verification. A refused read that does not
+        say whose content the bytes are takes away what an earlier read left:
+        the coordinator can go on refusing for good, and the bytes are new."""
+        if result.epoch_stands:
             self._epochs.note_read(result.key, result.version, result.epoch)
         else:
             self._epochs.forget(result.key)
@@ -6432,8 +6569,8 @@ class CoherentVolume:
         owner_generation: int | None = None
         registration_reported = False
         registration: str | None = None
-        registered = False
         epoch: str | None = None
+        epoch_stands = False
         # This read's answer replaces both: its handoff key and whether it was
         # a strict deny. An unanswered or failed read leaves neither set.
         self._read_handoffs.pop(key, None)
@@ -6502,10 +6639,10 @@ class CoherentVolume:
                 # registers its incarnation too, so after a win this names the
                 # winning incarnation. A verification read asked the
                 # coordinator not to register one, so it records nothing.
-                registered = observe and self._read_registered(resp)
-                epoch = answered_epoch(resp)
-                if registered:
+                if observe and self._read_registered(resp):
                     self._read_incarnations[key] = reader
+                epoch = answered_epoch(resp)
+                epoch_stands = observe and self._epoch_stands(resp)
                 if want_registration and "registration" in resp:
                     registration = _wire_str(resp, "registration") or None
                     # Only a ``null`` says "no content recorded". Any other
@@ -6514,7 +6651,7 @@ class CoherentVolume:
         result = _ReadResult(
             data, version, stale_denied, owner_generation, stale_status, content_differs,
             registration_reported=registration_reported, registration=registration,
-            registered=registered, epoch=epoch, key=key,
+            epoch=epoch, epoch_stands=epoch_stands, key=key,
         )
         self._last_read_split = result.split_pair
         # SB-23: the OCC read path also advances the foreign-edit baseline — but
@@ -6725,6 +6862,9 @@ class CoherentVolume:
             # already hit disk un-versioned, so it is a distinct terminal that
             # needs reconcile, not a bare retry.
             if phase == "post-edit":
+                if _is_epoch_refusal(resp):
+                    named, store = epochs_from_wire(resp.get("epochs"))
+                    raise CommitEpochRefused(resp["reason"], named_epoch=named, store_epoch=store)
                 raise CommitPreempted(self._deny_reason(resp), **self._refusal_generations(resp))
             # The giver of a live handoff (#185). Matched on the typed top-level
             # reason, never on the deny prose beside it (which _deny_reason

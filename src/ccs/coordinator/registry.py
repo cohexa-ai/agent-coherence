@@ -1247,7 +1247,8 @@ class ArtifactRegistry:
                 if entry.expected_version > current:
                     # Corruption aborts the whole batch (all-or-nothing); non-retryable.
                     return CasCorruption(current_version=current)
-                if entry.expected_version < current:
+                recorded = current > 1 or bool(record.artifact.content_hash)
+                if entry.expected_version < current or (entry.must_be_new and recorded):
                     conflicts[art_id] = refusal_with_generation_pair("version_mismatch", current, generation_pair)
                     continue
                 other_holder = any(

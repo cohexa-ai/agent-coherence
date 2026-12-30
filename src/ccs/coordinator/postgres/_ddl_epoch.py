@@ -6,12 +6,18 @@ tenant, which only rises, the record of each advance, and the three functions
 that start, read and advance it.
 
 It is not an artifact's owner generation, which other families call an epoch
-too: this number is the tenant's, no artifact call reads or moves it, and an
-advance moves nothing else."""
+too: this number is the tenant's. A commit that names it, or needs it, compares
+it (:func:`._vocab._epoch_check`), no artifact call moves it, and an advance
+moves nothing else."""
 
 from __future__ import annotations
 
-from ccs.coordinator.postgres._vocab import EPOCH_REASON_MAX_CHARS, _format_functions, _format_tables
+from ccs.coordinator.postgres._vocab import (
+    _EPOCH_LOCK_KEY_SQL,
+    EPOCH_REASON_MAX_CHARS,
+    _format_functions,
+    _format_tables,
+)
 
 _EPOCH_TABLES_DDL = """\
 -- The coordinator epoch: one number per tenant, which only rises. A
@@ -94,10 +100,13 @@ $ccs$;
 -- number is one above the last or the store's clock, whichever is higher. So it
 -- always rises, two advances never return one number, and the first advance of
 -- a store restored from a dump is above every number given out since that
--- dump, on the condition start_epoch names. The row is held to the end of the
--- transaction, so of two advances the second waits and, once the first has
--- committed, works from its number and reads the clock again. It takes no
--- other lock and changes nothing else. It commits with synchronous_commit on,
+-- dump, on the condition start_epoch names. First it takes the tenant's epoch
+-- lock alone, to the end of the transaction. So it waits for every commit that
+-- has compared the number and is still open, and such a commit that comes after
+-- waits and then compares the new one: no commit lands after an advance it did
+-- not see. Of two advances the second waits and, once the first has committed,
+-- works from its number and reads the clock again. It takes no lock but that
+-- and the row, and changes nothing else. It commits with synchronous_commit on,
 -- whatever the session asks for. The login is session_user: in here
 -- current_user is the owner.
 CREATE FUNCTION {sch}.advance_epoch(
@@ -114,6 +123,7 @@ DECLARE
     v_epoch bigint;
 BEGIN
     PERFORM set_config('synchronous_commit', 'on', true);
+    PERFORM pg_advisory_xact_lock({epoch_lock_key});
     UPDATE coordinator_epochs e SET epoch = greatest(e.epoch + 1, {store_clock})
         WHERE e.tenant_id = p_tenant_id
         RETURNING e.epoch INTO v_epoch;
@@ -135,4 +145,4 @@ def render_epoch_tables(sch: str) -> str:
 
 def render_epoch_functions(sch: str) -> str:
     """The calls that start, read and advance a tenant's number."""
-    return _format_functions(_EPOCH_FUNCTIONS_DDL, sch)
+    return _format_functions(_EPOCH_FUNCTIONS_DDL, sch, epoch_lock_key=_EPOCH_LOCK_KEY_SQL.format(sch=sch))

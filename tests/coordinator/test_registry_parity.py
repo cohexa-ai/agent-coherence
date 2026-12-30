@@ -231,7 +231,14 @@ from ccs.core.exceptions import (
     OtherHolder,
 )
 from ccs.core.states import MESIState, TransientState
-from ccs.core.types import Artifact, EffectBeginRefused, EpochClaim
+from ccs.core.types import (
+    Artifact,
+    CommitAllEntry,
+    EffectBeginRefused,
+    EpochClaim,
+    MultiCommitConflict,
+    MultiCommitResult,
+)
 from ccs.testing.backend_conformance import kit
 from tests import test_effect_records as _effect_records
 from tests.coordinator import test_commit_landing_service as _commit_landing
@@ -528,7 +535,7 @@ class _PostgresArm:
     _handles: list[Any] = field(default_factory=list)
 
     @property
-    def _open(self) -> Callable[[], Any]:
+    def open_registry(self) -> Callable[[], Any]:
         """What opens one registry on the store, in this process or another."""
         from ccs.coordinator.postgres.registry import PostgresArtifactRegistry, PostgresRegistryConfig  # noqa: PLC0415
 
@@ -540,7 +547,7 @@ class _PostgresArm:
         return partial(PostgresArtifactRegistry, config)
 
     def __call__(self) -> Any:
-        handle = self._open()
+        handle = self.open_registry()
         self._handles.append(handle)
         return handle
 
@@ -565,7 +572,7 @@ class _PostgresArm:
     def store_clock_arm(self) -> kit.StoreClockArm:
         """What lets another process open this store, and a heartbeat be moved
         back in it as its owner."""
-        return kit.StoreClockArm(self._open, self._set_heartbeat_back)
+        return kit.StoreClockArm(self.open_registry, self._set_heartbeat_back)
 
     def _set_heartbeat_back(self, agent_id: UUID, seconds: int) -> None:
         self.store.run(
@@ -697,7 +704,7 @@ def test_fence_admits_absent_read_generation(registry_factory: Any) -> None:
 
 class _ThroughTheService:
     """A registry whose compare-and-swap goes through the service, as a commit
-    that names coordinator epoch ``5`` where one is required."""
+    that names the registry's own coordinator epoch where one is required."""
 
     def __init__(self, registry: Any) -> None:
         self._registry = registry
@@ -709,7 +716,7 @@ class _ThroughTheService:
     def commit_cas(self, artifact_id: UUID, agent_id: UUID, *, tick: int, **commit: Any) -> Any:
         return self._service.commit_cas(
             artifact_id=artifact_id, agent_id=agent_id, issued_at_tick=tick,
-            epoch_claim=EpochClaim("5", required=True), **commit,
+            epoch_claim=EpochClaim(self._registry.coordinator_epoch, required=True), **commit,
         )
 
 
@@ -719,9 +726,10 @@ def test_fence_admits_absent_read_generation_beside_a_named_epoch(registry_facto
     kit.assert_fence_admits_absent_read_generation(lambda: _ThroughTheService(registry_factory()))
 
 
-@pytest.mark.parametrize("claim", [None, EpochClaim(), EpochClaim(None, required=True)], ids=str)
+@pytest.mark.parametrize("claim", [None, EpochClaim()], ids=str)
 def test_local_write_without_epoch_token_is_admitted(registry: Any, claim: EpochClaim | None) -> None:
-    """Under a grant and by compare-and-swap."""
+    """Under a grant and by compare-and-swap, on a registry that compares the
+    number too: none is required of a client on the coordinator's machine."""
     service, writer = CoordinatorService(registry), uuid4()
     granted, swapped = (service.register_artifact(name=f"{uuid4().hex}.md", content="one").id for _ in range(2))
     service.write(agent_id=writer, artifact_id=granted)
@@ -733,12 +741,40 @@ def test_local_write_without_epoch_token_is_admitted(registry: Any, claim: Epoch
     assert [registry.get_artifact(artifact_id).version for artifact_id in (granted, swapped)] == [2, 2]
 
 
+def test_a_member_that_must_be_new_is_refused_once_it_has_recorded_content(registry: Any) -> None:
+    """A path is registered at version 1 without content, and a first read
+    records its content at the same version, so the version alone cannot tell
+    a new file from one that is recorded."""
+    agent = uuid4()
+    (fresh, _), (read, reader), (written, _) = (_with_no_content(registry, name) for name in ("a.md", "b.md", "c.md"))
+    assert _record_first(registry, read, reader) == (True, "h-read")
+    assert isinstance(registry.commit_all(agent, {written: CommitAllEntry(1, "2" * 64)}), MultiCommitResult)
+    before = [registry.get_artifact(artifact) for artifact in (fresh, read, written)]
+
+    versions = {fresh: 1, read: 1, written: 2}
+    entries = {key: CommitAllEntry(version, "3" * 64, must_be_new=True) for key, version in versions.items()}
+    refused = registry.commit_all(agent, entries)
+    assert isinstance(refused, MultiCommitConflict)
+    assert {key: (one.reason, one.current_version) for key, one in refused.per_artifact.items()} == {
+        read: ("version_mismatch", 1), written: ("version_mismatch", 2),
+    }
+    assert [registry.get_artifact(artifact) for artifact in (fresh, read, written)] == before
+    assert registry.conflict_outcome_totals()[(read, agent, "version_mismatch")] == 1
+
+    landed = registry.commit_all(agent, {fresh: entries[fresh], read: CommitAllEntry(1, "4" * 64)})
+    assert isinstance(landed, MultiCommitResult) and landed.versions == {fresh: 2, read: 2}
+
+
 def test_commit_cas_refusals_carry_the_generation_pair(registry_factory: Any) -> None:
     kit.assert_commit_cas_refusals_carry_the_generation_pair(registry_factory)
 
 
 def test_commit_all_refusals_carry_each_members_generation_pair(registry_factory: Any) -> None:
     kit.assert_commit_all_refusals_carry_each_members_generation_pair(registry_factory)
+
+
+def test_commit_all_refuses_a_recorded_member_that_must_be_new(registry_factory: Any) -> None:
+    kit.assert_commit_all_refuses_a_recorded_member_that_must_be_new(registry_factory)
 
 
 def test_fenced_persist_raise_carries_the_generation_pair(registry_factory: Any) -> None:
@@ -764,6 +800,25 @@ def test_no_callers_clock_decides_who_is_alive_on_postgres() -> None:
     backend that has one."""
     with _postgres_arm() as factory:
         kit.assert_liveness_is_backend_sourced(factory, factory.store_clock_arm())
+
+
+@pytest.mark.real_substrate
+def test_no_commit_misses_an_advance_of_the_coordinator_epoch_on_postgres() -> None:
+    """Of the registries here, the Postgres one alone compares the number."""
+    with _postgres_arm() as factory:
+        kit.assert_epoch_stale_rejected_inside_step(factory, factory.open_registry)
+
+
+@pytest.mark.real_substrate
+def test_a_commit_without_an_epoch_is_refused_where_one_is_required_on_postgres() -> None:
+    with _postgres_arm() as factory:
+        kit.assert_absent_epoch_rejected_on_routed_write(factory)
+
+
+@pytest.mark.real_substrate
+def test_a_number_the_store_never_gave_out_is_refused_on_postgres() -> None:
+    with _postgres_arm() as factory:
+        kit.assert_unissuable_comparand_is_rejected(factory)
 
 
 def test_every_kit_scenario_runs_here() -> None:

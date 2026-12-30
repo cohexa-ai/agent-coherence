@@ -21,7 +21,7 @@ Two clients coordinate **one** centralized coordinator over the network.
   the coordinator (e.g. a FUSE layer or kernel watcher) is out of scope
   (cooperative trust, not kernel enforcement).
 - **Not cross-host fencing, partition tolerance, or durability/HA.** Durability
-  beyond SQLite's `synchronous=NORMAL` is a separate decision; partition behavior
+  is that of the one Postgres that keeps the coordinator's state; partition behavior
   is undefined.
 - **One shared bearer secret, sent over https.** The coordinator proves itself
   with a certificate; a client proves itself with the secret alone, so everyone
@@ -67,6 +67,12 @@ The genuine non-loopback bind (and `verify_host`'s validated-bind branch) runs
 key you give it, and a client sends its bearer over nothing else. Host 1 below has
 the private-range address 10.0.0.1.
 
+**Host 1 — the store.** A coordinator beyond loopback keeps its state in Postgres, and
+refuses to start on the default SQLite store. Install the driver
+(`pip install "agent-coherence[coherent-row]"`) and
+[provision a store](../../docs/guide.md#provisioning-the-store). The coordinator's root
+has to be on a disk that folds no file names, so host 1 is a Linux machine.
+
 **Host 1 — the certificates.** Mint a throwaway CA and a certificate that names the
 address, in a directory outside the checkout, since one of the files is a private
 key. Certificates from a CA of your own work the same way:
@@ -83,6 +89,8 @@ again here, and give the client the new port:
 ```
 mkdir -p ~/coordinator
 export CCS_REMOTE_COORDINATOR=1
+export CCS_REGISTRY_URL='postgresql://ccs_app@/coherence' CCS_REGISTRY_SCHEMA=ccs
+export CCS_REMOTE_CA_FILE=~/coordinator-tls/ca.pem
 agent-coherence-coordinator --root ~/coordinator --bind-host 10.0.0.1 \
   --tls-cert ~/coordinator-tls/server.pem --tls-key ~/coordinator-tls/server.key
 ```
@@ -110,7 +118,8 @@ name (`IP:10.0.0.1`), not only a DNS name, and on Python 3.13+ it must be RFC
 5280-strict; the script does both. The CA file holds the CA certificate only, never
 the server's own.
 
-To stop it, on host 1 (the command is a client too, so it needs the CA file):
+To stop it, on host 1 (this command and the start are clients too, so both need the
+CA file):
 
 ```
 export CCS_REMOTE_CA_FILE=~/coordinator-tls/ca.pem
@@ -120,7 +129,8 @@ agent-coherence-coordinator --root ~/coordinator --bind-host 10.0.0.1 --prepare-
 ### Docker (recommended — genuine cross-container, one command, verified)
 
 Two containers on a private-range bridge — **separate network namespaces, real
-RFC-1918 IPs** — with one centralized coordinator. This is a real non-loopback
+RFC-1918 IPs** — with one centralized coordinator, whose Postgres runs in a third
+container that has no network. This is a real non-loopback
 topology (separate network namespaces, one coordinator) and runs anywhere Docker does:
 
 ```
@@ -133,7 +143,9 @@ The coordinator binds to `172.28.0.2` (RFC-1918, validated) and serves; the clie
 connects from a *separate container* with `Host: 172.28.0.2` — exercising the
 validated-bind allowlist branch for real, never spawning a local coordinator. The
 coordinator's container mints its certificates at each start and keeps the key; the
-CA certificate, the bearer secret and the port travel via shared volumes. Exit `0` on
+CA certificate, the bearer secret and the port travel via shared volumes. The store
+provisions itself on its first start, and the coordinator reaches it through a Unix
+socket in a volume of their own. Exit `0` on
 a denied-then-recovered run (Scenario 1 deny + recover, Scenario 2 fire/hold).
 
 ### Linux netns variant
@@ -153,7 +165,7 @@ confidential channel (never an inline env var — it would leak in `ps` /
 `docker inspect`); and beyond loopback it travels only over verified https.
 
 **The coordinator** refuses to start on a non-loopback address without a certificate
-and key, and serves nothing but https there. It refuses a key that others can read,
+and key or on a SQLite store, and serves nothing but https there. It refuses a key that others can read,
 and a self-signed certificate. It can also stay on loopback behind
 [a TLS front on the same machine](../../docs/guide.md#a-tls-front-on-the-same-machine),
 which then holds the certificate.

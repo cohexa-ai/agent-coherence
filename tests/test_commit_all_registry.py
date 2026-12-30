@@ -19,6 +19,7 @@ from ccs.core.types import (
     Artifact,
     CasCorruption,
     CommitAllEntry,
+    ConflictDetail,
     MultiCommitConflict,
     MultiCommitResult,
 )
@@ -117,6 +118,23 @@ def test_commit_all_other_holder_holds_whole_batch(registry):
     assert isinstance(result, MultiCommitConflict)
     assert result.per_artifact[b.id].reason == "other_holder"
     assert registry.get_artifact(a.id).version == 1  # all-or-nothing
+
+
+def test_commit_all_member_that_must_be_new_holds_the_batch_once_it_has_content(registry):
+    """At version 1 either way, so its version does not say which it is."""
+    agent, new, recorded = uuid4(), uuid4(), uuid4()
+    registry.register_artifact(Artifact(id=new, name="new.md", version=1, content_hash=""), content="")
+    registry.register_artifact(Artifact(id=recorded, name="recorded.md", version=1, content_hash="h0"), content="")
+    entry = CommitAllEntry(expected_version=1, content_hash="h1", must_be_new=True)
+
+    refused = registry.commit_all(agent, {new: entry, recorded: entry})
+    assert refused == MultiCommitConflict({recorded: ConflictDetail("version_mismatch", 1)})
+    assert [registry.get_artifact(member).version for member in (new, recorded)] == [1, 1]
+
+    landed = registry.commit_all(agent, {new: entry})
+    assert isinstance(landed, MultiCommitResult) and landed.versions == {new: 2}
+    again = registry.commit_all(agent, {new: CommitAllEntry(expected_version=2, content_hash="h2", must_be_new=True)})
+    assert again == MultiCommitConflict({new: ConflictDetail("version_mismatch", 2)})
 
 
 def test_commit_all_corruption_aborts_batch(registry):

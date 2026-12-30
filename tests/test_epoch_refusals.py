@@ -21,7 +21,9 @@ from ccs.core.exceptions import (
     CasUnissuable,
     CasVersionConflict,
     CoherenceError,
+    CommitEpochRefused,
     CommitNotAllowed,
+    CommitPreempted,
     CommitUnconfirmed,
     EpochRefused,
     StaleReadGeneration,
@@ -58,6 +60,24 @@ def test_a_basis_commit_names_each_as_its_targets_refusal(word: str) -> None:
     assert refusal.to_wire()["reason"] == word
 
 
+@pytest.mark.parametrize("named", ["5", None])
+def test_a_basis_commits_refusal_carries_the_two_numbers_under_one_key(named: str | None) -> None:
+    """Under a key of its own, so a client cannot take the store's number for
+    the number of what it read."""
+    refusal = TargetRefusal("plan.md", "epoch_stale", 4, named_epoch=named, store_epoch="7")
+    assert refusal.to_wire() == {
+        "path": "plan.md", "reason": "epoch_stale", "current_version": 4, "epochs": {"named": named, "store": "7"},
+    }
+    assert TargetRefusal.from_wire(refusal.to_wire()) == refusal
+
+
+@pytest.mark.parametrize("epochs", [None, "7", ["5", "7"], {}, {"named": 5, "store": 7}], ids=repr)
+def test_numbers_that_are_no_text_are_left_out_of_a_basis_commits_refusal(epochs: object) -> None:
+    """They explain the refusal and decide nothing."""
+    body = {"path": "plan.md", "reason": "epoch_stale", "current_version": 4, "epochs": epochs}
+    assert TargetRefusal.from_wire(body) == TargetRefusal("plan.md", "epoch_stale", 4)
+
+
 @pytest.mark.parametrize(
     ("reason", "says"),
     [("epoch_stale", "has advanced since"), ("epoch_required", "names no coordinator epoch")],
@@ -79,9 +99,53 @@ def test_a_refused_commit_under_a_grant_names_its_reason(reason: str) -> None:
     assert (type(rebuilt), rebuilt.reason, str(rebuilt)) == (EpochRefused, reason, str(refused))
 
 
+@pytest.mark.parametrize("named", ["5", None])
+def test_a_refusal_carries_the_two_numbers_and_never_says_them(named: str | None) -> None:
+    refused = EpochRefused("epoch_stale", named_epoch=named, store_epoch="7654321")
+    conflict = ConflictDetail("epoch_stale", 4, named_epoch=named, store_epoch="7654321")
+    for one in (refused, conflict):
+        rebuilt = pickle.loads(pickle.dumps(one))  # noqa: S301 - our own bytes
+        assert (rebuilt.named_epoch, rebuilt.store_epoch) == (one.named_epoch, one.store_epoch) == (named, "7654321")
+        assert "7654321" not in str(one) and "7654321" not in repr(one)
+        assert exc._epoch_fields(one) == {"epochs": {"named": named, "store": "7654321"}}  # noqa: SLF001
+    assert conflict != ConflictDetail("epoch_stale", 4)
+
+
+def test_any_other_refusal_says_nothing_about_an_epoch() -> None:
+    for one in (ConflictDetail("version_mismatch", 4), TargetRefusal("plan.md", "other_holder", 4)):
+        assert exc._epoch_fields(one) == {}  # noqa: SLF001 - the one place that builds the key
+
+
+def test_a_commit_that_names_none_is_told_what_helps_when_reading_again_does_not() -> None:
+    assert "upgrade this client" in str(EpochRefused("epoch_required"))
+    assert "https address" in str(EpochRefused("epoch_required"))
+
+
 def test_an_epoch_refusal_takes_no_other_reason() -> None:
     with pytest.raises(ValueError, match="'version_mismatch'"):
         EpochRefused("version_mismatch")
+
+
+@pytest.mark.parametrize(("reason", "says"), [
+    ("epoch_stale", "has advanced since"), ("epoch_required", "upgrade this client"),
+    ("cas_unissuable", "no record of giving out"),
+])
+def test_a_write_refused_after_its_bytes_landed_says_so_and_is_still_a_preempt(reason: str, says: str) -> None:
+    """Every handler of a write whose commit was lost has to see this one: the
+    file is ahead of the coordinator either way. The advice of the other
+    refusals, which says that nothing landed, would be false."""
+    refused = CommitEpochRefused(reason, named_epoch="5", store_epoch="7654321")
+    assert isinstance(refused, CommitPreempted)
+    assert str(refused).startswith(reason) and says in str(refused) and "the bytes are on disk" in str(refused)
+    assert "landed" not in str(refused) and "7654321" not in str(refused)
+    rebuilt = pickle.loads(pickle.dumps(refused))  # noqa: S301 - our own bytes
+    assert (type(rebuilt), str(rebuilt), vars(rebuilt)) == (CommitEpochRefused, str(refused), vars(refused))
+
+
+@pytest.mark.parametrize("reason", ["commit_preempted", "version_mismatch", ""])
+def test_a_write_refused_for_another_reason_is_not_this_kind(reason: str) -> None:
+    with pytest.raises(ValueError, match=repr(reason)):
+        CommitEpochRefused(reason)
 
 
 def test_an_unissuable_value_is_named_and_never_repeated() -> None:

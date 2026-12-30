@@ -36,9 +36,9 @@ class EpochTokens:
         self._entries: dict[str, _Entry] = {}
 
     def note_read(self, key: str, version: int, epoch: str | None) -> None:
-        """The caller was given the bytes of a registered read. One answered
-        without a number is kept as such, so that no later number is sent for
-        those bytes."""
+        """The caller was given the bytes of a read, and they are the content of
+        ``version``. A read answered without a number is kept as such, so that
+        no later number is sent for those bytes."""
         self._entries[key] = _Entry(version, epoch)
 
     def note_win(self, key: str, version: int | None, sent: str | None) -> None:
@@ -49,7 +49,8 @@ class EpochTokens:
 
     def forget(self, key: str) -> None:
         """The caller read the path and the volume can say nothing of it: the
-        read found no file, or was refused and handed over what is on disk."""
+        read found no file, or was refused and handed over bytes that are not
+        known to be the content of the version it named."""
         self._entries.pop(key, None)
 
     def for_version(self, key: str, version: int) -> str | None:

@@ -63,7 +63,10 @@ an agent-coherence-controlled host. It needs the `[coherent-row]` extra. The
 coordinator runs inside the process that starts it: the detached worker
 `agent-coherence-coordinator` launches, or a `CoherentVolume`, the MCP server or
 a `SubstrateCoordinatorSession` that starts one. That process opens the
-connection. With `CCS_REGISTRY_URL` unset or empty, the coordinator loads no
+connection. `agent-coherence-coordinator --advance-epoch` connects to the same
+store from its own process, by the same settings and the same transport rules, and
+the store keeps the reason it is given, the login and the time. With
+`CCS_REGISTRY_URL` unset or empty, the coordinator loads no
 database driver and opens no such connection. A store reached over the
 network, rather than through a Unix socket, `localhost` or a loopback
 address, is refused unless libpq verifies its certificate (`sslmode`
@@ -112,7 +115,8 @@ for no certificate. The key file must be a regular file that group and others
 cannot touch, without a passphrase; the certificate file must be a regular file that
 group and others cannot write; a symlink is refused for either. An error names the
 file or the setting, never what it holds. The files are read at a start only, so a
-renewed certificate, or one you no longer trust, needs a restart.
+renewed certificate, or one you no longer trust, needs a restart. Such a coordinator
+also keeps its state in Postgres; on SQLite it does not start.
 
 **What the certificate needs (read this before you provision one).** Coordinator
 endpoints are private-range addresses such as `10.0.0.5`, and that shapes the

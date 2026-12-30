@@ -38,8 +38,9 @@ from uuid import UUID, uuid4
 import pytest
 
 from ccs.coordinator.backend_contract import MEMBER_CLASSIFICATION
-from ccs.coordinator.postgres import _vocab, provisioning
+from ccs.coordinator.postgres import _epoch, _vocab, provisioning
 from ccs.coordinator.postgres import registry as pg_registry
+from ccs.coordinator.postgres._wire import AdvanceStillBehind
 from ccs.coordinator.postgres.registry import PostgresArtifactRegistry, PostgresRegistryConfig
 from ccs.coordinator.registry import ArtifactRegistry
 from ccs.coordinator.registry_protocol import (
@@ -59,8 +60,10 @@ from ccs.core.basis import EffectBasisMember
 from ccs.core.exceptions import (
     CasIndeterminate,
     CasRetryable,
+    CasUnissuable,
     CoherenceError,
     CommitNotAllowed,
+    EpochRefused,
     ForgetRefused,
     GiverFenced,
     OtherHolder,
@@ -70,6 +73,7 @@ from ccs.core.exceptions import (
     WatchdogAbandoned,
 )
 from ccs.core.states import MESIState, TransientState
+from ccs.core.types import EpochClaim, MultiCommitConflict
 from tests.coordinator._liveness_stamps import stamped
 from tests.coordinator._pg_app_role import AppRoleStore, app_role_store, owner_dsn
 from tests.coordinator.test_postgres_provisioning import _from_each_start, _kept_script
@@ -573,7 +577,7 @@ def test_an_advance_that_stays_below_the_number_read_before_says_it_was_made() -
     told so, and can tell this error from one where nothing was written."""
     reg = _bound_registry(_RecordingDriver(row=_bind_row(), epoch=100))
     reg._conn.epoch = 99  # noqa: SLF001
-    with pytest.raises(pg_registry.PostgresBindingError) as refused:
+    with pytest.raises(AdvanceStillBehind) as refused:
         reg.advance_epoch("restored from a dump")
     assert str(refused.value).startswith("the advance to 99 was made and recorded, but ")
     assert "below the 100 this registry read before" in str(refused.value)
@@ -581,7 +585,7 @@ def test_an_advance_that_stays_below_the_number_read_before_says_it_was_made() -
 
     with pytest.raises(pg_registry.PostgresBindingError) as read:
         reg.current_epoch()
-    assert "the advance" not in str(read.value)
+    assert "the advance" not in str(read.value) and not isinstance(read.value, AdvanceStillBehind)
 
 
 def test_a_tenant_without_an_epoch_is_a_typed_refusal() -> None:
@@ -723,6 +727,11 @@ def test_an_advance_whose_answer_was_lost_is_reported_as_unknown_and_not_sent_ag
     assert lost.closed and reg.coordinator_epoch == "100"
 
 
+def test_the_query_for_the_locks_holders_keeps_a_quoted_tenant_one_value() -> None:
+    query = _epoch.epoch_lock_holders_query("ccs", "o'neil")
+    assert "= hashtextextended('ccs:epoch:' || 'o''neil', 0);" in query
+
+
 def test_only_the_binding_offers_the_epoch_capability(tmp_path: Path) -> None:
     """The shipped registries keep a random label that never moves, so a
     caller finds nothing to advance on them."""
@@ -825,8 +834,8 @@ def test_session_members_refuse_an_unusable_token_before_sending(token: object) 
 
 def test_every_select_is_scoped_to_the_tenant() -> None:
     """Every read a binding module sends names the binding's tenant, except
-    the bind check, which reads the sentinel's reserved tenant, and the store's
-    clock, which reads nothing the store keeps; every function call passes the
+    the bind check, which reads the sentinel's reserved tenant, the store's
+    clock and names, which come from no table; every function call passes the
     tenant as its first argument."""
     constants = [(module.__name__, name, value) for module in _binding_modules() for name, value in vars(module).items()]
     statements = {f"{module}.{name}": (name, value) for module, name, value in constants if name.startswith("_SQL_")}
@@ -838,6 +847,9 @@ def test_every_select_is_scoped_to_the_tenant() -> None:
             continue
         if name == "_SQL_STORE_CLOCK":
             assert sql == f"SELECT {_vocab._STORE_CLOCK_SQL}"  # noqa: SLF001 - the vocabulary's own fragment
+            continue
+        if name == "_SQL_DESCRIBE_STORE":
+            assert " FROM " not in sql.replace(_vocab._STORE_CLOCK_SQL, "")  # noqa: SLF001 - as above
             continue
         assert re.search(r"\btenant_id = %s", sql), where
     for where, sql in calls.items():
@@ -1038,7 +1050,7 @@ def test_the_stores_write_moves_agents_with_the_flags_the_binding_would_send() -
 def _commit_row(outcome: str, **fields: object) -> tuple:
     """One row of the store's answer to a commit under a write grant."""
     names = ("captured_generation", "owner_gen", "successor", "version_at_transfer", "held_state",
-             "reclaim_trigger", "reclaim_tick", "ended_agents", "ended_states")
+             "reclaim_trigger", "reclaim_tick", "ended_agents", "ended_states", "store_epoch")
     return (outcome, *(fields.pop(name, None) for name in names), *fields)
 
 
@@ -1059,10 +1071,11 @@ def test_a_commit_under_a_grant_is_one_call_whose_row_names_what_it_ended(monkey
 
     (statement, about, params), (_, _, second) = sent
     assert "{sch}.commit_held(" in statement and about == artifact
-    *asked, token = params
+    *asked, token, named, needed = params
     assert asked == [artifact.hex, agent.hex, identity.hex, 3, "h4", 9]
+    assert (named, needed) == (None, False)
     assert statement.count("%s") == 1 + len(params)
-    assert UUID(hex=token).hex == token and second[-1] != token
+    assert UUID(hex=token).hex == token and second[-3] != token
 
 
 @pytest.mark.parametrize("value", ["3", True])
@@ -1122,6 +1135,129 @@ def test_a_commit_without_the_grant_is_told_the_state_and_the_reclaim(
     assert (refused.value.captured_generation, refused.value.owner_generation) == pair
 
 
+def _swap_row(outcome: str, **fields: object) -> tuple:
+    """One row of the store's answer to a compare-and-swap commit."""
+    names = ("current_version", "captured_generation", "owner_gen", "invalidated", "artifact_name",
+             "artifact_size_tokens", "store_epoch")
+    return (outcome, *(fields.pop(name, None) for name in names), *fields)
+
+
+def _batch_row(artifact: UUID, outcome: str, epoch: int | None) -> tuple:
+    return (artifact.hex, outcome, 1, None, 0, None, epoch)
+
+
+# Each commit, the row its store answers with, and the call that asks for it.
+_COMMIT_CALLS: dict[str, tuple[Callable[..., tuple], Callable[..., Any]]] = {
+    "commit_cas": (
+        lambda _artifact, outcome, epoch: _swap_row(outcome, current_version=1, owner_gen=0, store_epoch=epoch),
+        lambda reg, artifact, agent, **claim: reg.commit_cas(
+            artifact, agent, expected_version=1, content_hash="h2", **claim
+        ),
+    ),
+    "commit_cas_if_basis": (
+        lambda _artifact, outcome, epoch: (
+            *_swap_row(outcome, current_version=1, owner_gen=0, store_epoch=epoch), None, None
+        ),
+        lambda reg, artifact, agent, **claim: reg.commit_cas_if_basis(
+            {artifact: 1}, artifact, agent, expected_version=1, content_hash="h2", **claim
+        ),
+    ),
+    "commit_all": (
+        _batch_row, lambda reg, artifact, agent, **claim: reg.commit_all(agent, {artifact: _entry(1)}, **claim)
+    ),
+    "commit_held": (
+        lambda _artifact, outcome, epoch: _commit_row(outcome, store_epoch=epoch),
+        lambda reg, artifact, agent, **claim: reg.commit_held(_held_commit(artifact, agent), **claim),
+    ),
+}
+_EACH_COMMIT_CALL = pytest.mark.parametrize(("row", "commit"), _COMMIT_CALLS.values(), ids=_COMMIT_CALLS)
+
+
+def _sent_epoch(
+    monkeypatch: pytest.MonkeyPatch, row: Callable[..., tuple], commit: Callable[..., Any], **claim: object
+) -> tuple[object, object]:
+    """What ``commit`` sends for the number and for whether one is required,
+    read off a store that then refuses it."""
+    artifact = uuid4()
+    reg, sent = _asking(row(artifact, "cas_unissuable", 7), monkeypatch)
+    with pytest.raises(CasUnissuable):
+        commit(reg, artifact, uuid4(), **claim)
+    ((statement, _, params),) = sent
+    assert statement.count("%s") == 1 + len(params)
+    return params[-2:]
+
+
+@_EACH_COMMIT_CALL
+@pytest.mark.parametrize(
+    ("claim", "sent"),
+    [
+        ({}, (None, False)),
+        ({"epoch_claim": None}, (None, False)),
+        ({"epoch_claim": EpochClaim()}, (None, False)),
+        ({"epoch_claim": EpochClaim("5")}, ("5", False)),
+        ({"epoch_claim": EpochClaim(None, True)}, (None, True)),
+        # Neither True nor False is no word, so one is required.
+        ({"epoch_claim": EpochClaim("5", None)}, ("5", True)),
+        # What is a number is the store's to say, so these go as they are.
+        ({"epoch_claim": EpochClaim("", True)}, ("", True)),
+        ({"epoch_claim": EpochClaim(" 5", True)}, (" 5", True)),
+    ],
+    ids=["no-claim", "none", "empty", "named", "needed", "neither-word", "blank", "padded"],
+)
+def test_each_commit_sends_the_epoch_it_names_and_whether_one_is_required(
+    monkeypatch: pytest.MonkeyPatch, row: Callable[..., tuple], commit: Callable[..., Any],
+    claim: dict[str, object], sent: tuple[object, object],
+) -> None:
+    assert _sent_epoch(monkeypatch, row, commit, **claim) == sent
+
+
+@_EACH_COMMIT_CALL
+@pytest.mark.parametrize("token", ["5\x00", "\ud800", "\u0665", "5\u00a0", 5], ids=ascii)
+def test_a_text_the_driver_cannot_send_reaches_the_store_as_no_number(
+    monkeypatch: pytest.MonkeyPatch, row: Callable[..., tuple], commit: Callable[..., Any], token: object
+) -> None:
+    """So the store refuses it in its own order, after its other checks."""
+    named, needed = _sent_epoch(monkeypatch, row, commit, epoch_claim=EpochClaim(token, True))
+    assert needed is True and isinstance(named, str) and named.isascii() and not any(map(str.isdigit, named))
+
+
+def _refusal(commit: Callable[..., Any], reg: PostgresArtifactRegistry, artifact: UUID, agent: UUID) -> Any:
+    """What the commit was refused with, raised or answered."""
+    try:
+        answer = commit(reg, artifact, agent, epoch_claim=EpochClaim("5", True))
+    except EpochRefused as refused:
+        return refused
+    return answer.per_artifact[artifact] if isinstance(answer, MultiCommitConflict) else answer
+
+
+@_EACH_COMMIT_CALL
+@pytest.mark.parametrize("reason", ["epoch_stale", "epoch_required"])
+def test_each_commit_refused_over_the_epoch_carries_both_numbers_and_is_told_to_the_observers(
+    monkeypatch: pytest.MonkeyPatch, row: Callable[..., tuple], commit: Callable[..., Any], reason: str
+) -> None:
+    artifact, agent = uuid4(), uuid4()
+    reg, _ = _asking(row(artifact, reason, 7), monkeypatch)
+    reg.conflict_callbacks = []
+    fired = _recorded(reg)
+    refused = _refusal(commit, reg, artifact, agent)
+    assert (refused.reason, refused.named_epoch, refused.store_epoch) == (reason, "5", "7")
+    assert fired == [(artifact, agent, reason)]
+
+
+@_EACH_COMMIT_CALL
+def test_a_number_the_store_never_gave_out_raises_and_no_observer_hears_of_it(
+    monkeypatch: pytest.MonkeyPatch, row: Callable[..., tuple], commit: Callable[..., Any]
+) -> None:
+    artifact = uuid4()
+    reg, _ = _asking(row(artifact, "cas_unissuable", 7), monkeypatch)
+    reg.conflict_callbacks = []
+    fired = _recorded(reg)
+    with pytest.raises(CasUnissuable) as refused:
+        commit(reg, artifact, uuid4(), epoch_claim=EpochClaim("8", True))
+    assert refused.value.comparand == "epoch_token" and refused.value.artifact_id in (artifact, (artifact,))
+    assert fired == []
+
+
 def test_a_commit_answer_this_registry_does_not_know_is_neither_landed_nor_refused(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1148,7 +1284,7 @@ def test_the_stores_commit_moves_agents_with_the_flags_the_binding_would_send() 
     moves = re.findall(r"set_agent_state\(p_tenant_id, p_artifact_id, \w+, '(\w+)', 'commit', 0, (\w+), (\w+), (\w+)\)", ddl)
     meant = tuple(str(flag).lower() for flag in (flags.bumps_epoch, flags.reclaims, flags.captures_claim))
     assert moves == [("INVALID", *meant), ("MODIFIED", *meant)]
-    steps = ("UPDATE anchor ", "SELECT a.name", "'not_held'", "PERFORM set_artifact_and_content(", "'INVALID', 'commit'", "'MODIFIED', 'commit'")
+    steps = ("UPDATE anchor ", "SELECT a.name", "'not_held'", "PERFORM persist_artifact(", "'INVALID', 'commit'", "'MODIFIED', 'commit'")
     assert sorted(steps, key=ddl.index) == list(steps)
 
 
@@ -1888,7 +2024,7 @@ def test_commit_cas_refuses_a_missing_expected_version_before_sending(store) -> 
         assert _rows(cur, artifact) == before
         with pytest.raises(psycopg.DatabaseError) as raised:
             cur.execute(
-                f"SELECT * FROM {_SCHEMA}.commit_cas(%s, %s, 'w', NULL, 'h', 'k')", (_TENANT, artifact.hex)
+                f"SELECT * FROM {_SCHEMA}.commit_cas(%s, %s, 'w', NULL, 'h', 'k', NULL, NULL, false)", (_TENANT, artifact.hex)
             )
         assert raised.value.sqlstate == provisioning.NULL_COMPARAND_SQLSTATE
         assert _rows(cur, artifact) == before
@@ -2433,7 +2569,7 @@ def test_commit_all_refuses_a_missing_comparand_and_an_empty_batch(store) -> Non
         with pytest.raises(psycopg.DatabaseError) as raised:
             cur.execute(
                 f"SELECT * FROM {_SCHEMA}.commit_all(%s, 'w', ARRAY[%s], ARRAY[NULL]::bigint[], ARRAY['h'], "
-                "ARRAY[NULL]::bigint[], ARRAY['k'])",
+                "ARRAY[NULL]::bigint[], ARRAY['k'], ARRAY[false], NULL, false)",
                 (_TENANT, x.hex),
             )
         assert raised.value.sqlstate == provisioning.NULL_COMPARAND_SQLSTATE
@@ -3097,13 +3233,14 @@ def test_a_persist_records_its_token_at_the_version_it_wrote(store) -> None:
         assert sorted(tokens.values()) == [2, 2]
         assert tokens[_token(cur, artifact)] == 2
         cur.execute(
-            f"SELECT outcome FROM {_SCHEMA}.commit_cas(%s, %s, %s, 2, 'h', NULL)", (_TENANT, artifact.hex, holder.hex)
+            f"SELECT outcome FROM {_SCHEMA}.commit_cas(%s, %s, %s, 2, 'h', NULL, NULL, NULL, false)",
+            (_TENANT, artifact.hex, holder.hex),
         )
         assert cur.fetchone() == ("win",)
         assert len(_won_tokens(cur, artifact)) == 2
         reused = next(iter(tokens))
         cur.execute(
-            f"SELECT outcome FROM {_SCHEMA}.commit_cas(%s, %s, %s, 3, 'h', %s)",
+            f"SELECT outcome FROM {_SCHEMA}.commit_cas(%s, %s, %s, 3, 'h', %s, NULL, NULL, false)",
             (_TENANT, artifact.hex, holder.hex, reused),
         )
         assert cur.fetchone() == ("win",)
@@ -3275,7 +3412,7 @@ def test_a_batch_naming_an_artifact_twice_is_refused_and_writes_nothing(store) -
         with pytest.raises(psycopg.DatabaseError) as raised:
             cur.execute(
                 f"SELECT * FROM {_SCHEMA}.commit_all(%s, 'w', ARRAY[%s, %s], ARRAY[1, 1]::bigint[], "
-                "ARRAY['h', 'h'], ARRAY[NULL, NULL]::bigint[], ARRAY['k1', 'k2'])",
+                "ARRAY['h', 'h'], ARRAY[NULL, NULL]::bigint[], ARRAY['k1', 'k2'], ARRAY[false, false], NULL, false)",
                 (_TENANT, artifact.hex, artifact.hex),
             )
         assert raised.value.sqlstate == provisioning.DUPLICATE_MEMBER_SQLSTATE
@@ -3959,7 +4096,7 @@ def test_a_remove_waits_out_a_commit_holding_the_anchor(store) -> None:
     results: list[object] = []
     with _open_transaction(store) as writer:
         won = writer.execute(
-            f"SELECT outcome, current_version FROM {_SCHEMA}.commit_cas(%s, %s, %s, 1, 'h', 'k')",
+            f"SELECT outcome, current_version FROM {_SCHEMA}.commit_cas(%s, %s, %s, 1, 'h', 'k', NULL, NULL, false)",
             (_TENANT, artifact.hex, agent.hex),
         ).fetchone()
         assert won == ("win", 2)
@@ -4045,7 +4182,7 @@ def _read_without_content(
 # both have ended.
 _PEERS_BEFORE_A_FIRST_CONTENT = {
     "claim": ("set_agent_state(%s, %s, 'peer', 'EXCLUSIVE', 'write', 2, false, false, false, false, true)", None),
-    "commit": ("commit_cas(%s, %s, 'peer', 1, 'h-peer', 'k')", "h-peer"),
+    "commit": ("commit_cas(%s, %s, 'peer', 1, 'h-peer', 'k', NULL, NULL, false)", "h-peer"),
     "remove": ("remove_artifact(%s, %s)", None),
 }
 
@@ -4168,7 +4305,7 @@ def test_a_null_registration_argument_is_refused_before_any_write(store, arm: st
 _ANCHOR_WRITERS = {
     "commit": (
         MESIState.SHARED,
-        "SELECT outcome FROM {sch}.commit_cas(%s, %s, %s, 1, 'h', 'k')",
+        "SELECT outcome FROM {sch}.commit_cas(%s, %s, %s, 1, 'h', 'k', NULL, NULL, false)",
         lambda reg, artifact, agent: _commit(reg, artifact, agent, 1),
     ),
     "grant": (

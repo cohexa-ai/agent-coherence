@@ -10,6 +10,7 @@ from __future__ import annotations
 from ccs.coordinator.postgres._vocab import (
     _TRIGGER_MEANINGS,
     GRANT_TRANSITION_FUNCTION,
+    _epoch_check,
     _format_functions,
 )
 from ccs.coordinator.registry_protocol import COMMIT_TRIGGER, INVALIDATION_MARKS, WRITE_TRIGGER
@@ -120,13 +121,17 @@ $ccs$;
 --   * a claim behind the owner generation is refused ({stale_read_generation});
 --   * a version other than the one the caller read is refused
 --     ({version_mismatch}: the version there is), the grant untouched;
+--   * the coordinator epoch the caller names is checked as commit_cas checks
+--     it, the grant untouched ({epoch_required}, {cas_unissuable} or
+--     {epoch_stale}: the store's number);
 --   * the next version is written, every other agent's copy goes INVALID and is
 --     marked with what it was, and the committer goes MODIFIED, its own mark
 --     cleared.
 -- Returns the version, the claim and owner generation it decided on, and each
 -- agent ended with the state it had. A refusal changes nothing but the
--- anchor's count, and is not counted as a conflict. A missing artifact is a
--- loud error.
+-- anchor's count. Only {epoch_stale} and {epoch_required} are counted as
+-- conflicts, in the transaction that refused. A missing artifact is a loud
+-- error.
 CREATE FUNCTION {sch}.commit_held(
     p_tenant_id text,
     p_artifact_id text,
@@ -136,6 +141,8 @@ CREATE FUNCTION {sch}.commit_held(
     p_content_hash text,
     p_size_tokens bigint,
     p_commit_token text,
+    p_epoch_token text,
+    p_epoch_required boolean,
     OUT outcome text,
     OUT current_version bigint,
     OUT captured_generation bigint,
@@ -146,7 +153,8 @@ CREATE FUNCTION {sch}.commit_held(
     OUT reclaim_trigger text,
     OUT reclaim_tick bigint,
     OUT ended_agents text[],
-    OUT ended_states text[]
+    OUT ended_states text[],
+    OUT store_epoch bigint
 )
 RETURNS record
 LANGUAGE plpgsql
@@ -190,12 +198,21 @@ BEGIN
     IF current_version IS DISTINCT FROM p_expected_version THEN
         outcome := '{version_mismatch}'; RETURN;
     END IF;
+    {epoch_check}
+    IF outcome IN ('{epoch_stale}', '{epoch_required}') THEN
+        INSERT INTO conflict_counters AS c (tenant_id, artifact_id, agent, reason, count)
+            VALUES (p_tenant_id, p_artifact_id, p_agent, outcome, 1)
+            ON CONFLICT (tenant_id, artifact_id, agent, reason) DO UPDATE SET count = c.count + 1;
+    END IF;
+    IF outcome IS NOT NULL THEN
+        RETURN;
+    END IF;
 
     -- Every check has passed under the anchor this call holds, so the persist
     -- is asked for no check of its own.
     current_version := current_version + 1;
-    PERFORM set_artifact_and_content(p_tenant_id, p_artifact_id, NULL, v_name, current_version,
-                                     p_content_hash, p_size_tokens, p_agent, p_commit_token);
+    PERFORM {persist_fn}(p_tenant_id, p_artifact_id, NULL, v_name, current_version,
+                         p_content_hash, p_size_tokens, p_agent, p_commit_token);
     {end_copies_for_commit}
     SELECT g.outcome INTO STRICT outcome
         FROM {transition_fn}(p_tenant_id, p_artifact_id, p_agent, 'MODIFIED', '{commit}', 0, {commit_means}) g;
@@ -233,6 +250,7 @@ def render_write_functions(sch: str) -> str:
         sch,
         end_copies_for_write=_end_copies(WRITE_TRIGGER),
         end_copies_for_commit=_end_copies(COMMIT_TRIGGER),
+        epoch_check=_epoch_check(sch, 4),
         write=WRITE_TRIGGER,
         write_means=_means(WRITE_TRIGGER),
         commit=COMMIT_TRIGGER,

@@ -6588,6 +6588,14 @@ class SqliteArtifactRegistry:
         ).fetchall()
         return {UUID(hex=row_id): generation for row_id, generation in rows}
 
+    def _has_recorded_content(self, artifact_id: UUID) -> bool:
+        """Whether the row is past its registration: a commit moved it, or a
+        first read recorded content at version 1. Caller holds the lock."""
+        version, content_hash = self._conn.execute(
+            "SELECT version, content_hash FROM artifacts WHERE id = ?", (artifact_id.hex,)
+        ).fetchone()
+        return version > 1 or bool(content_hash)
+
     def commit_all(
         self,
         agent_id: UUID,
@@ -6636,7 +6644,9 @@ class SqliteArtifactRegistry:
                     if entry.expected_version > current:
                         self._conn.execute("COMMIT")  # nothing mutated
                         return CasCorruption(current_version=current)
-                    if entry.expected_version < current:
+                    if entry.expected_version < current or (
+                        entry.must_be_new and self._has_recorded_content(art_id)
+                    ):
                         conflicts[art_id] = refusal_with_generation_pair("version_mismatch", current, generation_pair)
                         continue
                     other_holder = self._conn.execute(
