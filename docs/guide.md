@@ -4179,7 +4179,8 @@ are captured at one point (no member read across a peer commit), which adds a
 small capture→commit window — a peer winning it holds the publish rather than
 tearing it. Recover the same way as a denied write: `reacquire()`, re-read the
 fresh versions, and re-publish from them. A single-member publish accepts
-arbitrary bytes; a multi-member publish requires UTF-8 text content.
+arbitrary bytes; a multi-member publish requires UTF-8 text content, and so does
+one new file.
 
 **To create files in a batch, name each at version 0,** which means that the file
 must not exist yet:
@@ -4195,13 +4196,14 @@ The batch lands only if none of these files is on your disk, the coordinator
 tracks each path, and it has no content recorded for them when it commits the
 batch. Otherwise nothing is published, and `CasVersionConflict` says why in
 `reason`; a file another agent records between the check and the commit raises
-`StaleView` instead.
+`StaleView` instead. A batch that also makes a file of a folder above one of its
+files is a `ValueError`.
 
 | `reason` | What it means | What to do |
 |---|---|---|
 | `new_file_on_disk` | the file is on your disk | read it, and name the version that returns |
-| `new_file_recorded` | the coordinator has content for it, and your disk does not have the file: it was deleted, another agent made it, or an earlier publish landed without an answer | `write()` each such file, read it, then publish at the version that returns |
-| `new_file_untracked` | the coordinator does not track the path | have it [tracked](#status-track-and-untrack-commands) and read it, or leave it out |
+| `new_file_recorded` | the coordinator has content for it, and your disk did not have the file: it was deleted, another agent is making it, or an earlier publish landed without an answer | look for the file again. If it is on disk now, read it, make your change on that, and name the version that returns. Only if it is still missing and you still want it, `write()` it, read it, then publish at the version that returns |
+| `new_file_untracked` | the coordinator does not track the path | have it [tracked](#status-track-and-untrack-commands) and publish the batch again, still at version 0, or leave it out |
 | `new_file_unchecked` | the coordinator is of an earlier release and cannot say whether the file is new | upgrade it, or `write()` each file by itself |
 
 Version 1 does not say that a file is new, because a file read once is at version 1
@@ -4213,10 +4215,10 @@ own disk and by the coordinator's record: a file that only another client's disk
 is not seen after a store was put back from before it was recorded.
 
 The Claude Code plugin's Node coordinator has no snapshot sessions: it answers the
-multi-member publish's `/session/begin` with `404`, and the publish raises
-`CoherenceError` naming that route under either `on_error`, with nothing
-committed and no file written. A retry gets the same answer; a single-member
-publish lands there (see
+`/session/begin` of a multi-member publish, or of one new file, with `404`, and the
+publish raises `CoherenceError` naming that route under either `on_error`, with
+nothing committed and no file written. A retry gets the same answer; a publish of
+one file you have read lands there (see
 [A volume on the Node coordinator](#a-volume-on-the-node-coordinator)).
 
 The all-or-nothing guarantee is at the **coordinator commit**. Disk materialization
@@ -4526,7 +4528,9 @@ still has several records.
   refuses restore with the duplicate error.
 - **A `remote_endpoint` volume's handoffs and `atomic_publish` members** are
   sent as files, not keys, so the remote coordinator folds them by its own
-  disk: spurious conflicts at worst.
+  disk: spurious conflicts, with one exception. If your own disk folds names and
+  the coordinator's does not, two members of one `atomic_publish` that differ only
+  by case or Unicode form overwrite each other on your disk.
 
 **Versions.** One identity per file needs this package's coordinator newer than
 0.15.0, or the Claude Code plugin's Node coordinator in plugin releases after
@@ -4716,8 +4720,8 @@ nothing compares it.
 | A commit by | names the number of |
 |---|---|
 | `write_cas()` | the read it made for this attempt |
-| `write_cas_at()`, one file with `atomic_publish()` | your last read of the file, if that read had the version you pass |
-| `atomic_publish()` of several files | the lowest of its files' numbers; none if a file has none. A file at version 0 brings the number the batch's own session was answered with |
+| `write_cas_at()`, one file you have read with `atomic_publish()` | your last read of the file, if that read had the version you pass |
+| `atomic_publish()` of several files, or of a new one | the lowest of its files' numbers; none if a file has none. A file at version 0 brings the number the batch's own session was answered with |
 | `commit_if_basis()` | the lowest of the target's and the members' numbers; none if one of them has none |
 | `write()` | your last read of the file; if you have not read it, the write grant it takes |
 
@@ -4759,8 +4763,9 @@ read the file. Where each call says it:
 
 - `write_cas()` reads and tries again by itself, and raises `CasRetriesExhausted` with
   the reason in `last_conflict_reason` when its budget runs out.
-- `write_cas_at()` and a one-file `atomic_publish()` raise `CasVersionConflict` with
-  the reason; a larger batch raises `StaleView` with the reason in `member_reason`;
+- `write_cas_at()` and an `atomic_publish()` of one file you have read raise
+  `CasVersionConflict` with the reason; any other batch raises `StaleView` with the
+  reason in `member_reason`;
   `commit_if_basis()` returns the hold with it in the target's `reason`.
 - `write()` raises `CommitEpochRefused`, a `CommitPreempted` with `reason`,
   `named_epoch` and `store_epoch`. Its bytes are in the file by then, with no version
@@ -4776,6 +4781,11 @@ For your own client, over HTTP:
 | `/hooks/post-edit`, `/hooks/post-edit-cas`, `/session/commit`, `/session/commit_all`, `/basis/commit`, `/workspace/restore/register` | `"epoch_token": "<number>"` | the number your read was answered with, as you got it: one string of 1 to 64 characters for the whole request. Anything else is a `400` |
 | `/session/begin` | `"must_be_new": ["<path>", …]` | the paths of the read set you mean to create; the answer adds `new_files`, `{path: "new" \| "recorded" \| "untracked"}` |
 | `/session/commit_all` | `"must_be_new": true` on a write | the batch is refused, that member as `version_mismatch`, once content is recorded for its file |
+
+A commit for a file the coordinator has no record of is answered
+`{"ok": true, "note": "untracked-at-commit"}`, whatever number it names. Nothing was
+recorded: take that note for a commit that did not land, and read the file before you
+commit it.
 
 An `epoch_stale` or `epoch_required` answer adds
 `"epochs": {"named": "<yours>", "store": "<the store's>"}` next to the reason, or, for a
@@ -4970,7 +4980,7 @@ keeps names apart; it does not separate access.
 `auto_explain` is loaded, set `auto_explain.log_parameter_max_length` to `0`.
 
 **A store from another build.** A store at an earlier schema version than this
-release's (4) is refused when the coordinator binds, and the refusal names the
+release's (5) is refused when the coordinator binds, and the refusal names the
 script `render_upgrade_sql` renders, which upgrades it in place;
 [Upgrade the store in Postgres](#upgrade-the-store-in-postgres) has the steps.
 The upgrade keeps every row and the store's id. A store that a later release
@@ -4979,7 +4989,7 @@ function this release calls. A store provisioned from an unreleased
 development build can pass with function bodies that differ under the same
 names. For both, apply the same script by the same steps: it replaces every
 function's body and puts back a missing function, on a store already at version
-4 too. It needs two functions to start, `schema_version` and `commit_cas`, and
+5 too. It needs two functions to start, `schema_version` and `register_artifact`, and
 cannot put those back. On a development store that lacks a table of its version,
 or whose functions differ in parameter names, defaults or result, it fails and
 changes nothing; only a new store helps there. Provisioning is no
@@ -5055,7 +5065,9 @@ psql -d coherence_restored -v ON_ERROR_STOP=1 -c 'SET ROLE ccs_owner' -c "SELECT
 ```
 
 In a single workspace, [the command](#advance-the-coordinator-epoch) does the same for
-its own tenant.
+its own tenant, once `CCS_REGISTRY_URL` names the copy. The copy has the id of its
+original, so the pin cannot tell the two apart: check that the server and the database
+the command prints are the copy's.
 
 A dump from an earlier release holds no such number, so leave this step out.
 To go back to that release, start it on the copy as it is. To serve the copy with
@@ -5175,7 +5187,7 @@ no such check.
 A coordinator that serves from Postgres adds `"registry_backend": "postgres"` to
 every `/status` view, the [degraded](#when-the-registry-is-busy) answer
 included. A SQLite-backed coordinator never sends the key, so its absence means
-SQLite. `registry_schema_version` is then the Postgres store's schema version (4
+SQLite. `registry_schema_version` is then the Postgres store's schema version (5
 in this release), which counts different steps from the SQLite store's (11), so
 read it together with `registry_backend`. The operator view also carries
 `store_clock_unix_ts` (see [The store keeps the time](#the-store-keeps-the-time)).
@@ -5232,17 +5244,19 @@ agent-coherence-coordinator --root ~/coordinator --advance-epoch --reason "resto
 ```
 
 It starts and stops nothing. It takes the tenant from the workspace's
-[pin](#the-workspace-pin), and refuses a store that is not the one the pin names. It
-prints the old number, the new one, the database, the schema, the login and the store's
-clock. The new number is one above the last, or the store's clock if that is higher. The
-store keeps the reason, one line of at most 500 characters, with the number, the login
-and its own time in `ccs.epoch_advances`.
+[pin](#the-workspace-pin), and refuses a store that is not the one the pin names. A
+copy of that store has the same id and is not refused. The command prints the old
+number, the new one, the server, the database, the schema, the login and the store's
+clock. The new number is one above the last, or the store's clock if that is higher.
+The store keeps the reason, one line of at most 500 characters, with the number, the
+login and its own time in `ccs.epoch_advances`.
 
 | Exit | What it means |
 |---|---|
-| `0` | advanced |
-| `2` | not advanced: the reason is on stderr, such as a workspace with no Postgres pin |
-| `3` | the store's answer was lost, so the command cannot tell. Run it again: a second advance only raises the number further |
+| `0` | advanced, also when the output could not be written |
+| `1` | not advanced: no `--root` was given, and the current directory is in no git repository |
+| `2` | not advanced: the reason is on stderr, such as a workspace with no Postgres pin or a store that refused the call |
+| `3` | the store's answer was lost, so the command cannot tell, or the advance was made and the number is still below one the store answered before. Run it again: a second advance only raises the number further |
 
 An administrator can do the same with the tenant's name, for one tenant or for
 [every one](#the-workspace-pin):
@@ -5270,9 +5284,9 @@ From Python, `PostgresArtifactRegistry.advance_epoch(reason)` does it and
   can hold the same lock, so give a party you do not trust a database of its own. Do
   not change `ccs.coordinator_epochs` by hand: that takes no turn.
 - **An answer carries the number from when its work began.** A coordinator reads
-  it when it connects, at each `session/begin` and for each read or write grant that
-  asks, so the other answers can show an older number for a while after an advance made elsewhere, never a higher one
-  than the store's.
+  it when it connects, at each `session/begin`, at each restore status call and for
+  each read or write grant that asks, so the other answers can show an older number
+  for a while after an advance made elsewhere, never a higher one than the store's.
 - **Advance it once after a restore,** before a workspace starts on the copy;
   [Moving or restoring a store](#the-workspace-pin) has the command. The copy
   holds the number it was dumped with, so until you advance it, a commit that rests on
@@ -5286,7 +5300,8 @@ From Python, `PostgresArtifactRegistry.advance_epoch(reason)` does it and
   proves nothing.
 - **A coordinator that read a higher number refuses a store that went back.** Its
   next `session/begin` fails, and so does each read or write grant that asks for the
-  number, as a volume over https does. Once it has to reconnect, every request fails.
+  number, as a volume over https does, each restore status call and each restore
+  registration that names a number. Once it has to reconnect, every request fails.
   That lasts until the number is advanced; the refusal names the statement. If an advance it
   makes itself still ends below that number, the error says that the advance was
   made. One started on the copy cannot tell.
@@ -9947,7 +9962,7 @@ server started with `SWG_ON_HELD=refuse`.
 | `coordinator_unavailable` | `retry_later`, `false` | the server's volume never attached | none |
 | `commit_unconfirmed` | `write_again`, `false` | the commit got no answer, an HTTP `5xx` or the coordinator's failure envelope after the bytes reached disk, so they may be unrecorded | `swg_write` the path once more, with the same content or a change built from it, which records it either way; reading first does not help. If that fails the same way, stop and report |
 | `commit_preempted` | `reacquire_and_reconcile`, `false` | the write lost its grant before its commit was recorded: its bytes replaced the file unrecorded, and another agent may have written the file just before or since | do not send the write again yet. `swg_reacquire` the path, which drops every hold, and look for your change in what it returns. If it is not there, merge it in and `swg_write` that. If it is there, even beside newer changes, report that another agent's change to the path at about that time may be lost, since no tool returns it, then `swg_write` what `swg_reacquire` returned once, which records it. If `commit_preempted` keeps coming back, stop and report. The result also carries the generation pair below |
-| `epoch_stale`, `epoch_required` | `reacquire_and_reconcile`, `false` | the write's bytes replaced the file, and the coordinator refused to record them over its [epoch](#the-number-a-commit-names). A coordinator on the server's own machine asks for none, so the shipped server does not meet this | as for `commit_preempted`, except that content a `swg_read` returns in those steps is recorded: write nothing more if your change is in it |
+| `epoch_stale`, `epoch_required` | `reacquire_and_reconcile`, `false` | the write's bytes replaced the file, and the coordinator refused to record them over its [epoch](#the-number-a-commit-names). A coordinator on the server's own machine asks for none, so the shipped server does not meet this | as for `commit_preempted`. If a `swg_read` in those steps returns content without your change, merge your change into it and `swg_write_cas` at the version that read returned; content that has your change may be your own unrecorded bytes, so go on with the steps |
 | `cas_unissuable` | `stop`, `false` | the same, over an epoch the store has no record of giving out | do not write the path again by any route; report that another agent's change may have been replaced |
 | `link_out_of_managed` | `stop_and_report`, `false` | refuse mode: the path goes through a link whose name is managed to a file outside the managed globs; nothing was sent or written | stop, and do not write that file by any other route: not by its own path, not through another server, not with your own file tools or a shell. Report the link |
 | `handed_off` | `stop_and_report`, `false` | this session handed the path off | stop and report; see [From the MCP server](#from-the-mcp-server) |
@@ -11818,9 +11833,9 @@ scenarios register the same file names.
   store's single-writer lock, which would refuse the second handle, so the
   concurrency scenarios check what the store's own transactions decide.
 - The concurrency scenarios race two handles in one process. Only
-  `assert_epoch_stale_rejected_inside_step` races processes. A factory with no `db_path` gets one handle, whose own lock
-  then keeps the two writers apart, so a commit that reads and then writes can
-  pass. If every call of your factory opens the same store, as with a database
+  `assert_epoch_stale_rejected_inside_step` races processes. A factory with no
+  `db_path` gets one handle, whose own lock then keeps the two writers apart, so a
+  commit that reads and then writes can pass. If every call of your factory opens the same store, as with a database
   server, set `opens_one_store = True` on it.
 - `assert_peer_cannot_land_between_basis_compare_and_commit` has to stop a
   commit between its basis compare and its write. A backend that does both in
@@ -11857,12 +11872,13 @@ scenarios register the same file names.
 - Three scenarios are only for a registry whose store compares the coordinator
   epoch a commit names, and says so with `compares_coordinator_epoch = True`.
   Such a registry offers `current_epoch()`, `advance_epoch(reason)` and
-  `commit_held`, and takes `epoch_claim` on all four commit calls.
+  `commit_held`, which it names in `one_step_operations`, and takes `epoch_claim` on all four commit calls.
   `assert_epoch_stale_rejected_inside_step(factory, open_registry)` advances
   the store from another process and commits under the old number. Then one
   process commits file after file while another advances: a commit that lands
   after an advance it did not take into account fails the backend. So a compare
-  in one transaction and a commit in the next does not pass. `open_registry` is
+  in one transaction and a commit in the next is caught when an advance falls
+  between the two. `open_registry` is
   a callable that pickles and opens a registry on the same store.
   `assert_absent_epoch_rejected_on_routed_write(factory)` commits without a
   number, where one is required and where none is.

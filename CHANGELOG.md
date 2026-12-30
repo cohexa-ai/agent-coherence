@@ -65,7 +65,7 @@ gives each command.
   id. It refuses, changing nothing, a caller that does not own the schema, a
   login the store was not provisioned for and a store that lacks a table of its
   version. It replaces every function, so it also repairs a store that lacks
-  one, other than `schema_version` or `commit_cas`. A second run changes
+  one, other than `schema_version` or `register_artifact`. A second run changes
   nothing.
 - **On Postgres, `coordinator_epoch` is a number that only rises,** one for each
   tenant, kept in the store. It was the store's id. It starts at the store's clock

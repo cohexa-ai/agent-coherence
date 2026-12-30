@@ -940,6 +940,19 @@ def test_no_step_drops_the_function_whose_grants_name_the_role() -> None:
     assert "set_artifact_and_content" in dropped and provisioning.GRANT_WITNESS_FUNCTION not in dropped
 
 
+def test_the_guide_names_this_releases_version_and_the_two_functions_an_upgrade_needs() -> None:
+    root = Path(__file__).resolve().parents[2]
+    guide = " ".join((root / "docs" / "guide.md").read_text(encoding="utf-8").split())
+    changelog = " ".join((root / "CHANGELOG.md").read_text(encoding="utf-8").split())
+    version, witness = provisioning.SCHEMA_VERSION, provisioning.GRANT_WITNESS_FUNCTION
+
+    assert f"at an earlier schema version than this release's ({version}) is refused" in guide
+    assert f"the Postgres store's schema version ({version} in this release)" in guide
+    assert f"on a store already at version {version} too" in guide
+    assert f"It needs two functions to start, `schema_version` and `{witness}`" in guide
+    assert f"a store that lacks one, other than `schema_version` or `{witness}`" in changelog
+
+
 _EPOCH_KEY = f"hashtextextended('{_IT_SCHEMA}:epoch:' || p_tenant_id, 0)"
 
 

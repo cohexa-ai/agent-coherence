@@ -1020,8 +1020,9 @@ $ccs$;
 -- refused first (stale_read_generation), then an agent whose grant another
 -- writer revoked (not_held: its row is INVALID); an agent with no row is
 -- admitted, as the fence admits an absent claim. Without one, the write is
--- unconditional. A missing artifact is a loud error either way. It names no
--- coordinator epoch: the commit that calls it has compared the number.
+-- unconditional. A missing artifact is a loud error either way. It takes no
+-- coordinator epoch and compares none: commit_held calls it after its own
+-- checks, and a direct call is not compared.
 CREATE FUNCTION ccs_spike.persist_artifact(
     p_tenant_id text,
     p_artifact_id text,
