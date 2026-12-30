@@ -428,7 +428,7 @@ class CommittedTarget:
     version: int
 
 
-def _epochs_from_wire(epochs: object) -> tuple[str | None, str | None]:
+def epochs_from_wire(epochs: object) -> tuple[str | None, str | None]:
     """The two numbers of an ``epochs`` key, the named one and the store's. They
     explain the refusal and decide nothing, so a value that is not text is left
     out and never fails the answer that carries it."""
@@ -482,7 +482,7 @@ class TargetRefusal:
 
     @classmethod
     def from_wire(cls, fields: Mapping[str, Any]) -> TargetRefusal:
-        named_epoch, store_epoch = _epochs_from_wire(fields.get("epochs"))
+        named_epoch, store_epoch = epochs_from_wire(fields.get("epochs"))
         return cls(
             named_epoch=named_epoch,
             store_epoch=store_epoch,

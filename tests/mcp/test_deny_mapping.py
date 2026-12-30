@@ -38,6 +38,7 @@ from ccs.core.exceptions import (
     CasVersionConflict,
     CoherenceDirRefused,
     CoherenceError,
+    CommitEpochRefused,
     CommitLanding,
     CommitPreempted,
     CommitUnconfirmed,
@@ -886,6 +887,17 @@ _WRITE_ROWS = {
     "commit-landing": (
         CommitLanding("data/x", 3, 42), "refuse", "commit_landing", "read_then_merge", False, False,
     ),
+    "epoch-stale": (
+        CommitEpochRefused("epoch_stale", named_epoch="5", store_epoch="6"), "displace", "epoch_stale",
+        "reacquire_and_reconcile", False, False,
+    ),
+    "epoch-required": (
+        CommitEpochRefused("epoch_required", store_epoch="6"), "refuse", "epoch_required",
+        "reacquire_and_reconcile", False, False,
+    ),
+    "epoch-unissuable": (
+        CommitEpochRefused("cas_unissuable"), "displace", "cas_unissuable", "stop", False, False,
+    ),
 }
 #: FROZEN: the words that open the release sentence.
 _RELEASE_WORDS = "If you stop here instead, call swg_release on the path first"
@@ -917,6 +929,26 @@ def test_every_swg_write_row_names_tools_and_the_release_where_a_grant_may_stand
     for forbidden in _WRITE_FORBIDDEN:
         assert forbidden not in words.lower(), forbidden
     assert (_RELEASE_WORDS in words) is releases
+
+
+@pytest.mark.parametrize(
+    ("refused", "numbers"),
+    [
+        (CommitEpochRefused("epoch_stale", named_epoch="5", store_epoch="6"), {"named": "5", "store": "6"}),
+        (CommitEpochRefused("epoch_required", store_epoch="6"), {"named": None, "store": "6"}),
+        (CommitEpochRefused("cas_unissuable", named_epoch="9"), None),
+    ],
+    ids=["epoch_stale", "epoch_required", "cas_unissuable"],
+)
+def test_a_write_refused_over_its_epoch_shows_both_numbers_and_no_generation(refused, numbers):
+    """The two numbers are for whoever the agent reports to. The detail stays
+    the exception's own words, and a store that never gave the number out has
+    none of its own to name."""
+    for mapped in (deny_result(refused), write_deny_result(refused, "displace")):
+        sc = mapped.structuredContent
+        assert sc.get("epochs") == numbers
+        assert sc["detail"] == str(refused) and sc["detail"].startswith(refused.reason)
+        assert not set(_PAIR_KEYS) & set(sc)
 
 
 def test_swg_write_rows_leave_the_shared_rows_as_they_were():
@@ -2054,6 +2086,23 @@ _STEPS_IN_ORDER = {
          "still refused", *_WAITS_FOR_AN_OPEN_EDIT, "swg_write that once",
          "answers view_wedged again, do not swg_write: start again from the swg_read", "stop and report"),
     ),
+    **{
+        f"a write refused as {reason} waits, then reports the loss before it records": (
+            deny_result(CommitEpochRefused(reason)),
+            ("Your content is in the file on disk", "did not record it", "Do not send this write again yet",
+             "If a swg_read in the steps below returns content, that content is recorded",
+             "write nothing more if your change is in it", "swg_write_cas at the version that read returned",
+             *_WAITS_FOR_AN_OPEN_EDIT, "If your change is not in it", "swg_write that once",
+             "If your change is in it, even beside newer changes", "may be lost", "then swg_write",
+             "If the same answer comes back, stop and report"),
+        )
+        for reason in ("epoch_stale", "epoch_required")
+    },
+    "a write the store cannot place stops and reports": (
+        deny_result(CommitEpochRefused("cas_unissuable")),
+        ("Your content is in the file on disk", "did not record it", "may have replaced another agent's change",
+         "Do not write the path again by any route", "Report the detail"),
+    ),
     "too many conflicts stop every route": (
         deny.cas_exhausted_result("p"),
         ("Stop: nothing was written", "Do not send it again", "swg_write included", "Report", "start from a new swg_read"),
@@ -2105,6 +2154,7 @@ def test_a_refused_read_yields_only_to_the_steps_that_say_what_to_do_about_it() 
     assert winners - {"READ_STALE_VIEW_NEXT_STEP"} == {
         "COMMIT_LANDING_NEXT_STEP", "WRITE_CAS_UNCONFIRMED_NEXT_STEP", "WRITE_CAS_IO_ERROR_NEXT_STEP",
         "GATE_CONTENT_NOT_RECORDED_NEXT_STEP", "VIEW_WEDGED_NEXT_STEP", "HANDOFF_REFUSALS handoff_not_held",
+        "WRITE_EPOCH_REFUSED_NEXT_STEP",
         *(f"HANDOFF_UNCONFIRMED_NEXT_STEPS {verb}" for verb in ("transfer", "accept", "decline", "withdraw")),
     }
 

@@ -35,6 +35,7 @@ from ccs.core.exceptions import (
     CasUnissuable,
     CasVersionConflict,
     CoherenceError,
+    CommitEpochRefused,
     CommitPreempted,
     EpochRefused,
     StaleView,
@@ -140,15 +141,18 @@ class _Desk:
 
             def compared(*args: Any, epoch_claim: EpochClaim, **kwargs: Any) -> object:
                 reason = refusal(epoch_claim)
-                return commit(*args, epoch_claim=epoch_claim, **kwargs) if reason is None else refuse(reason, kwargs)
+                if reason is None:
+                    return commit(*args, epoch_claim=epoch_claim, **kwargs)
+                return refuse(reason, {**kwargs, "epoch_claim": epoch_claim})
 
             setattr(service, method, compared)
 
         def detail(reason: str, artifact_id: Any) -> ConflictDetail:
             return ConflictDetail(reason=reason, current_version=registry.get_artifact(artifact_id).version)
 
-        def raised(reason: str, _kwargs: dict) -> object:
-            raise EpochRefused(reason)
+        def raised(reason: str, kwargs: dict) -> object:
+            named = kwargs["epoch_claim"].token
+            raise EpochRefused(reason, named_epoch=named, store_epoch=registry.coordinator_epoch)
 
         guarded("commit", raised)
         guarded("commit_if_basis", raised)
@@ -826,9 +830,11 @@ def test_a_write_refused_over_its_number_gives_its_grant_back(
         _scripted(desk, monkeypatch, "/hooks/pre-read", _without_number)
     vol.read(_A)
     desk.advance("6")
-    with pytest.raises(CommitPreempted, match=reason):
+    with pytest.raises(CommitEpochRefused) as refused:
         vol.write(_A, b"mine")
     assert write_holders(desk.server, _A) == set()
+    numbers = {"epoch_stale": ("5", "6"), "epoch_required": (None, "6"), "cas_unissuable": (None, None)}
+    assert (refused.value.reason, refused.value.named_epoch, refused.value.store_epoch) == (reason, *numbers[reason])
 
 
 def test_a_peer_commits_after_a_write_refused_over_its_number(desk: _Desk) -> None:
@@ -850,6 +856,18 @@ def test_a_write_preempted_by_a_peer_releases_nothing(desk: _Desk, monkeypatch: 
     with pytest.raises(CommitPreempted):
         vol.write(_A, b"mine")
     assert [request.body["success"] for request in desk.requests if request.route == "/hooks/post-edit"] == [True]
+
+
+@pytest.mark.parametrize("epochs", [None, "6", ["5", "6"], {}, {"named": 5, "store": 6}], ids=repr)
+def test_numbers_that_are_not_text_leave_the_refusal_whole(
+    epochs: object, desk: _Desk, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    vol = desk.volume()
+    answer = {"ok": False, "reason": "epoch_stale", "epochs": epochs}
+    _scripted(desk, monkeypatch, "/hooks/post-edit", lambda _answer: answer)
+    with pytest.raises(CommitEpochRefused) as refused:
+        vol.write(_A, b"mine")
+    assert (refused.value.named_epoch, refused.value.store_epoch) == (None, None)
 
 
 @pytest.mark.parametrize("reason", [["epoch_stale"], {"epoch_stale": 1}, None, 7], ids=repr)

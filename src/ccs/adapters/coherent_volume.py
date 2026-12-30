@@ -132,6 +132,7 @@ from ccs.core.basis import (
     CommittedTarget,
     EffectBasisMember,
     TargetRefusal,
+    epochs_from_wire,
 )
 from ccs.core.disk_spelling import native_spelling
 from ccs.core.effect_wire import (
@@ -174,6 +175,7 @@ from ccs.core.exceptions import (
     CoherenceDegradedWarning,
     CoherenceDirRefused,
     CoherenceError,
+    CommitEpochRefused,
     CommitLanding,
     CommitPreempted,
     CommitUnconfirmed,
@@ -6834,6 +6836,9 @@ class CoherentVolume:
             # already hit disk un-versioned, so it is a distinct terminal that
             # needs reconcile, not a bare retry.
             if phase == "post-edit":
+                if _is_epoch_refusal(resp):
+                    named, store = epochs_from_wire(resp.get("epochs"))
+                    raise CommitEpochRefused(resp["reason"], named_epoch=named, store_epoch=store)
                 raise CommitPreempted(self._deny_reason(resp), **self._refusal_generations(resp))
             # The giver of a live handoff (#185). Matched on the typed top-level
             # reason, never on the deny prose beside it (which _deny_reason

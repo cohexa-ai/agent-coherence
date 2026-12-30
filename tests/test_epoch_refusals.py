@@ -21,7 +21,9 @@ from ccs.core.exceptions import (
     CasUnissuable,
     CasVersionConflict,
     CoherenceError,
+    CommitEpochRefused,
     CommitNotAllowed,
+    CommitPreempted,
     CommitUnconfirmed,
     EpochRefused,
     StaleReadGeneration,
@@ -122,6 +124,28 @@ def test_a_commit_that_names_none_is_told_what_helps_when_reading_again_does_not
 def test_an_epoch_refusal_takes_no_other_reason() -> None:
     with pytest.raises(ValueError, match="'version_mismatch'"):
         EpochRefused("version_mismatch")
+
+
+@pytest.mark.parametrize(("reason", "says"), [
+    ("epoch_stale", "has advanced since"), ("epoch_required", "upgrade this client"),
+    ("cas_unissuable", "no record of giving out"),
+])
+def test_a_write_refused_after_its_bytes_landed_says_so_and_is_still_a_preempt(reason: str, says: str) -> None:
+    """Every handler of a write whose commit was lost has to see this one: the
+    file is ahead of the coordinator either way. The advice of the other
+    refusals, which says that nothing landed, would be false."""
+    refused = CommitEpochRefused(reason, named_epoch="5", store_epoch="7654321")
+    assert isinstance(refused, CommitPreempted)
+    assert str(refused).startswith(reason) and says in str(refused) and "the bytes are on disk" in str(refused)
+    assert "landed" not in str(refused) and "7654321" not in str(refused)
+    rebuilt = pickle.loads(pickle.dumps(refused))  # noqa: S301 - our own bytes
+    assert (type(rebuilt), str(rebuilt), vars(rebuilt)) == (CommitEpochRefused, str(refused), vars(refused))
+
+
+@pytest.mark.parametrize("reason", ["commit_preempted", "version_mismatch", ""])
+def test_a_write_refused_for_another_reason_is_not_this_kind(reason: str) -> None:
+    with pytest.raises(ValueError, match=repr(reason)):
+        CommitEpochRefused(reason)
 
 
 def test_an_unissuable_value_is_named_and_never_repeated() -> None:

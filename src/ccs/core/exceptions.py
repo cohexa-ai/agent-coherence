@@ -1764,6 +1764,43 @@ class CommitPreempted(_CarriesGenerationPair, CoherenceError):
     reason = COMMIT_PREEMPTED_REASON
 
 
+#: Why a plain write's commit was refused over the coordinator epoch it names,
+#: for a caller whose bytes are on disk already.
+_EPOCH_ON_DISK_ADVICE: dict[str, str] = {
+    EPOCH_STALE_REASON: "the coordinator epoch has advanced since this view was read, so read the file again",
+    EPOCH_REQUIRED_REASON: (
+        "the commit names no coordinator epoch, and this coordinator takes none without, so read the "
+        "file again; if that is refused too, upgrade this client and give it the coordinator's https address"
+    ),
+    CAS_UNISSUABLE_REASON: "the store in use has no record of giving out the epoch that the commit names",
+}
+
+
+class CommitEpochRefused(CommitPreempted):
+    """A plain write's commit was refused over the coordinator epoch it names,
+    after its bytes replaced the file. They are on disk with no recorded
+    version, as after any :class:`CommitPreempted`, but no peer took the write
+    grant: the volume gives it back when it raises this.
+
+    ``reason`` is the coordinator's, one of :data:`EPOCH_REFUSAL_REASONS` or
+    :data:`CAS_UNISSUABLE_REASON`; any other is a ``ValueError``. After the
+    first two, read the file again and write on what that returns; after
+    ``cas_unissuable`` the same write is refused again. :attr:`named_epoch` and
+    :attr:`store_epoch` are as on :class:`EpochRefused`."""
+
+    def __init__(self, reason: str, *, named_epoch: str | None = None, store_epoch: str | None = None) -> None:
+        if reason not in _EPOCH_ON_DISK_ADVICE:
+            raise ValueError(f"not a refusal over the coordinator epoch: {reason!r}")
+        advice = _EPOCH_ON_DISK_ADVICE[reason]
+        super().__init__(f"{reason} (the bytes are on disk, but the coordinator did not record them: {advice})")
+        self.reason = reason
+        self.named_epoch = named_epoch
+        self.store_epoch = store_epoch
+
+    def __reduce__(self) -> tuple[type[CommitEpochRefused], tuple[str], dict[str, str | None]]:
+        return type(self), (self.reason,), {"named_epoch": self.named_epoch, "store_epoch": self.store_epoch}
+
+
 class ViewWedged(CoherenceError):
     """OCC comparand wedged (MCP-C Unit 1): a ``write_cas`` comparand read stayed
     strict-denied across the bounded reacquire streak — the view never cleared to
