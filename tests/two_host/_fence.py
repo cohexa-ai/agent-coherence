@@ -361,8 +361,11 @@ def _advance_unseen(played: Advanced) -> Verdict | None:
 
 
 def _judge_advanced(played: Advanced, expected: dict[str, Outcome], file: str) -> Verdict:
-    judged = _advance_unseen(played) or _judged(played.commits, expected)
-    if judged.word == PASSED and played.client_file != file:
+    if missing := _advance_unseen(played):
+        return missing
+    judged = _judged(played.commits, expected)
+    told = played.commits["client"] == expected["client"]
+    if judged.word != REFUTED and told and played.client_file != file:
         return Verdict(REFUTED, "the client's file does not hold what it was told")
     return judged
 

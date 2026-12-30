@@ -389,6 +389,13 @@ def test_an_old_epochs_round_needs_every_sign_of_the_advance(change: dict[str, A
     assert _fence.judge_advanced(replace(ADVANCED, **change)).word == word
 
 
+@pytest.mark.parametrize(("unanswered", "word"), [("ordinary", REFUTED), ("client", CANNOT_TELL)])
+def test_a_refused_clients_file_is_judged_whatever_the_other_commits_were_told(unanswered: str, word: str) -> None:
+    """Its file says something only once the client was told that it was refused."""
+    played = with_commits(replace(ADVANCED, client_file="its own"), **{unanswered: UNANSWERED})
+    assert _fence.judge_advanced(played).word == word
+
+
 @pytest.mark.parametrize(
     ("commits", "word"),
     [
