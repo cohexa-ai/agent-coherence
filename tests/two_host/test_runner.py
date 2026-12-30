@@ -594,6 +594,9 @@ FORBIDDEN = (
     "0123456789abcdef" * 4,
     "postgresql://ccs_app@db/postgres",
     "/home/someone/.ssh/key",
+    # A coordinator epoch, which is read from a clock.
+    1_798_761_600,
+    "1798761600",
 )
 
 
