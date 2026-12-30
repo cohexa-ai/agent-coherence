@@ -266,12 +266,19 @@ def test_a_burst_of_advances_outruns_the_clock_so_one_after_a_restore_can_fall_s
         copied = int(registry.coordinator_epoch)
         for place in range(60):
             last = int(registry.advance_epoch(f"burst {place}"))
-    if last <= _clock(store) + 5:
-        pytest.fail("cannot tell: sixty advances took about a minute, so they never outran the clock")
-    _set_epoch(store, copied)
-    _ask(store, "DELETE FROM {sch}.epoch_advances RETURNING 1")
-    with store.registry() as restored:
-        assert copied < int(restored.advance_epoch("after the restore")) < last
+        if last <= _clock(store) + 5:
+            pytest.fail("cannot tell: sixty advances took about a minute, so they never outran the clock")
+        _set_epoch(store, copied)
+        _ask(store, "DELETE FROM {sch}.epoch_advances RETURNING 1")
+        with store.registry() as restored:
+            fresh = int(restored.advance_epoch("after the restore"))
+            assert copied < fresh < last
+        # The registry that read the higher number is told its advance was
+        # made, though the store is still below that number.
+        with pytest.raises(PostgresBindingError, match=r"the advance to \d+ was made and recorded") as refused:
+            registry.advance_epoch("again")
+        ((kept,),) = _ask(store, "SELECT epoch FROM {sch}.epoch_advances WHERE reason = 'again'")
+        assert fresh < kept < last and f"the advance to {kept} was" in str(refused.value)
 
 
 def test_an_advance_waits_for_its_commit_to_be_durable_whatever_the_session_asks(store: races.RaceStore) -> None:

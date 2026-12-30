@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from ccs.coordinator.postgres._connection import _ConnectionMixin
 from ccs.coordinator.postgres._vocab import EPOCH_REASON_MAX_CHARS
+from ccs.coordinator.postgres._wire import PostgresBindingError
 
 _CALL_ADVANCE_EPOCH = "SELECT {sch}.advance_epoch(%s, %s)"
 
@@ -46,8 +47,14 @@ class _EpochMixin(_ConnectionMixin):
 
         Nothing retries it. When the answer is lost it raises
         :class:`~ccs.core.exceptions.CasIndeterminate`: the number may have
-        risen, and advancing again only raises it further."""
+        risen, and advancing again only raises it further. On a store that
+        went back to an earlier state, one advance may still stay below the
+        number this registry read before. The advance is kept, and the
+        :class:`PostgresBindingError` says so."""
         text = _require_reason(reason)
         with self._lock:
             ((epoch,),) = self._mutate(_CALL_ADVANCE_EPOCH, None, (text,))
-            return self._note_epoch(epoch)
+            try:
+                return self._note_epoch(epoch)
+            except PostgresBindingError as exc:
+                raise PostgresBindingError(f"the advance to {epoch} was made and recorded, but {exc}") from None

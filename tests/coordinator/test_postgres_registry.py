@@ -557,6 +557,23 @@ def test_a_lower_epoch_on_a_live_connection_is_refused_too() -> None:
     assert reg.coordinator_epoch == "100"
 
 
+def test_an_advance_that_stays_below_the_number_read_before_says_it_was_made() -> None:
+    """The store went back, and one advance did not reach the number this
+    registry read before. The store has kept the advance, so the caller is
+    told so, and can tell this error from one where nothing was written."""
+    reg = _bound_registry(_RecordingDriver(row=_bind_row(), epoch=100))
+    reg._conn.epoch = 99  # noqa: SLF001
+    with pytest.raises(pg_registry.PostgresBindingError) as refused:
+        reg.advance_epoch("restored from a dump")
+    assert str(refused.value).startswith("the advance to 99 was made and recorded, but ")
+    assert "below the 100 this registry read before" in str(refused.value)
+    assert reg.coordinator_epoch == "100"
+
+    with pytest.raises(pg_registry.PostgresBindingError) as read:
+        reg.current_epoch()
+    assert "the advance" not in str(read.value)
+
+
 def test_a_tenant_without_an_epoch_is_a_typed_refusal() -> None:
     reg = _bound_registry(_RecordingDriver(row=_bind_row()))
     reg._conn.sqlstate = provisioning.MISSING_EPOCH_SQLSTATE  # noqa: SLF001

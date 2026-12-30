@@ -5105,8 +5105,9 @@ further.
   second.
 - **A coordinator that read a higher number refuses a store that went back.** Its
   next `session/begin` fails, and so does every request once it has to reconnect,
-  until the number is advanced; the refusal names the statement. One started on
-  the copy cannot tell.
+  until the number is advanced; the refusal names the statement. If an advance it
+  makes itself still ends below that number, the error says that the advance was
+  made. One started on the copy cannot tell.
 - **A refused start can leave a number behind.** A start that reached the store
   and was then refused, because of its disk or because its pin names another
   store, may have written a number for its tenant. Nothing reads that row, and it
