@@ -263,6 +263,7 @@ from ccs.core.exceptions import (
     SessionInvalidated,
     StaleReadGeneration,
     WatchdogAbandoned,
+    _epoch_fields,
     _generation_pair_fields,
 )
 from ccs.core.fence import (
@@ -2036,8 +2037,7 @@ class CoordinatorHTTPServer:
     def requires_epoch_token(self) -> bool:
         """Whether a commit must name the coordinator epoch it rests on. A rule
         of this coordinator, from the address it serves on, never of a request.
-        It goes with each commit to a registry that compares the number, which
-        no registry in this package does."""
+        It goes with each commit to a registry that compares the number."""
         return not is_loopback_host(self.bind_host)
 
     def register_session(
@@ -4350,7 +4350,8 @@ def _target_precondition_hold(
     elif isinstance(exc, OccCallerTransientError):
         refusal = TargetRefusal(target.path, OCC_CALLER_TRANSIENT_REASON, version)
     elif isinstance(exc, _EPOCH_REFUSALS):
-        refusal = TargetRefusal(target.path, exc.reason, version)
+        named, store = (exc.named_epoch, exc.store_epoch) if isinstance(exc, EpochRefused) else (None, None)
+        refusal = TargetRefusal(target.path, exc.reason, version, named_epoch=named, store_epoch=store)
     else:
         refusal = TargetRefusal(target.path, OCC_IS_SHARED_OR_INVALID_ONLY_REASON, version)
     return BasisCommitAnswer(answer=ANSWER_HOLD, target=refusal).to_wire()
@@ -5225,12 +5226,25 @@ reads as a refusal that landed nothing."""
 _EPOCH_REFUSALS: tuple[type[CoherenceError], ...] = (EpochRefused, CasUnissuable)
 """The refusals over the coordinator epoch a commit names. Nothing landed, and
 each names itself with a stable ``reason``, so a commit route answers it by that
-value, ahead of its generic arm's prose. No registry in this package raises
-either."""
+value, ahead of its generic arm's prose."""
 
 
 def _epoch_refused_body(exc: CoherenceError) -> dict:
-    return {"ok": False, "reason": exc.reason}
+    """The answer to a commit refused over the number it names: the reason and,
+    unless the store never gave that number out, the two that were compared."""
+    numbers = _epoch_fields(exc) if isinstance(exc, EpochRefused) else {}
+    return {"ok": False, "reason": exc.reason, **numbers}
+
+
+def _conflict_fields(detail: ConflictDetail) -> dict:
+    """What an answered conflict says of itself: why, the version it found, and
+    the pair of generations or of coordinator epochs that decided it."""
+    return {
+        "reason": detail.reason,
+        "current_version": detail.current_version,
+        **_generation_pair_fields(detail),
+        **_epoch_fields(detail),
+    }
 
 
 def _handle_post_edit(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) -> None:
@@ -5566,12 +5580,7 @@ def _handle_post_edit_cas(req: _RequestProtocol, coordinator: CoordinatorHTTPSer
         if isinstance(result, ConflictDetail):
             # Retry-eligible typed conflict: NO mutation happened. Byte-stable
             # body the client maps to reacquire() + retry.
-            return {
-                "ok": False,
-                "reason": result.reason,
-                "current_version": result.current_version,
-                **_generation_pair_fields(result),
-            }
+            return {"ok": False, **_conflict_fields(result)}
 
         updated, _signals = result
         # WIN: commit_cas already did the peer-invalidation + S/I→SHARED
@@ -7266,12 +7275,7 @@ def _handle_session_commit(req: _RequestProtocol, coordinator: CoordinatorHTTPSe
         if isinstance(result, ConflictDetail):
             # HELD: nothing mutated. Byte-stable typed conflict the client maps
             # to "open a new session + re-read + retry".
-            return {
-                "ok": False,
-                "reason": result.reason,
-                "current_version": result.current_version,
-                **_generation_pair_fields(result),
-            }
+            return {"ok": False, **_conflict_fields(result)}
         if isinstance(result, SessionCommitRejection):
             if result.reason == SESSION_INVALIDATED_REASON:
                 _session_audit.append_session_invalidate(
@@ -7441,12 +7445,7 @@ def _handle_session_commit_all(req: _RequestProtocol, coordinator: CoordinatorHT
                 "ok": False,
                 "reason": "conflict",
                 "per_artifact": {
-                    path_by_id[aid]: {
-                        "reason": detail.reason,
-                        "current_version": detail.current_version,
-                        **_generation_pair_fields(detail),
-                    }
-                    for aid, detail in result.per_artifact.items()
+                    path_by_id[aid]: _conflict_fields(detail) for aid, detail in result.per_artifact.items()
                 },
             }
         if isinstance(result, SessionCommitRejection):

@@ -3038,8 +3038,8 @@ class CoordinatorService:
 
         ``epoch_claim`` is the coordinator epoch the commit names, and whether
         one is required. It goes to a registry that declares that it compares
-        it (see :mod:`~ccs.coordinator.store_steps`). No registry in this
-        package does, so here a commit is admitted whatever it names."""
+        it (see :mod:`~ccs.coordinator.store_steps`). On any other a commit is
+        admitted whatever it names."""
         with self.registry.abort_guard(abort):
             return self._commit_cas_impl(
                 agent_id=agent_id,
@@ -5320,4 +5320,6 @@ def _target_refusal(path: str, detail: ConflictDetail) -> TargetRefusal:
         current_version=detail.current_version,
         captured_generation=detail.captured_generation,
         owner_generation=detail.owner_generation,
+        named_epoch=detail.named_epoch,
+        store_epoch=detail.store_epoch,
     )

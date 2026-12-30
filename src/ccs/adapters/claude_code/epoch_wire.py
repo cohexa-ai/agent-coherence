@@ -13,9 +13,10 @@ read:
   answer to any other request is what it always was;
 - a commit sends that number back as ``epoch_token``.
 
-The token is carried and not compared: no registry in this package declares
-that its commits compare it, so a commit is admitted whatever it names, and one
-that names none as well.
+A coordinator whose state is in Postgres compares the token in the step that
+commits, and refuses an old one. It also refuses a commit that names none, when
+it serves another address than loopback. On SQLite and in memory the token is
+carried and not compared.
 """
 
 from __future__ import annotations

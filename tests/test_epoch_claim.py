@@ -234,8 +234,8 @@ def test_a_declaration_that_cannot_be_read_is_no_no(commit: _Commit, call: str) 
 
 
 @pytest.mark.parametrize("reason", _REASONS)
-def test_each_reason_comes_back_from_every_commit(reason: str) -> None:
-    detail = ConflictDetail(reason=reason, current_version=1)
+def test_each_reason_comes_back_from_every_commit_with_the_two_numbers(reason: str) -> None:
+    detail = ConflictDetail(reason=reason, current_version=1, named_epoch="5", store_epoch="7")
     for name, (commit, _) in _COMMITS.items():
         if name == "commit":
             continue
@@ -243,13 +243,13 @@ def test_each_reason_comes_back_from_every_commit(reason: str) -> None:
         path = _file(service)
         answer = commit(service, path, _CLAIM)
         told = {
-            "commit_cas": lambda a: a.reason,
-            "session_commit": lambda a: a.reason,
-            "commit_all": lambda a: a.per_artifact[path].reason,
-            "session_commit_all": lambda a: a.per_artifact[path].reason,
-            "commit_if_basis": lambda a: a.answer.target.reason,
+            "commit_cas": lambda a: a,
+            "session_commit": lambda a: a,
+            "commit_all": lambda a: a.per_artifact[path],
+            "session_commit_all": lambda a: a.per_artifact[path],
+            "commit_if_basis": lambda a: a.answer.target,
         }[name](answer)
-        assert told == reason, name
+        assert (told.reason, told.named_epoch, told.store_epoch) == (reason, "5", "7"), name
         assert service.registry.get_artifact(path).version == 1, name
 
 
