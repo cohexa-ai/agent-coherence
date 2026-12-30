@@ -53,7 +53,7 @@ def record_approval(vol: CoherentVolume, review):
 
 Check for `CasCommitResult` (written) or `BasisCommitAnswer` (held). On a hold, re-read and re-derive when its `recovery` is `rederive`, and retry when it is `retry`. On `CommitUnconfirmed`, read the target again and retry when the write is absent. [Basis checks](https://github.com/cohexa-ai/agent-coherence/blob/v0.18.0/docs/guide.md#basis-check)
 
-The coordinator runs on one machine and uses MESI-style invalidation and optimistic concurrency control (OCC). CI model-checks 10 TLA+ specifications on small bounded models.
+The coordinator runs on one machine and uses MESI-style invalidation and optimistic concurrency control (OCC). CI model-checks 11 TLA+ specifications on small bounded models.
 Protection covers participating tools on one machine and the inputs you track. A local write cannot confirm an external outcome.
 
 [What it guarantees](https://github.com/cohexa-ai/agent-coherence/blob/v0.18.0/docs/guide.md#what-it-guarantees) · [Coherent workspace](https://github.com/cohexa-ai/agent-coherence/blob/v0.18.0/docs/guide.md#coherent-workspace-coherentvolume) · [MCP tools](https://github.com/cohexa-ai/agent-coherence/blob/v0.18.0/docs/guide.md#stale-write-guard-fs-mcp-server) · [Limits](https://github.com/cohexa-ai/agent-coherence/blob/v0.18.0/docs/guide.md#limits-and-boundaries) · [Benchmarks](https://github.com/cohexa-ai/agent-coherence/blob/v0.18.0/docs/reproduce.md#real-workload-benchmarks) · [TLA+ models](https://github.com/cohexa-ai/agent-coherence/blob/v0.18.0/formal/tla/README.md) · [Security](https://github.com/cohexa-ai/agent-coherence/blob/v0.18.0/docs/security.md)
