@@ -356,6 +356,15 @@ def test_a_race_in_which_no_commit_met_an_advance_is_reported_as_one(
         run(_FileComparesTheEpoch, "stale")
 
 
+def test_the_race_is_run_again_until_a_commit_meets_an_advance(
+    run: Callable[..., None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    met = iter([0, 0, 1])
+    monkeypatch.setattr(kit, "_commits_that_met_an_advance", lambda _commits, _open_registry: next(met))
+    run(_FileComparesTheEpoch, "stale")
+    assert list(met) == []
+
+
 @pytest.mark.parametrize("scenario", _SCENARIOS)
 def test_a_store_that_does_not_say_it_takes_a_held_commit_is_told_so(run: Callable[..., None], scenario: str) -> None:
     """The coordinator would refuse each commit under a grant on it."""
