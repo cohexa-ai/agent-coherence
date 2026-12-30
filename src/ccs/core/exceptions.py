@@ -1872,7 +1872,8 @@ class CasIndeterminate(CommitUnconfirmed):
     store, so it may or may not have landed. It is not retry-eligible on its
     own: re-read what the call would have changed first. For a commit that is
     the artifact's commit token; for a grant or transient change, the agent's
-    row; for a session capture, the session's pins.
+    row; for a session capture, the session's pins; for an advance of the
+    coordinator epoch, the epoch.
 
     An unconfirmed commit, so it carries :data:`COMMIT_UNCONFIRMED_REASON`.
     ``artifact_id`` and ``cause`` are as on :class:`CasRetryable`; the message

@@ -118,7 +118,7 @@ DECIDE_FUNCTION = "decide_commit_cas"
 # data. Under a version no release carries yet, applying the upgrade script
 # again installs a new function or a changed body, never a changed header or
 # table.
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 # The private SQLSTATEs of the functions' own refusals. Class CC is not one
 # Postgres uses, so no server error can be mistaken for one of these.
@@ -130,6 +130,8 @@ OUTSIDE_REQUEST_SQLSTATE = "CC005"
 REGISTRATION_REFUSED_SQLSTATE = "CC006"
 FORGET_REFUSED_SQLSTATE = "CC007"
 EFFECT_INPUT_SQLSTATE = "CC008"
+# A read or an advance of the coordinator epoch in a tenant that has none.
+MISSING_EPOCH_SQLSTATE = "CC010"
 # The upgrade script's own refusal: a caller that does not own the schema, a
 # store it does not move, a role the store's functions are not granted to, or a
 # new object that grants more than provisioning does. No function the binding
@@ -146,6 +148,9 @@ FOREIGN_WRITE_COLUMNS = {outcome: f"{outcome}_count" for outcome in FOREIGN_WRIT
 # ever written for it, so no function can reach these rows.
 SENTINEL_TENANT_ID = "__ccs_store__"
 STORE_INCARNATION_ARTIFACT_ID = "__ccs_store_incarnation__"
+
+# The longest reason an advance of the coordinator epoch keeps.
+EPOCH_REASON_MAX_CHARS = 500
 
 _ONE_WRITER_INDEX = "agent_states_one_me_holder"
 
@@ -192,6 +197,9 @@ _EFFECT_READ_ARG_TYPES = "text, text"
 _EFFECT_BASIS_ARG_TYPES = "text, text[], text[]"
 _EFFECT_BEGIN_ARG_TYPES = "text, text, text, text, text, text, text, double precision, text[], text[], jsonb"
 _EFFECT_SETTLE_ARG_TYPES = "text, text, text, double precision, text, text"
+_START_EPOCH_ARG_TYPES = "text"
+_CURRENT_EPOCH_ARG_TYPES = "text"
+_ADVANCE_EPOCH_ARG_TYPES = "text, text"
 _SCHEMA_VERSION_SIG = "{sch}." + SCHEMA_VERSION_FUNCTION + "()"
 
 
@@ -292,6 +300,7 @@ _FUNCTION_FIELDS = {
     "forget_refused": FORGET_REFUSED_SQLSTATE,
     "effect_input_invalid": EFFECT_INPUT_SQLSTATE,
     "missing_artifact": MISSING_ARTIFACT_SQLSTATE,
+    "missing_epoch": MISSING_EPOCH_SQLSTATE,
     "handoff": HANDOFF_TRIGGER,
     "ended_statuses": _sql_quoted(sorted(TRANSFER_ENDED_STATUSES)),
     "holder_states": _HOLDER_STATES_SQL,

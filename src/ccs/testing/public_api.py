@@ -78,7 +78,14 @@ _EXIT_FAILED = 1  # argparse exits 2 on arguments it does not understand
 _REFERENCE_REGISTRY = ("ccs/coordinator/sqlite_registry.py", "SqliteArtifactRegistry")
 _REGISTRY_PROTOCOLS = (
     "ccs/coordinator/registry_protocol.py",
-    ("RegistryBase", "SqliteExtended", "ForeignWriteDetection", "EffectRecordStore", "LivenessSweepStore"),
+    (
+        "RegistryBase",
+        "SqliteExtended",
+        "ForeignWriteDetection",
+        "EffectRecordStore",
+        "LivenessSweepStore",
+        "CoordinatorEpochStore",
+    ),
 )
 _WRITE_EVIDENCE_ATTRIBUTES = frozenset({"_guard_writable", "_durable_txn"})
 # The names a method reads the reference registry's class-level constants through.

@@ -42,7 +42,13 @@ from ccs.coordinator.postgres import _vocab, provisioning
 from ccs.coordinator.postgres import registry as pg_registry
 from ccs.coordinator.postgres.registry import PostgresArtifactRegistry, PostgresRegistryConfig
 from ccs.coordinator.registry import ArtifactRegistry
-from ccs.coordinator.registry_protocol import ForeignWriteDetection, LivenessSweepStore, RegistryBase, SqliteExtended
+from ccs.coordinator.registry_protocol import (
+    CoordinatorEpochStore,
+    ForeignWriteDetection,
+    LivenessSweepStore,
+    RegistryBase,
+    SqliteExtended,
+)
 from ccs.coordinator.sqlite_registry import SqliteArtifactRegistry
 from ccs.core.basis import EffectBasisMember
 from ccs.core.exceptions import (
@@ -247,11 +253,15 @@ class _DroppingConnection:
 @dataclass
 class _ScriptedConnection:
     """A live connection whose bind statement answers ``row`` or fails with
-    ``sqlstate``."""
+    ``sqlstate``, and whose store holds ``epoch`` as the tenant's number. It
+    keeps the name of every function called on it, in order."""
 
     row: tuple = ()
     sqlstate: str | None = None
+    epoch: int = 100
     closed: bool = False
+    description: object = "one column"
+    called: list[str] = field(default_factory=list)
 
     def cursor(self):
         return self
@@ -262,7 +272,8 @@ class _ScriptedConnection:
     def __exit__(self, *exc: object) -> None:
         return None
 
-    def execute(self, *args: object) -> None:
+    def execute(self, sql: str, *args: object) -> None:
+        self.called += re.findall(rf"{_SCHEMA}\.(\w+)\(", sql)
         if self.sqlstate is not None:
             error = _FakeDriverError("canceling statement due to lock timeout")
             error.sqlstate = self.sqlstate
@@ -270,6 +281,12 @@ class _ScriptedConnection:
 
     def fetchone(self) -> tuple:
         return self.row
+
+    def fetchall(self) -> list[tuple]:
+        return [(None, [], [])] if self.called[-1] == "capture_version_vector" else [(self.epoch,)]
+
+    def close(self) -> None:
+        self.closed = True
 
 
 def _bind_probe() -> PostgresArtifactRegistry:
@@ -304,7 +321,7 @@ def test_a_session_without_the_configured_timeouts_is_refused() -> None:
     bounded = _ScriptedConnection(row=("read committed", 1500, 3500, provisioning.SCHEMA_VERSION, token, True, False, "on", "on"))
     reg = _bind_probe()
     reg._check_session(bounded)  # noqa: SLF001
-    assert reg.coordinator_epoch == UUID(int=5).hex
+    assert reg.store_incarnation == UUID(int=5).hex
 
 
 def _bound_to(token: str) -> PostgresArtifactRegistry:
@@ -381,9 +398,11 @@ def _bind_row(
 @dataclass
 class _RecordingDriver:
     """A driver whose connect records its arguments, then hands out a live
-    connection answering ``row``, or fails when there is none."""
+    connection answering ``row`` and ``epoch``, or fails when there is no
+    row."""
 
     row: tuple | None = None
+    epoch: int = 100
     connects: list[tuple[tuple, dict]] = field(default_factory=list)
     Error = _FakeDriverError
     InterfaceError = _FakeInterfaceError
@@ -393,7 +412,7 @@ class _RecordingDriver:
         self.connects.append((args, kwargs))
         if self.row is None:
             raise _FakeDriverError("could not connect to server")
-        return _ScriptedConnection(row=self.row)
+        return _ScriptedConnection(row=self.row, epoch=self.epoch)
 
 
 def test_the_password_is_its_own_connect_argument_never_part_of_the_dsn() -> None:
@@ -454,14 +473,14 @@ def test_a_store_of_a_later_version_asks_for_a_newer_package() -> None:
 def test_more_privilege_than_the_coordinator_role_is_refused_only_when_required() -> None:
     lenient = _bind_probe()
     lenient._check_session(_ScriptedConnection(row=_bind_row(over_privileged=True)))  # noqa: SLF001
-    assert lenient.coordinator_epoch == UUID(int=5).hex
+    assert lenient.store_incarnation == UUID(int=5).hex
 
     strict = _bind_probe()
     strict._config = _config(require_app_role=True)  # noqa: SLF001
     with pytest.raises(pg_registry.PostgresBindingError, match=_PRIVILEGE_RULE):
         strict._check_session(_ScriptedConnection(row=_bind_row(over_privileged=True)))  # noqa: SLF001
     strict._check_session(_ScriptedConnection(row=_bind_row()))  # noqa: SLF001
-    assert strict.coordinator_epoch == UUID(int=5).hex
+    assert strict.store_incarnation == UUID(int=5).hex
 
 
 def test_a_call_after_close_is_refused_without_dialling() -> None:
@@ -488,6 +507,158 @@ def test_every_bind_reads_the_servers_durability_settings(caplog) -> None:
         reg._check_session(_ScriptedConnection(row=("read committed", 1500, 3500, provisioning.SCHEMA_VERSION, token, True, False, "off", "on")))  # noqa: SLF001
     assert reg._bind_durability == ("off", "on")  # noqa: SLF001
     assert ["fsync off" in record.getMessage() for record in caplog.records] == [True]
+
+
+def _bound_registry(driver: _RecordingDriver) -> PostgresArtifactRegistry:
+    """A registry bound through ``driver``, as its constructor binds one."""
+    reg = _bind_probe()
+    reg._pg, reg._lock, reg._captured = driver, threading.RLock(), {}  # noqa: SLF001 - a store-less registry
+    reg._conn = reg._connect()  # noqa: SLF001
+    return reg
+
+
+def test_the_first_bind_starts_the_epoch_and_a_reconnect_only_reads_it() -> None:
+    """Only a registry that holds no number may ask the store to write one:
+    after that the number is read, so a row that went missing is refused
+    rather than written again."""
+    driver = _RecordingDriver(row=_bind_row(), epoch=100)
+    reg = _bound_registry(driver)
+    assert (reg._conn.called, reg.coordinator_epoch) == (["schema_version", "start_epoch"], "100")  # noqa: SLF001
+
+    reg._conn.closed, driver.epoch = True, 101  # noqa: SLF001 - the server dropped it, and an advance ran meanwhile
+    assert reg.current_epoch() == "101"
+    assert reg._conn.called == ["schema_version", "current_epoch", "current_epoch"]  # noqa: SLF001
+
+
+def test_a_store_that_answers_a_lower_epoch_is_refused_until_it_is_advanced() -> None:
+    """A lower number means the store went back to an earlier state. The
+    registry refuses every call on it, keeps the number it read, and serves
+    again once an advance has put the store above that number."""
+    driver = _RecordingDriver(row=_bind_row(), epoch=100)
+    reg = _bound_registry(driver)
+    reg._conn.closed, driver.epoch = True, 99  # noqa: SLF001
+    for _ in range(2):
+        with pytest.raises(pg_registry.PostgresBindingError, match="went back to an earlier state") as refused:
+            reg.current_epoch()
+        told = str(refused.value)
+        assert "99" in told and "100" in told and f"SELECT {_SCHEMA}.advance_epoch(" in told
+        assert (reg.coordinator_epoch, reg._conn.closed) == ("100", True)  # noqa: SLF001
+
+    driver.epoch = 500
+    assert (reg.current_epoch(), reg.coordinator_epoch) == ("500", "500")
+
+
+def test_a_lower_epoch_on_a_live_connection_is_refused_too() -> None:
+    driver = _RecordingDriver(row=_bind_row(), epoch=100)
+    reg = _bound_registry(driver)
+    reg._conn.epoch = 99  # noqa: SLF001
+    with pytest.raises(pg_registry.PostgresBindingError, match="went back to an earlier state"):
+        reg.current_epoch()
+    assert reg.coordinator_epoch == "100"
+
+
+def test_an_advance_that_stays_below_the_number_read_before_says_it_was_made() -> None:
+    """The store went back, and one advance did not reach the number this
+    registry read before. The store has kept the advance, so the caller is
+    told so, and can tell this error from one where nothing was written."""
+    reg = _bound_registry(_RecordingDriver(row=_bind_row(), epoch=100))
+    reg._conn.epoch = 99  # noqa: SLF001
+    with pytest.raises(pg_registry.PostgresBindingError) as refused:
+        reg.advance_epoch("restored from a dump")
+    assert str(refused.value).startswith("the advance to 99 was made and recorded, but ")
+    assert "below the 100 this registry read before" in str(refused.value)
+    assert reg.coordinator_epoch == "100"
+
+    with pytest.raises(pg_registry.PostgresBindingError) as read:
+        reg.current_epoch()
+    assert "the advance" not in str(read.value)
+
+
+def test_a_tenant_without_an_epoch_is_a_typed_refusal() -> None:
+    reg = _bound_registry(_RecordingDriver(row=_bind_row()))
+    reg._conn.sqlstate = provisioning.MISSING_EPOCH_SQLSTATE  # noqa: SLF001
+    for call in (reg.current_epoch, lambda: reg.advance_epoch("a drill")):
+        with pytest.raises(pg_registry.PostgresBindingError, match="no coordinator epoch") as refused:
+            call()
+        assert refused.value.sqlstate == provisioning.MISSING_EPOCH_SQLSTATE
+
+
+@pytest.mark.parametrize("lost", [False, True], ids=["timed-out", "lost"])
+def test_a_bind_that_cannot_read_the_epoch_closes_its_connection_and_is_retryable(monkeypatch, lost: bool) -> None:
+    """Asking the store to start the number again is safe, so an answer lost
+    or timed out there is retryable, as the bind check's own is."""
+    opened: list[_ScriptedConnection] = []
+
+    class _FailsOnTheEpoch(_ScriptedConnection):
+        def execute(self, sql: str, *args: object) -> None:
+            opened.append(self)
+            if "start_epoch" in sql and lost:
+                self.closed = True
+                raise _FakeDriverError("the connection is closed")
+            self.sqlstate = "55P03" if "start_epoch" in sql else None
+            super().execute(sql, *args)
+
+    monkeypatch.setitem(globals(), "_ScriptedConnection", _FailsOnTheEpoch)
+    with pytest.raises(CasRetryable):
+        _bound_registry(_RecordingDriver(row=_bind_row()))
+    assert opened and all(conn.closed for conn in opened)
+
+
+def test_reading_the_epoch_property_takes_no_lock_and_sends_nothing() -> None:
+    """``begin_session`` reads it once its cut is pinned, where a failed read
+    would report an opened session as an error."""
+    reg = _bound_registry(_RecordingDriver(row=_bind_row()))
+    tracker = _TrackingRLock()
+    reg._lock, reg._conn = tracker, _FailingConnection()  # noqa: SLF001
+    assert reg.coordinator_epoch == "100"
+    assert tracker.events == []
+
+
+def test_a_capture_reads_the_epoch_before_it_takes_the_cut() -> None:
+    """In the other order an advance between the two would mark a cut taken
+    before it with the number that came after it."""
+    driver = _RecordingDriver(row=_bind_row())
+    reg = _bound_registry(driver)
+    reg._conn.epoch = 101  # noqa: SLF001
+    assert reg.capture_version_vector([], "token") == {}
+    assert reg._conn.called[-2:] == ["current_epoch", "capture_version_vector"]  # noqa: SLF001
+    assert reg.coordinator_epoch == "101"
+
+
+def test_an_advance_answers_the_new_epoch_and_keeps_it() -> None:
+    reg = _bound_registry(_RecordingDriver(row=_bind_row()))
+    reg._conn.epoch = 101  # noqa: SLF001
+    assert (reg.advance_epoch("the host is gone"), reg.coordinator_epoch) == ("101", "101")
+    assert reg._conn.called[-1] == "advance_epoch"  # noqa: SLF001
+
+
+@pytest.mark.parametrize(
+    "reason", [None, 7, b"r", "", " \t\n", "a\x00b", "a\ud800", "r" * (_vocab.EPOCH_REASON_MAX_CHARS + 1)]
+)
+def test_an_advance_without_a_usable_reason_is_refused_before_the_lock_or_the_store(reason: object) -> None:
+    reg = _unbound()
+    tracker = _TrackingRLock()
+    reg._lock, reg._conn = tracker, _FailingConnection()  # noqa: SLF001
+    with pytest.raises(ValueError, match="reason"):
+        reg.advance_epoch(reason)
+    assert tracker.events == []
+
+
+def test_an_advance_whose_answer_was_lost_is_reported_as_unknown_and_not_sent_again() -> None:
+    reg = _bound_registry(_RecordingDriver(row=_bind_row()))
+    reg._conn = lost = _DroppingConnection()  # noqa: SLF001
+    with pytest.raises(CasIndeterminate):
+        reg.advance_epoch("the host is gone")
+    assert lost.closed and reg.coordinator_epoch == "100"
+
+
+def test_only_the_binding_offers_the_epoch_capability(tmp_path: Path) -> None:
+    """The shipped registries keep a random label that never moves, so a
+    caller finds nothing to advance on them."""
+    assert isinstance(_unbound(), CoordinatorEpochStore)
+    with SqliteArtifactRegistry(tmp_path / "epoch.db") as sqlite_registry:
+        for shipped in (sqlite_registry, ArtifactRegistry()):
+            assert not isinstance(shipped, CoordinatorEpochStore), type(shipped).__name__
 
 
 def test_an_unbound_registry_satisfies_the_protocol_check() -> None:
@@ -665,6 +836,7 @@ def test_the_mutation_scan_sees_a_direct_write(source: str) -> None:
     sorted(
         set(MEMBER_CLASSIFICATION) - {"coordinator_epoch", "retention_meta"} - POSTGRES_STORELESS_MEMBERS
         | {name for name in dir(LivenessSweepStore) if not name.startswith("_")}
+        | {name for name in dir(CoordinatorEpochStore) if not name.startswith("_")}
     ),
 )
 def test_hosted_members_take_the_registry_lock(member: str) -> None:
@@ -867,7 +1039,7 @@ def test_reconnect_refuses_a_different_store_incarnation(store) -> None:
     from ccs.coordinator.postgres.registry import PostgresBindingError  # noqa: PLC0415
 
     reg = store.registry()
-    first = reg.coordinator_epoch
+    first = reg.store_incarnation
     assert UUID(first).hex == first
     with store.owner() as conn:
         conn.execute("SELECT pg_terminate_backend(%s)", (_backend_pid(reg),))
@@ -877,7 +1049,7 @@ def test_reconnect_refuses_a_different_store_incarnation(store) -> None:
         reg.get_state_map(uuid4())
     with pytest.raises(PostgresBindingError, match="incarnation"):
         reg.get_state_map(uuid4())
-    assert reg.coordinator_epoch == first
+    assert reg.store_incarnation == first
 
 
 def _signature_of(schema: str, function: str) -> str:

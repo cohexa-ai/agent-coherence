@@ -1927,6 +1927,29 @@ def test_a_first_postgres_start_pins_a_minted_tenant_and_a_second_start_serves_o
 
 
 @pytest.mark.real_substrate
+def test_a_restarted_coordinator_answers_the_epoch_the_store_was_advanced_to(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    dsn = owner_dsn()  # first: it skips, naming the variable, before the driver is needed
+    _folds_no_names()
+    _hold_the_workspace_lock(tmp_path)
+    answered: list[str] = []
+    with app_role_store(dsn) as store:
+        _select_store(monkeypatch, store)
+        for _ in range(2):
+            server = CoordinatorHTTPServer(tmp_path, port=0, holds_workspace_lock=True)
+            try:
+                server.serve_in_thread()
+                answered.append(server.registry.coordinator_epoch)
+                if len(answered) == 1:
+                    answered.append(server.registry.advance_epoch("before the restart"))
+            finally:
+                server.shutdown()
+    started, advanced, restarted = answered
+    assert restarted == advanced and int(advanced) > int(started)
+
+
+@pytest.mark.real_substrate
 def test_a_pin_copied_into_another_root_is_refused_as_moved(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     dsn = owner_dsn()  # first: it skips, naming the variable, before the driver is needed
     _folds_no_names()
@@ -2039,7 +2062,7 @@ def test_a_postgres_backed_status_names_the_store_at_every_tier_and_degrades_onc
         assert body["registry_backend"] == "postgres", tier
         # A literal, not the binding's constant: a schema move must be a
         # visible edit here, as it is in the SQLite bodies the corpus pins.
-        assert body["registry_schema_version"] == 3, tier
+        assert body["registry_schema_version"] == 4, tier
         assert "degraded" not in body, tier
     status, body = closed
     assert status == 200 and body["degraded"] is True, body

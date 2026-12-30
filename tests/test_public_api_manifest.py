@@ -302,6 +302,9 @@ _PROTOCOL = """\
     class LivenessSweepStore(Protocol):
         def _private_member(self): ...
 
+    class CoordinatorEpochStore(Protocol):
+        def _private_member(self): ...
+
     class Unrelated(Protocol):
         def not_a_registry_member(self): ...
     """

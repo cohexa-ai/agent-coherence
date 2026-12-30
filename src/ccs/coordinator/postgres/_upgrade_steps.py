@@ -90,7 +90,35 @@ CREATE TABLE IF NOT EXISTS {sch}.forgotten_agents (
     CHECK (tenant_id <> '__ccs_store__')
 );"""
 
+_COORDINATOR_EPOCH_V4 = """\
+-- The coordinator epoch: one number per tenant, which only rises. A
+-- coordinator's first bind to a tenant writes the row, and advance_epoch alone
+-- moves it. No foreign key: the number is the tenant's, not an artifact's. The
+-- calling role cannot read this table.
+CREATE TABLE IF NOT EXISTS {sch}.coordinator_epochs (
+    tenant_id text NOT NULL,
+    epoch     bigint NOT NULL,
+    PRIMARY KEY (tenant_id),
+    CHECK (tenant_id <> '__ccs_store__'),
+    CHECK (epoch > 0)
+);
+
+-- Coordinator epoch advances: for each one the number it set, the reason its
+-- caller gave, the login that called and the store's clock. A row is never
+-- changed and never removed. The calling role cannot read this table.
+CREATE TABLE IF NOT EXISTS {sch}.epoch_advances (
+    tenant_id   text NOT NULL,
+    epoch       bigint NOT NULL,
+    reason      text NOT NULL,
+    advanced_by text NOT NULL,
+    advanced_at bigint NOT NULL,
+    PRIMARY KEY (tenant_id, epoch),
+    CHECK (tenant_id <> '__ccs_store__'),
+    CHECK (reason ~ '[^[:space:]]' AND char_length(reason) <= 500)
+);"""
+
 UPGRADE_STEPS = (
     UpgradeStep(version=2, tables=("effect_records",), ddl=_EFFECT_RECORDS_V2),
     UpgradeStep(version=3, tables=("forgotten_agents",), ddl=_FORGOTTEN_AGENTS_V3),
+    UpgradeStep(version=4, tables=("coordinator_epochs", "epoch_advances"), ddl=_COORDINATOR_EPOCH_V4),
 )

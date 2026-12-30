@@ -258,8 +258,10 @@ class VersionedContent:
       on the success surface because forensic consumers need it (omitting it
       would bake a surface change into the first consumer's contract) and it is
       also the T-expiry reference.
-    - ``coordinator_epoch`` is the store's epoch, stamped on every answer so a
-      consumer can pin which store-incarnation served the bytes.
+    - ``coordinator_epoch`` is the epoch the registry answered under, stamped
+      on every answer: a random label of the store on SQLite and in memory, and
+      on Postgres the tenant's number, which only rises and does not name the
+      store.
 
     The current version is never served here (``read_at_version`` rejects
     ``version == current`` with ``current_version``): this is a HISTORY surface.
@@ -295,10 +297,10 @@ class VersionedReadRejection:
       point the reason was decided, or ``None`` when it genuinely cannot be known
       (``unknown_artifact`` — there is no current version for a missing
       artifact). The single-scope read means a racing commit cannot mislabel it.
-    - ``coordinator_epoch`` is the store's epoch — ALWAYS populated (``str``,
-      never ``None``): the registry always has one, even for ``unknown_artifact``
-      (the artifact may be missing; the store is not), so every rejection tells
-      the consumer which store answered.
+    - ``coordinator_epoch`` is the epoch the registry answered under, as on
+      :class:`VersionedContent` — ALWAYS populated (``str``, never ``None``): the
+      registry always has one, even for ``unknown_artifact`` (the artifact may be
+      missing; the store is not).
     """
 
     reason: str
@@ -339,11 +341,9 @@ class SnapshotSession:
     - ``cut`` is the pinned version-vector ``{artifact_id: version}`` — the
       consistent cut, one entry per read-set member, captured atomically. This is
       the load-bearing inspectable surface (see the R11 note above).
-    - ``coordinator_epoch`` is the store's epoch, stamped to mirror
-      :class:`VersionedContent` / :class:`VersionedReadRejection` so a consumer
-      can pin which store-incarnation captured the cut (a durable sqlite session
-      survives restart only within the same epoch; an in-memory session does
-      not survive at all — R6).
+    - ``coordinator_epoch`` is the epoch the cut was captured under, as on
+      :class:`VersionedContent` (a durable sqlite session survives restart only
+      within the same epoch; an in-memory session does not survive at all — R6).
     - ``retain_versions`` is the deployment branch indicator: ``True`` when the
       store retains bodies durably (the LAZY serve branch — Unit 3 serves pinned
       bytes from ``artifact_versions``); ``False`` for the ``content=None`` /
@@ -388,9 +388,8 @@ class DataPlaneDeferredRead:
       (the artifact metadata carries a hash even when the body is not retained),
       else ``None`` — a hint the data-plane fetch can verify against; never a
       body.
-    - ``coordinator_epoch`` is the store's epoch, stamped to mirror
-      :class:`VersionedContent` / :class:`SnapshotSession` so the caller can pin
-      which store-incarnation captured the cut.
+    - ``coordinator_epoch`` is the epoch at this read, not at the cut, as on
+      :class:`VersionedContent`.
     """
 
     artifact_id: UUID
@@ -508,8 +507,8 @@ class EffectHeld:
       With ``conflict.reason == "other_holder"`` (a peer holds the target, so no
       version changed) ``moved`` can be empty: nothing moved, but the commit
       could not land.
-    - ``coordinator_epoch`` mirrors the other session results so the caller can
-      pin which store-incarnation evaluated the gate.
+    - ``coordinator_epoch`` is the epoch the gate was evaluated under, as on
+      :class:`VersionedContent`.
     """
 
     moved: Mapping[UUID, "tuple[int, int | None]"]

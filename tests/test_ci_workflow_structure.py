@@ -928,6 +928,7 @@ REAL_PG_FILES = frozenset(
     {
         "tests/adapters/test_coherent_row.py",
         "tests/conformance/test_cross_process_coordinator.py",
+        "tests/conformance/test_pg_epoch.py",
         "tests/conformance/test_pg_fan_in.py",
         "tests/conformance/test_pg_three_leg_negative_controls.py",
         "tests/conformance/test_pg_tier1.py",

@@ -144,13 +144,6 @@ _DECLARED = {
             ),
         ),
         (
-            "coordinator_epoch as a rising number",
-            (
-                "It is the store's id, read when a connection opens. A store provisioned again gets another id, "
-                "and ids have no order."
-            ),
-        ),
-        (
             "more than one coordinator on a tenant",
             (
                 "Not supported. Each call is decided in the store, and what a coordinator does in several calls is "

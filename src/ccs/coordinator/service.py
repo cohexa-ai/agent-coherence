@@ -1175,11 +1175,15 @@ class CoordinatorService:
             # The ceiling reads THIS, not the heartbeat lease, so a live-heartbeat
             # session past the ceiling is still reaped (threat-model #3).
             self._session_created[session_token] = created_at_tick
+            # Read again under the hold: a registry whose store moves the epoch
+            # reads it as it takes the cut, and after the hold another request
+            # may have read a later one, which must not mark this cut.
+            epoch = self.registry.coordinator_epoch
         retain_versions, _policy = self.registry.retention_meta()
         return SnapshotSession(
             session_token=session_token,
             cut=result,
-            coordinator_epoch=self.registry.coordinator_epoch,
+            coordinator_epoch=epoch,
             retain_versions=retain_versions,
         )
 

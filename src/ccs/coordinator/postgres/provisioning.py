@@ -19,7 +19,8 @@ checkpoint writes, the transfer-record functions, ``register_artifact``,
 ``record_detection_tick``, ``record_detection_uncoverable``,
 ``record_foreign_write`` and ``clear_detection_edges``, and the effect-record
 functions ``effect_read``, ``effect_basis_view``, ``effect_begin_apply`` and
-``effect_settle_apply``), the commit decision
+``effect_settle_apply``, and the coordinator epoch's ``start_epoch``,
+``current_epoch`` and ``advance_epoch``), the commit decision
 ``decide_commit_cas`` that ``commit_cas`` calls, and their privileges.
 This module only emits text, as
 :func:`ccs.adapters.coherent_row.provisioning_sql` does: it imports no
@@ -272,6 +273,21 @@ to lowercase hex, the state to ``unknown``, ``confirmed`` or ``rejected``,
 and the settled fields present exactly when settled. No foreign key: a
 removal leaves the records, and nothing in the script prunes them.
 
+Coordinator epoch. ``coordinator_epochs`` keeps one number per tenant, which
+only rises, and ``epoch_advances`` one row per advance: the number it set, the
+reason given, the login that called and the store's clock. Provisioning writes
+neither. ``start_epoch`` writes a tenant's number at the store's clock when it
+has none, which a coordinator's first bind calls; ``current_epoch`` reads it;
+``advance_epoch`` sets it to one above the last or to the store's clock,
+whichever is higher, and writes the advance's row in the same transaction,
+with ``synchronous_commit`` on. A read or an advance in a tenant with no
+number raises :data:`MISSING_EPOCH_SQLSTATE`. No commit reads the number. A
+store restored from a dump has the dump's number until it is advanced once;
+that advance is above every number given out since the dump, once the store's
+clock is past the last of them. It is not if the clock was set back, if it runs
+behind the clock of the server that gave them out, or if the number had been
+advanced more often than once a second.
+
 Upgrading. :func:`render_upgrade_sql` moves a store at any earlier version to
 :data:`SCHEMA_VERSION`, in one transaction applied as this script is. Drain
 every workspace on the store first (``agent-coherence-coordinator
@@ -309,7 +325,7 @@ Layout. This module assembles the script. Each family's tables and functions
 are rendered by its own private module (commits, sessions, checkpoints,
 transfers, the artifact lifecycle, caller principals, heartbeats and agent
 records, the sweep, notices, foreign-write detection, conflict counts, effect
-records)
+records, the coordinator epoch)
 over the shared names in ``_vocab``, and joined here in a fixed order;
 :func:`_signatures` lists every function once, in the order REVOKE and GRANT
 name them, and GRANT leaves out the owner's own.
@@ -347,6 +363,7 @@ from ccs.coordinator.postgres._ddl_commits import (
 from ccs.coordinator.postgres._ddl_counters import render_counter_tables
 from ccs.coordinator.postgres._ddl_detection import render_detection_functions, render_detection_tables
 from ccs.coordinator.postgres._ddl_effects import render_effect_functions, render_effect_tables
+from ccs.coordinator.postgres._ddl_epoch import render_epoch_functions, render_epoch_tables
 from ccs.coordinator.postgres._ddl_lifecycle import render_lifecycle_functions, render_lifecycle_tables
 from ccs.coordinator.postgres._ddl_liveness import render_liveness_functions, render_liveness_tables
 from ccs.coordinator.postgres._ddl_notices import render_notice_functions, render_notice_tables
@@ -355,6 +372,7 @@ from ccs.coordinator.postgres._ddl_sessions import render_session_functions, ren
 from ccs.coordinator.postgres._ddl_transfers import render_transfer_functions, render_transfer_tables
 from ccs.coordinator.postgres._upgrade_steps import UPGRADE_STEPS
 from ccs.coordinator.postgres._vocab import (
+    _ADVANCE_EPOCH_ARG_TYPES,
     _ARBITRATION_ARG_TYPES,
     _BASIS_ARG_TYPES,
     _BIND_PRINCIPAL_ARG_TYPES,
@@ -365,6 +383,7 @@ from ccs.coordinator.postgres._vocab import (
     _CLEAR_TRANSIENT_ARG_TYPES,
     _COMMIT_ALL_ARG_TYPES,
     _CREATE_CHECKPOINT_ARG_TYPES,
+    _CURRENT_EPOCH_ARG_TYPES,
     _EFFECT_BASIS_ARG_TYPES,
     _EFFECT_BEGIN_ARG_TYPES,
     _EFFECT_READ_ARG_TYPES,
@@ -392,6 +411,7 @@ from ccs.coordinator.postgres._vocab import (
     _SESSION_LIST_ARG_TYPES,
     _SESSION_READ_ARG_TYPES,
     _SET_TRANSIENT_ARG_TYPES,
+    _START_EPOCH_ARG_TYPES,
     _SWEEP_CANDIDATES_ARG_TYPES,
     _SWEEP_PAIR_ARG_TYPES,
     _TRANSFER_ARG_TYPES,
@@ -406,6 +426,7 @@ from ccs.coordinator.postgres._vocab import (
     FORGET_REFUSED_SQLSTATE,
     GRANT_TRANSITION_FUNCTION,
     MISSING_ARTIFACT_SQLSTATE,
+    MISSING_EPOCH_SQLSTATE,
     NULL_COMPARAND_SQLSTATE,
     OUTCOME_ADMITTED,
     OUTCOME_BASIS_MOVED,
@@ -439,6 +460,7 @@ __all__ = [
     "DECIDE_FUNCTION",
     "GRANT_TRANSITION_FUNCTION",
     "MISSING_ARTIFACT_SQLSTATE",
+    "MISSING_EPOCH_SQLSTATE",
     "DUPLICATE_CHECKPOINT_SQLSTATE",
     "DUPLICATE_MEMBER_SQLSTATE",
     "EFFECT_INPUT_SQLSTATE",
@@ -582,6 +604,9 @@ def _signatures(sch: str) -> list[str]:
         f"{sch}.effect_basis_view({_EFFECT_BASIS_ARG_TYPES})",
         f"{sch}.effect_begin_apply({_EFFECT_BEGIN_ARG_TYPES})",
         f"{sch}.effect_settle_apply({_EFFECT_SETTLE_ARG_TYPES})",
+        f"{sch}.start_epoch({_START_EPOCH_ARG_TYPES})",
+        f"{sch}.current_epoch({_CURRENT_EPOCH_ARG_TYPES})",
+        f"{sch}.advance_epoch({_ADVANCE_EPOCH_ARG_TYPES})",
         _SCHEMA_VERSION_SIG.format(sch=sch),
     ]
 
@@ -615,6 +640,7 @@ def _render_tables(sch: str) -> str:
         render_notice_tables(sch),
         render_detection_tables(sch),
         render_counter_tables(sch),
+        render_epoch_tables(sch),
     )
     return "\n\n".join(slices)
 
@@ -642,6 +668,7 @@ def _render_families(sch: str) -> str:
         render_liveness_functions(sch),
         render_notice_functions(sch),
         render_detection_functions(sch),
+        render_epoch_functions(sch),
     )
     return "\n\n".join(slices)
 

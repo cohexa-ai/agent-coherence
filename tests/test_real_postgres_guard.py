@@ -43,6 +43,7 @@ _SEL = "tests.test_registry_selection"
 _XPC = "tests.conformance.test_cross_process_coordinator"
 _TIER1 = "tests.conformance.test_pg_tier1"
 _LEGS = "tests.conformance.test_pg_three_leg_negative_controls"
+_EPOCH = "tests.conformance.test_pg_epoch"
 _FAN = "tests.conformance.test_pg_fan_in"
 _PAIR = "tests.two_host.test_one_machine"
 _EFF = "tests.coordinator.test_registry_parity.TestEffectRecordContract"
@@ -933,6 +934,57 @@ MUST_PASS = frozenset(
         (_PAIR, "test_one_commit_wins_and_the_other_is_told_version_mismatch"),
         (_PAIR, "test_the_shipped_client_is_told_the_same"),
         (_PAIR, "test_negative_control_loses_a_write_without_the_version_check"),
+        # The coordinator epoch.
+        (_EPOCH, "test_the_first_bind_starts_the_epoch_at_the_stores_clock"),
+        (_EPOCH, "test_two_first_binds_at_once_start_one_epoch"),
+        (_EPOCH, "test_an_advance_changes_nothing_but_the_number_and_its_record"),
+        (_EPOCH, "test_the_store_refuses_a_bad_reason_and_keeps_the_number[blank]"),
+        (_EPOCH, "test_the_store_refuses_a_bad_reason_and_keeps_the_number[501-characters]"),
+        (_EPOCH, "test_every_advance_raises_the_epoch_and_leaves_its_record"),
+        (_EPOCH, "test_two_advances_at_once_give_two_numbers"),
+        (_EPOCH, "test_an_advance_is_seen_when_it_commits_and_nobody_waits_for_it"),
+        (_EPOCH, "test_a_session_carries_an_epoch_another_registry_advanced"),
+        (_EPOCH, "test_a_reconnect_and_a_new_process_keep_the_epoch"),
+        (_EPOCH, "test_a_store_that_lost_its_epoch_is_refused_and_a_fresh_bind_starts_it_again"),
+        (_EPOCH, "test_a_store_put_back_is_refused_until_it_is_advanced"),
+        (_EPOCH, "test_one_advance_after_a_restore_is_above_every_number_given_out_since"),
+        (_EPOCH, "test_a_burst_of_advances_outruns_the_clock_so_one_after_a_restore_can_fall_short"),
+        (_EPOCH, "test_an_advance_waits_for_its_commit_to_be_durable_whatever_the_session_asks"),
+        (_SEL, "test_a_restarted_coordinator_answers_the_epoch_the_store_was_advanced_to"),
+        # The upgrade from version 3.
+        (_PROV, "test_the_upgrade_keeps_every_row_and_matches_a_fresh_store[from-version-3]"),
+        (_PROV, "test_a_failure_anywhere_in_the_upgrade_leaves_the_store_as_it_was[from-version-3]"),
+        (_PROV, "test_two_concurrent_upgrades_both_end_at_the_current_version[from-version-3]"),
+        (_PROV, "test_the_upgrade_runs_for_the_owner_when_no_other_role_is_granted[from-version-3]"),
+        (_PROV, "test_the_upgrade_runs_as_the_schema_owner_and_refuses_any_other_role[from-version-3]"),
+        (_PROV, "test_the_scripts_names_resolve_in_pg_catalog_whatever_the_sessions_path[from-version-3]"),
+        (
+            _PROV,
+            "test_the_upgrade_refuses_a_default_privilege_that_widens_the_new_objects"
+            "[select-on-tables-from-version-3]",
+        ),
+        (
+            _PROV,
+            "test_the_upgrade_refuses_a_default_privilege_that_widens_the_new_objects"
+            "[select-to-the-role-from-version-3]",
+        ),
+        (
+            _PROV,
+            "test_the_upgrade_refuses_a_default_privilege_that_widens_the_new_objects"
+            "[execute-on-functions-from-version-3]",
+        ),
+        (
+            _PROV,
+            "test_the_upgrade_refuses_a_store_or_role_it_was_not_rendered_for"
+            "[version-4s-table-at-version-3]",
+        ),
+        (
+            _PROV,
+            "test_the_upgrade_refuses_a_store_or_role_it_was_not_rendered_for"
+            "[a-missing-table-at-version-3]",
+        ),
+        (_REG, "test_bind_refuses_an_older_store_naming_the_upgrade_then_binds_after_it[from-version-3]"),
+        (_REG, "test_an_upgrade_keeps_the_stores_incarnation_id[from-version-3]"),
     }
 )
 LIMITED_ROLE = (_ROW, "test_it_limited_role_cannot_disable_the_trigger")
@@ -955,6 +1007,7 @@ DSN_SKIP = "set CCS_TEST_PG_DSN (owner DSN) to run real Postgres tests"
 JOB_FILES = (
     "tests/adapters/test_coherent_row.py",
     "tests/conformance/test_cross_process_coordinator.py",
+    "tests/conformance/test_pg_epoch.py",
     "tests/conformance/test_pg_fan_in.py",
     "tests/conformance/test_pg_three_leg_negative_controls.py",
     "tests/conformance/test_pg_tier1.py",
