@@ -296,6 +296,7 @@ def _signatures(schema: str) -> tuple[str, ...]:
         f"{schema}.start_epoch(text)",
         f"{schema}.current_epoch(text)",
         f"{schema}.advance_epoch(text, text)",
+        f"{schema}.acquire_write(text, text, text, text, boolean, double precision)",
         f"{schema}.schema_version()",
     )
 
@@ -359,6 +360,7 @@ def _unqualified_references(statements: list[str], schema: str) -> list[str]:
         "clear_detection_edges",
         *_EFFECT_FUNCTIONS,
         *_EPOCH_FUNCTIONS,
+        "acquire_write",
         provisioning.SCHEMA_VERSION_FUNCTION,
     )
     pattern = re.compile(rf"(?:(\w+)\.)?\b({'|'.join(names)})\b")
@@ -1249,7 +1251,8 @@ def _assert_tenant_leads_the_catalog(cur) -> None:
     assert cur.fetchall() == [
         (name, "p_tenant_id", "text")
         for name in (
-            "adjust_checkpoint_pin_refcount", "advance_epoch", "bind_caller_principal", "capture_version_vector",
+            "acquire_write", "adjust_checkpoint_pin_refcount", "advance_epoch", "bind_caller_principal",
+            "capture_version_vector",
             "claim_checkpoint_registration", "clear_agent_transient", "clear_detection_edges", "commit_all",
             "commit_cas", "commit_cas_if_basis", "create_checkpoint", "current_epoch", "decide_commit_cas", "effect_basis_view", "effect_begin_apply",
             "effect_read", "effect_settle_apply", "evict_stale_notices",
@@ -1323,7 +1326,8 @@ def _assert_functions_hardened(cur, schema: str) -> None:
     )
     rows = cur.fetchall()
     assert [row[0] for row in rows] == [
-        "adjust_checkpoint_pin_refcount", "advance_epoch", "bind_caller_principal", "capture_version_vector",
+        "acquire_write", "adjust_checkpoint_pin_refcount", "advance_epoch", "bind_caller_principal",
+        "capture_version_vector",
         "claim_checkpoint_registration", "clear_agent_transient", "clear_detection_edges", "commit_all", "commit_cas",
         "commit_cas_if_basis", "create_checkpoint", "current_epoch", "decide_commit_cas", "effect_basis_view", "effect_begin_apply",
             "effect_read", "effect_settle_apply", "evict_stale_notices",
@@ -1633,6 +1637,7 @@ def _assert_role_boundaries(cur, schema: str) -> None:
         f"SELECT {schema}.start_epoch('t')",
         f"SELECT {schema}.current_epoch('t')",
         f"SELECT {schema}.advance_epoch('t', 'r')",
+        f"SELECT * FROM {schema}.acquire_write('t', 'a1', 'x', 'x', false, 1)",
         f"SELECT {schema}.schema_version()",
     ):
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
@@ -2673,7 +2678,7 @@ def test_the_upgrade_leaves_a_grant_on_an_older_object_alone(pg_dsn) -> None:
 
 # The table and the function first by name among those an upgrade adds to a
 # store at each earlier version, which are the ones its refusal names.
-_ADDED = ("coordinator_epochs", "advance_epoch")
+_ADDED = ("coordinator_epochs", "acquire_write")
 
 
 @pytest.mark.real_substrate

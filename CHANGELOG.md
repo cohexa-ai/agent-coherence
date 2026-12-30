@@ -147,6 +147,17 @@ gives each command.
   reason, are the store's clock**, where they were the coordinator host's. So is
   `tick` in the sweep's log line, which has none when the store's clock could
   not be read. On SQLite nothing changes.
+- **On Postgres, taking a file for writing is one call to the store.** The
+  coordinator sent several: reads of the file, its handoff and its holders, two
+  for each other agent's copy, and the grant itself. The store now does all of
+  it in one transaction, so a call that fails partway no longer leaves the
+  readers' copies ended with no writer. The order of the refusals and what each
+  one says are unchanged, and on SQLite nothing changes. A registry of your own
+  may offer the same as the `WriteAcquireStore` capability of
+  `ccs.coordinator.registry_protocol`, by naming `acquire_write` in its class
+  attribute `one_step_operations`, and need not. One that names it and does not
+  have it, or whose attribute cannot be read, has every request to take a file
+  for writing refused with `StoreStepUnavailable` (new in `ccs.core.exceptions`).
 - **The backend contract names two constructions that look like the one atomic
   step and are not:** one `UPDATE` guarded by the version, and a merge. They are
   in `R9_ATOMIC_BOUNDARY.anti_patterns`. It also says that a Tier 1 backend

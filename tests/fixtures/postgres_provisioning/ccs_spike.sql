@@ -2519,6 +2519,95 @@ BEGIN
 END;
 $ccs$;
 
+-- Take the artifact for writing: the checks and the grant in one call, after a
+-- forced write of its anchor, so no other write or handoff lands in between.
+-- In this order:
+--   * the giver of a live handoff is refused, by the session that gave it
+--     (handed_off: the successor and the version at transfer);
+--   * when asked to take a free artifact only, one another agent holds for
+--     writing is refused (other_holder: that agent);
+--   * every other agent's copy goes INVALID and is marked with what it was;
+--   * the caller goes EXCLUSIVE, and a handoff that was live is labelled
+--     completed when its successor writes, overtaken when anyone else does, at
+--     the caller's time, as every handoff's times are.
+-- Returns the version, and each agent ended with the state it had. A refusal
+-- changes nothing but the anchor's count. A missing artifact is a loud error.
+CREATE FUNCTION ccs_spike.acquire_write(
+    p_tenant_id text,
+    p_artifact_id text,
+    p_agent text,
+    p_identity text,
+    p_if_unheld boolean,
+    p_labelled_at double precision,
+    OUT outcome text,
+    OUT current_version bigint,
+    OUT holder text,
+    OUT successor text,
+    OUT version_at_transfer bigint,
+    OUT ended_agents text[],
+    OUT ended_states text[]
+)
+RETURNS record
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = ccs_spike, pg_temp
+AS $ccs$
+DECLARE
+    v_giver text;
+    v_agent text;
+    v_state text;
+BEGIN
+    UPDATE anchor SET forced_writes = forced_writes + 1
+        WHERE tenant_id = p_tenant_id AND artifact_id = p_artifact_id;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'ccs: no anchor row for artifact %', p_artifact_id
+            USING ERRCODE = 'CC001';
+    END IF;
+    SELECT a.version, t.giver, t.successor, t.version_at_transfer
+        INTO STRICT current_version, v_giver, successor, version_at_transfer
+        FROM artifacts a
+        LEFT JOIN transfer_records t
+          ON t.tenant_id = a.tenant_id AND t.artifact_id = a.artifact_id
+         AND t.version_at_transfer = a.version AND t.status NOT IN ('declined', 'withdrawn')
+        WHERE a.tenant_id = p_tenant_id AND a.artifact_id = p_artifact_id;
+    IF v_giver = p_identity THEN
+        outcome := 'handed_off'; RETURN;
+    END IF;
+    IF p_if_unheld THEN
+        SELECT s.agent INTO holder FROM agent_states s
+            WHERE s.tenant_id = p_tenant_id AND s.artifact_id = p_artifact_id
+              AND s.agent <> p_agent AND s.state IN ('MODIFIED', 'EXCLUSIVE');
+        IF FOUND THEN
+            outcome := 'other_holder'; RETURN;
+        END IF;
+    END IF;
+
+    ended_agents := '{}'; ended_states := '{}';
+    FOR v_agent, v_state IN
+        SELECT s.agent, s.state FROM agent_states s
+            WHERE s.tenant_id = p_tenant_id AND s.artifact_id = p_artifact_id
+              AND s.agent <> p_agent AND s.state <> 'INVALID'
+            ORDER BY s.agent COLLATE "C"
+    LOOP
+        PERFORM set_agent_transient(p_tenant_id, p_artifact_id, v_agent, CASE v_state WHEN 'SHARED' THEN 'SIA' WHEN 'EXCLUSIVE' THEN 'EIA' WHEN 'MODIFIED' THEN 'MSA' END, 0);
+        PERFORM set_agent_state(p_tenant_id, p_artifact_id, v_agent, 'INVALID', 'write', 0, false, false, false);
+        ended_agents := ended_agents || v_agent;
+        ended_states := ended_states || v_state;
+    END LOOP;
+    -- No other agent holds the artifact any more, and none can before this call
+    -- ends, so the transition does not refuse the grant.
+    SELECT g.outcome, g.holder INTO STRICT outcome, holder
+        FROM set_agent_state(p_tenant_id, p_artifact_id, p_agent, 'EXCLUSIVE', 'write', 0, false, false, false) g;
+    PERFORM clear_agent_transient(p_tenant_id, p_artifact_id, p_agent);
+    IF successor = p_identity THEN
+        PERFORM set_transfer_status(p_tenant_id, p_artifact_id, 'completed', NULL, p_labelled_at);
+    ELSIF successor IS NOT NULL THEN
+        PERFORM set_transfer_status(p_tenant_id, p_artifact_id, 'overtaken', p_identity, p_labelled_at);
+    END IF;
+END;
+$ccs$;
+
 -- The version of this script, so a binding can refuse a store it was not
 -- written for.
 CREATE FUNCTION ccs_spike.schema_version()
@@ -2581,6 +2670,7 @@ REVOKE ALL ON FUNCTION ccs_spike.effect_settle_apply(text, text, text, double pr
 REVOKE ALL ON FUNCTION ccs_spike.start_epoch(text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.current_epoch(text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.advance_epoch(text, text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION ccs_spike.acquire_write(text, text, text, text, boolean, double precision) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.schema_version() FROM PUBLIC;
 
 -- The store-incarnation sentinel: one id, minted by the server, on an
@@ -2643,6 +2733,7 @@ GRANT EXECUTE ON FUNCTION ccs_spike.effect_settle_apply(text, text, text, double
 GRANT EXECUTE ON FUNCTION ccs_spike.start_epoch(text) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.current_epoch(text) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.advance_epoch(text, text) TO CURRENT_USER;
+GRANT EXECUTE ON FUNCTION ccs_spike.acquire_write(text, text, text, text, boolean, double precision) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.schema_version() TO CURRENT_USER;
 GRANT SELECT ON ccs_spike.artifacts, ccs_spike.agent_states, ccs_spike.commit_tokens, ccs_spike.workspace_checkpoints, ccs_spike.workspace_checkpoint_members, ccs_spike.transfer_records, ccs_spike.heartbeats, ccs_spike.pending_notices, ccs_spike.foreign_write_counters, ccs_spike.foreign_write_observations, ccs_spike.foreign_write_uncoverable, ccs_spike.conflict_counters TO CURRENT_USER;
 GRANT USAGE ON SCHEMA ccs_spike TO CURRENT_USER;

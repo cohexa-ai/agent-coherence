@@ -134,8 +134,9 @@ _COMMIT_TRIGGER = "commit"
 class _TransitionFlags:
     """What a transition's trigger means, decided here from the shipped
     trigger sets and passed with each call, so the store keeps no copy of
-    them. A sweep is the one exception: it is decided in the store, which
-    holds what its own triggers mean (``_vocab._sweep_trigger_rows``)."""
+    them. A sweep and a write grant are the exceptions: each is decided in the
+    store, which holds what its own triggers mean
+    (``_vocab._sweep_trigger_rows``, ``_ddl_writes``)."""
 
     bumps_epoch: bool
     reclaims: bool

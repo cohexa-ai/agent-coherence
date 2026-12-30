@@ -26,6 +26,7 @@ from ccs.coordinator.registry_protocol import (
     TRANSFER_ENDED_STATUSES,
 )
 from ccs.core.exceptions import (
+    GIVER_FENCED_REASON,
     OTHER_HOLDER_REASON,
     STALE_READ_GENERATION_REASON,
     VERSION_MISMATCH_REASON,
@@ -74,13 +75,14 @@ def _render_role(name: str) -> str:
     return f'"{name}"'
 
 
-# The arbitration function's typed outcomes. Three alias the shipped reason
-# constants, so the words the SQL returns and the words a Python caller maps
-# them to are one symbol each.
+# The functions' typed outcomes. Four alias the shipped reason constants, so the
+# words the SQL returns and the words a Python caller maps them to are one
+# symbol each.
 OUTCOME_WIN = "win"
 OUTCOME_VERSION_MISMATCH = VERSION_MISMATCH_REASON
 OUTCOME_OTHER_HOLDER = OTHER_HOLDER_REASON
 OUTCOME_STALE_READ_GENERATION = STALE_READ_GENERATION_REASON
+OUTCOME_HANDED_OFF = GIVER_FENCED_REASON
 OUTCOME_CORRUPTION = "corruption"
 OUTCOME_NOT_HELD = "not_held"
 OUTCOME_BASIS_MOVED = "basis_moved"
@@ -200,6 +202,7 @@ _EFFECT_SETTLE_ARG_TYPES = "text, text, text, double precision, text, text"
 _START_EPOCH_ARG_TYPES = "text"
 _CURRENT_EPOCH_ARG_TYPES = "text"
 _ADVANCE_EPOCH_ARG_TYPES = "text, text"
+_ACQUIRE_WRITE_ARG_TYPES = "text, text, text, text, boolean, double precision"
 _SCHEMA_VERSION_SIG = "{sch}." + SCHEMA_VERSION_FUNCTION + "()"
 
 
@@ -284,6 +287,7 @@ _FUNCTION_FIELDS = {
     "basis_moved": OUTCOME_BASIS_MOVED,
     "version_mismatch": OUTCOME_VERSION_MISMATCH,
     "other_holder": OUTCOME_OTHER_HOLDER,
+    "handed_off": OUTCOME_HANDED_OFF,
     "win": OUTCOME_WIN,
     "not_held": OUTCOME_NOT_HELD,
     "stale_read_generation": OUTCOME_STALE_READ_GENERATION,

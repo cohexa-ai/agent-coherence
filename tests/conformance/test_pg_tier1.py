@@ -5,9 +5,10 @@
 
 In a race every contender is a process with its own registry, bound as the
 coordinator's own role, and the server shows all of them waiting before any may
-go on. Two groups differ. The timeout tests make their one commit in this
-process. The tests with two coordinators run each in a process of its own and
-order their steps with a barrier.
+go on. Three groups differ. The timeout tests and the tests of one write
+grant, whole or not at all, make their calls in this process. The tests that
+put one coordinator's step inside another's run each in a process of its own
+and order the steps with a barrier.
 
 The scenarios both registries share run in ``tests/coordinator/test_registry_parity.py``;
 there the two writers of a race are threads of one process, each with a
@@ -277,115 +278,221 @@ def test_a_call_that_waited_for_a_preemption_is_judged_after_it(store: races.Rac
 
 # --- two coordinators on one tenant -----------------------------------------------------
 #
-# More than one coordinator per tenant is not supported. The two tests below
-# record what happens today when there are two, so that a change is noticed.
-# They promise nothing.
+# More than one coordinator per tenant is not supported. These tests record two
+# cases that the store decides however many there are: which writer gets a free
+# file, and what a giver may write once its handoff has landed. The store checks
+# and grants in one call, so nothing lands in between. Each case has a control
+# in which the coordinator checks in one call and grants in a later one, as it
+# does on the registries whose own lock spans both.
+
+
+class _AsksInSteps(PostgresArtifactRegistry):
+    """The shipped binding, naming none of the calls its store takes whole, so
+    the coordinator checks and grants by itself."""
+
+    one_step_operations = frozenset()
 
 
 @dataclass(frozen=True)
-class _Coordinator:
-    """One coordinator service in a process of its own, and the agent it
-    writes for. Each answers how its commit ended and how a further
-    ``write(if_unheld=True)`` did, once nothing is forced any more."""
+class _Write:
+    """One coordinator, asked for a write. Answers the holder it was refused
+    for, the type of any other refusal, or None once the file is the agent's."""
 
     artifact: UUID
     agent: UUID
+    if_unheld: bool = True
 
-    def _write(self, service: CoordinatorService) -> None:
-        service.write(agent_id=self.agent, artifact_id=self.artifact, if_unheld=True)
-
-    def _commit_and_write_again(self, ctx: Any, service: CoordinatorService) -> tuple:
-        ctx.barrier_wait()
-        committed = _refusal(lambda: service.commit(agent_id=self.agent, artifact_id=self.artifact, content="new"))
-        ctx.barrier_wait()
-        return committed, _refusal(lambda: self._write(service))
-
-
-@dataclass(frozen=True)
-class _Interrupted(_Coordinator):
-    """Its ``check`` passes, and the other coordinator's whole step lands
-    before the write goes on to its grant."""
-
-    check: str
-
-    def __call__(self, ctx: Any, registry: PostgresArtifactRegistry) -> tuple:
-        service = CoordinatorService(registry)
-        check = getattr(service, self.check)
-
-        def pass_then_wait(*args: UUID) -> None:
-            check(*args)
-            ctx.barrier_wait()
-            ctx.barrier_wait()
-
-        setattr(service, self.check, pass_then_wait)
-        self._write(service)
-        setattr(service, self.check, check)
-        return self._commit_and_write_again(ctx, service)
-
-
-@dataclass(frozen=True)
-class _InBetween(_Coordinator):
-    """Its whole step runs inside the other's: a write of its own, or taking
-    the artifact over from ``giver``."""
-
-    giver: UUID | None = None
-
-    def __call__(self, ctx: Any, registry: PostgresArtifactRegistry) -> tuple:
-        service = CoordinatorService(registry)
-        ctx.barrier_wait()
-        if self.giver is None:
-            self._write(service)
-        else:
-            (outcome,) = service.transfer(
-                giver=self.giver, successor=self.agent, holders={self.artifact: self.giver}, successor_known=True
+    def __call__(self, ctx: Any, registry: PostgresArtifactRegistry) -> UUID | type[CoherenceError] | None:
+        ctx.delay()
+        try:
+            CoordinatorService(registry).write(
+                agent_id=self.agent, artifact_id=self.artifact, if_unheld=self.if_unheld
             )
-            assert outcome.transferred, outcome
+        except OtherHolder as refused:
+            return refused.holder_agent_id
+        except CoherenceError as refused:
+            return type(refused)
+        return None
+
+
+@dataclass(frozen=True)
+class _LateWrite(_Write):
+    """A write whose first call to ``held`` is sent only once the other
+    coordinator's whole step has landed."""
+
+    held: str = "acquire_write"
+
+    def __call__(self, ctx: Any, registry: PostgresArtifactRegistry) -> UUID | type[CoherenceError] | None:
+        send = getattr(registry, self.held)
+
+        def wait_then_send(*args: Any, **kwargs: Any) -> Any:
+            setattr(registry, self.held, send)
+            ctx.barrier_wait()
+            ctx.barrier_wait()
+            return send(*args, **kwargs)
+
+        setattr(registry, self.held, wait_then_send)
+        return super().__call__(ctx, registry)
+
+
+@dataclass(frozen=True)
+class _Meanwhile:
+    """The other coordinator, whose ``step`` runs while a late write waits."""
+
+    step: Callable[[Any, PostgresArtifactRegistry], Any]
+
+    def __call__(self, ctx: Any, registry: PostgresArtifactRegistry) -> Any:
         ctx.barrier_wait()
-        return self._commit_and_write_again(ctx, service)
+        answer = self.step(ctx, registry)
+        ctx.barrier_wait()
+        return answer
 
 
-def _two_coordinators(store: races.RaceStore, *coordinators: _Coordinator) -> list[tuple]:
-    answers = races.run([
-        ContenderSpec(races.contend, (store.opener(), coordinator)) for coordinator in coordinators
+@dataclass(frozen=True)
+class _HandOff:
+    """The giver's file, handed on to ``successor``."""
+
+    artifact: UUID
+    giver: UUID
+    successor: UUID
+
+    def __call__(self, _ctx: Any, registry: PostgresArtifactRegistry) -> None:
+        (outcome,) = CoordinatorService(registry).transfer(
+            giver=self.giver, successor=self.successor, holders={self.artifact: self.giver}, successor_known=True
+        )
+        assert outcome.transferred, outcome
+
+
+def _across(store: races.RaceStore, late: _LateWrite, step: Callable[..., Any]) -> tuple[Any, Any]:
+    """What the late write and the step that landed in front of it answered."""
+    late_answer, step_answer = races.run([
+        ContenderSpec(races.contend, (store.opener(), call)) for call in (late, _Meanwhile(step))
     ])
-    return [answer.value for answer in answers]
+    return late_answer.value, step_answer.value
 
 
-def test_two_coordinators_can_both_be_told_a_file_is_free(store: races.RaceStore) -> None:
-    """Today, and in a setup that is not supported: a coordinator checks that
-    nobody holds the file, a second one admits its own writer, and the first
-    admits one too. The one admitted last keeps the grant. The other finds out
-    at its commit, which lands nothing."""
-    artifact, first, second = store.seed(), uuid4(), uuid4()
+def test_two_coordinators_asked_at_once_give_a_free_file_to_one_writer(store: races.RaceStore) -> None:
+    """Both are seen waiting for the artifact's anchor before either may go
+    on. One is admitted. The other is told who holds the file, and leaves no
+    row behind."""
+    artifact, agents = store.seed(), [uuid4(), uuid4()]
+    asked = [_Write(artifact, agent) for agent in agents]
 
-    ended = _two_coordinators(
-        store, _Interrupted(artifact, first, "_refuse_other_holder"), _InBetween(artifact, second)
-    )
+    answers = [answer.value for answer in races.race_behind(store, races.anchor_of(store, artifact), asked)]
 
-    assert ended == [(None, None), (CommitNotAllowed, OtherHolder)]
-    rows = store.rows(artifact)
-    assert (rows.version, rows.writer, rows.won_versions) == (2, first, [2])
-    assert rows.states[second] == "INVALID"
+    winner = agents[answers.index(None)]
+    assert sorted(answers, key=str) == sorted([None, winner], key=str)
+    assert (store.rows(artifact).version, store.rows(artifact).states) == (1, {winner: "EXCLUSIVE"})
 
 
-def test_a_handoff_through_a_second_coordinator_can_meet_the_givers_write(store: races.RaceStore) -> None:
-    """Today, and in a setup that is not supported: a coordinator checks that
-    the agent handed nothing off, the agent's handoff lands through a second
-    one, and the first admits the agent's write all the same. Neither side can
-    commit then, until that write grant or the handoff ends."""
+def test_a_write_that_arrives_after_another_coordinators_is_refused_naming_its_writer(store: races.RaceStore) -> None:
+    artifact, late, first = store.seed(), uuid4(), uuid4()
+
+    assert _across(store, _LateWrite(artifact, late), _Write(artifact, first)) == (first, None)
+
+    assert store.rows(artifact).states == {first: "EXCLUSIVE"}
+    with store.registry() as registry:
+        CoordinatorService(registry).commit(agent_id=first, artifact_id=artifact, content="new")
+    assert (store.rows(artifact).version, store.rows(artifact).writer) == (2, first)
+
+
+def test_a_holder_check_in_a_call_of_its_own_admits_both_writers(store: races.RaceStore) -> None:
+    """The control: the late write has made its check when the other lands, and
+    its first change follows, so each is told the file is its own. The later
+    grant is the one that stands."""
+    artifact, late, first = store.seed(), uuid4(), uuid4()
+    in_steps = replace(store, binding=_AsksInSteps)
+
+    answers = _across(in_steps, _LateWrite(artifact, late, held="set_agent_transient"), _Write(artifact, first))
+
+    assert answers == (None, None)
+    assert store.rows(artifact).states == {late: "EXCLUSIVE", first: "INVALID"}
+
+
+def _handoff_label(store: races.RaceStore, artifact: UUID) -> tuple[str, UUID | None]:
+    with store.registry() as registry:
+        record, _ = registry.get_transfer_record(artifact)
+    return record.status, record.counterparty
+
+
+def test_a_giver_is_refused_when_its_handoff_landed_through_another_coordinator(store: races.RaceStore) -> None:
+    """The giver's write reaches the store after the handoff, and is refused
+    as the giver's. The successor then writes and commits."""
     giver, successor = uuid4(), uuid4()
     artifact = store.seed(MESIState.EXCLUSIVE, [giver])
 
-    ended = _two_coordinators(
-        store,
-        _Interrupted(artifact, giver, "_refuse_bucket_giver"),
-        _InBetween(artifact, successor, giver=giver),
-    )
+    late = _LateWrite(artifact, giver, if_unheld=False)
+    assert _across(store, late, _HandOff(artifact, giver, successor)) == (GiverFenced, None)
 
-    assert ended == [(GiverFenced, GiverFenced), (CommitNotAllowed, OtherHolder)]
-    rows = store.rows(artifact)
-    assert (rows.version, rows.content_hash, rows.won_versions) == (1, races.SEED_HASH, [])
-    assert rows.states == {giver: "EXCLUSIVE"}
+    assert (store.rows(artifact).states, _handoff_label(store, artifact)) == ({giver: "INVALID"}, ("pending", None))
     with store.registry() as registry:
-        record, _ = registry.get_transfer_record(artifact)
-    assert (record.giver, record.successor, record.status) == (giver, successor, "overtaken")
+        _write_and_commit(CoordinatorService(registry), artifact, successor)
+    rows = store.rows(artifact)
+    assert (rows.version, rows.writer, rows.states) == (2, successor, {giver: "INVALID", successor: "MODIFIED"})
+    assert _handoff_label(store, artifact) == ("completed", None)
+
+
+def test_a_giver_check_in_a_call_of_its_own_admits_the_giver_after_its_handoff(store: races.RaceStore) -> None:
+    """The control: the giver is checked, its handoff lands, and it is granted
+    the write all the same. Neither side can commit then: the giver handed the
+    file off, and the successor does not hold it."""
+    giver, successor = uuid4(), uuid4()
+    artifact = store.seed(MESIState.EXCLUSIVE, [giver])
+    in_steps = replace(store, binding=_AsksInSteps)
+
+    late = _LateWrite(artifact, giver, if_unheld=False, held="set_agent_transient")
+    assert _across(in_steps, late, _HandOff(artifact, giver, successor)) == (None, None)
+
+    assert store.rows(artifact).states == {giver: "EXCLUSIVE"}
+    with store.registry() as registry:
+        service = CoordinatorService(registry)
+        for agent, refusal in ((giver, GiverFenced), (successor, CommitNotAllowed)):
+            assert _refusal(lambda who=agent: service.commit(agent_id=who, artifact_id=artifact, content="x")) is refusal
+    assert store.rows(artifact).version == 1
+
+
+# --- one write grant, whole or not at all -----------------------------------------------
+
+
+def _besides_the_anchor(store: races.RaceStore) -> dict[str, list[str]]:
+    return {table: rows for table, rows in store.everything().items() if table != "anchor"}
+
+
+@pytest.mark.parametrize("refused_with", [GiverFenced, OtherHolder])
+def test_a_refused_write_changes_nothing_but_the_anchors_count(
+    store: races.RaceStore, refused_with: type[CoherenceError]
+) -> None:
+    giver, successor, reader, holder = (uuid4() for _ in range(4))
+    artifact = store.seed(MESIState.SHARED, [giver, reader])
+    with store.registry() as registry:
+        service = CoordinatorService(registry)
+        service.transfer(giver=giver, successor=successor, holders={artifact: giver}, successor_known=True)
+        if refused_with is OtherHolder:
+            service.write(agent_id=holder, artifact_id=artifact)
+        writer = giver if refused_with is GiverFenced else reader
+        before, counted = _besides_the_anchor(store), store.rows(artifact).anchor_writes
+
+        assert _refusal(lambda: service.write(agent_id=writer, artifact_id=artifact, if_unheld=True)) is refused_with
+
+    assert _besides_the_anchor(store) == before
+    assert store.rows(artifact).anchor_writes == counted + 1
+
+
+def test_a_write_cut_off_at_its_last_step_changes_nothing(store: races.RaceStore) -> None:
+    """The label on the handoff record is the last thing a write sets. A call
+    that cannot set it takes back the grant and every copy it ended."""
+    giver, successor, holder = uuid4(), uuid4(), uuid4()
+    artifact = store.seed(MESIState.SHARED, [giver])
+    with store.registry(lock_timeout_ms=200) as registry, store.owner(autocommit=False) as blocker:
+        service = CoordinatorService(registry)
+        service.transfer(giver=giver, successor=successor, holders={artifact: giver}, successor_known=True)
+        service.write(agent_id=holder, artifact_id=artifact)
+        before = store.everything()
+        blocker.execute(f"SELECT 1 FROM {store.roles.schema}.transfer_records FOR UPDATE")
+
+        assert _refusal(lambda: service.write(agent_id=successor, artifact_id=artifact)) is CasRetryable
+        blocker.rollback()
+        assert store.everything() == before
+        service.write(agent_id=successor, artifact_id=artifact)
+    assert store.rows(artifact).states[successor] == "EXCLUSIVE"
+    assert _handoff_label(store, artifact) == ("completed", None)

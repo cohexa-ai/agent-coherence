@@ -7,8 +7,9 @@ principals, forgetting an agent, foreign-write detection, conflict counts,
 the basis commit and the read-generation fence, run unchanged against the
 SQLite registry and the Postgres binding, with the conformance kit's commit,
 fence, epoch, session, basis, forget and liveness-source scenarios and this
-module's own tests of heartbeats, reclamation records, holders, preemption
-notices, the extended reads and the status snapshot.
+module's own tests of the coordinator's write grant, heartbeats, reclamation
+records, holders, preemption notices, the extended reads and the status
+snapshot.
 
 Each function in ``_COLLECTED`` is imported from the module that owns it and
 collected here a second time, under this module's ``registry`` fixture, which
@@ -33,6 +34,14 @@ database's grants, and Postgres refuses two such changes at once.
 
 The SQLite suite has no registry-level session tests outside the conformance
 kit; the binding's own session tests are in ``test_postgres_registry.py``.
+
+From ``test_service_acquire_or_fail.py``, ``test_service_handoff.py`` and
+``test_commit_landing_service.py`` only tests of taking a file for writing are
+collected. The rest cover other calls or the service's own marks, or build
+their registries themselves. One of them ends differently on the binding: a
+handoff's label that cannot be written leaves the grant standing on the other
+registries, and takes the whole write back here
+(``tests/conformance/test_pg_tier1.py``).
 
 Left out, with the reason each cannot run on the binding as written:
 
@@ -199,6 +208,7 @@ racing handles.
 from __future__ import annotations
 
 import importlib
+import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -210,12 +220,15 @@ from uuid import UUID, uuid4
 
 import pytest
 
+from ccs.coordinator.registry import ArtifactRegistry
 from ccs.coordinator.registry_protocol import TransferRequest
-from ccs.core.exceptions import EFFECT_BASIS_STALE_REASON
+from ccs.coordinator.service import CoordinatorService
+from ccs.core.exceptions import EFFECT_BASIS_STALE_REASON, CoherenceError, GiverFenced, OtherHolder
 from ccs.core.states import MESIState
 from ccs.core.types import Artifact, EffectBeginRefused
 from ccs.testing.backend_conformance import kit
 from tests import test_effect_records as _effect_records
+from tests.coordinator import test_commit_landing_service as _commit_landing
 from tests.coordinator._liveness_stamps import stamped
 from tests.coordinator._pg_app_role import AppRoleStore, app_role_store, owner_dsn
 from tests.coordinator.test_caller_principal import svc as svc  # noqa: F401 - the home module's fixture
@@ -435,6 +448,34 @@ _COLLECTED = {
         "test_parity_fetch_regrant_within_me_leaves_read_generation_unchanged",
     ),
     "tests.test_effect_records": ("test_the_registry_is_an_effect_record_store_with_the_protocols_parameters",),
+    "tests.test_service_acquire_or_fail": (
+        "test_an_exclusive_holder_refuses_an_opted_in_writer_and_nothing_changes",
+        "test_a_modified_holder_refuses_and_stays_modified",
+        "test_shared_readers_are_not_holders",
+        "test_a_holders_own_repeat_is_admitted",
+        "test_sibling_subagents_refuse_each_other",
+        "test_a_subagent_is_refused_on_a_file_its_parent_holds",
+        "test_a_parent_is_refused_on_a_file_its_subagent_holds",
+        "test_the_giver_fence_answers_before_the_holder_check",
+        "test_a_refused_bystander_leaves_the_records_label_alone",
+        "test_a_bystander_on_an_unheld_pending_record_is_admitted_and_overtakes",
+        "test_an_ordinary_write_still_displaces_a_holder",
+        "test_two_opted_in_writers_held_together_end_with_one_grant",
+    ),
+    "tests.test_service_handoff": (
+        "test_the_givers_pessimistic_acquire_is_refused_and_leaves_the_successor_alone",
+        "test_after_a_bystanders_acquire_a_withdraw_or_decline_still_lifts_the_fence",
+        "test_an_accept_after_a_bystanders_acquire_answers_overtaken",
+        "test_the_successors_acquire_completes_the_record_and_a_read_does_not",
+        "test_the_successors_acquire_after_an_overtake_completes_the_record",
+    ),
+    "tests.coordinator.test_commit_landing_service": (
+        "test_a_plain_write_from_another_session_inside_the_window_is_refused_and_changes_nothing",
+        "test_the_committers_own_plain_write_is_admitted_whichever_of_its_agents_sends_it",
+        "test_a_write_refused_by_another_holder_leaves_an_expired_mark_for_the_next_admit",
+        "test_a_probe_taken_after_the_bytes_land_admits_and_clears_the_mark",
+        "test_a_write_with_no_probe_is_never_refused",
+    ),
 }
 
 for _module_name, _names in _COLLECTED.items():
@@ -568,6 +609,13 @@ def registry(registry_factory: Any) -> Any:
     return registry_factory()
 
 
+@pytest.fixture
+def win() -> Any:
+    """The commit a landing test starts from. Its home module tries every
+    route to one. The mark it leaves is the service's own, so one does here."""
+    return _commit_landing._commit_cas  # noqa: SLF001
+
+
 def test_capture_never_mixes_a_batch(registry_factory: Any) -> None:
     kit.assert_capture_never_mixes_a_batch(registry_factory)
 
@@ -697,6 +745,146 @@ def test_a_basis_compared_in_an_earlier_call_is_caught_on_postgres(monkeypatch: 
     with _postgres_arm() as factory:
         with pytest.raises(AssertionError, match="landed between the basis compare and the commit"):
             kit.assert_peer_cannot_land_between_basis_compare_and_commit(factory)
+
+
+# --- the coordinator's write grant ------------------------------------------------
+
+# What happened to the file before the writer asks for it: who read, wrote,
+# committed, handed it on or gave the handoff up. The writer is an agent of the
+# session "writer"; every other actor is a session's own agent.
+_BEFORE_A_WRITE = (
+    "",
+    "a reads",
+    "a reads, b reads, writer reads",
+    "a writes",
+    "a writes, a commits",
+    "a writes, a commits, b reads",
+    "writer writes",
+    "writer writes, writer commits",
+    "writer writes, writer commits, a reads",
+    "writer reads, a writes",
+    "writer reads, writer hands to a",
+    "writer writes, writer hands to a",
+    "writer reads, writer hands to a, a reads",
+    "writer reads, writer hands to a, a declines",
+    "writer reads, writer hands to a, a writes",
+    "writer reads, writer hands to a, a writes, a commits",
+    "a reads, a hands to writer",
+    "a writes, a hands to writer",
+    "a reads, a hands to writer, b writes",
+    "a reads, a hands to writer, writer writes",
+    "a reads, a hands to b",
+    "a reads, a hands to b, b reads",
+    "a reads, a hands to b, b writes",
+    "a reads, a hands to b, b declines",
+    "a reads, a hands to b, writer writes, b writes, b commits",
+)
+
+
+class _Cast:
+    """The sessions and agents of one case, by name, and one path."""
+
+    def __init__(self, registry: Any, name: str) -> None:
+        self.service, self.registry = CoordinatorService(registry), registry
+        self.path = self.service.register_artifact(name=name, content="v1").id
+        self.sessions = {who: uuid4() for who in ("a", "b", "writer")}
+        self.agents = {**self.sessions, "writer": uuid4()}
+        self.names = {agent: who for ids in (self.sessions, self.agents) for who, agent in ids.items()}
+
+    def act(self, step: str) -> None:
+        who, verb, *rest = step.split()
+        agent, session = self.agents[who], self.sessions[who]
+        if verb == "reads":
+            self.registry.set_agent_state(self.path, agent, MESIState.SHARED, trigger="fetch", tick=1)
+        elif verb == "writes":
+            self.service.write(agent_id=agent, artifact_id=self.path, caller=session)
+        elif verb == "commits":
+            self.service.commit(agent_id=agent, artifact_id=self.path, content=f"by {who}", caller=session)
+        elif verb == "hands":
+            (outcome,) = self.service.transfer(
+                giver=session, successor=self.sessions[rest[-1]], holders={self.path: agent}, successor_known=True
+            )
+            assert outcome.transferred, outcome
+        else:
+            assert verb == "declines"
+            self.service.decline_transfer(artifact_id=self.path, caller=session)
+
+    def named(self, agent: UUID | None) -> str | None:
+        return None if agent is None else self.names[agent]
+
+    def write(self, if_unheld: bool) -> Any:
+        """The writer's answer: every signal, or what refused it."""
+        try:
+            signals = self.service.write(
+                agent_id=self.agents["writer"], artifact_id=self.path, caller=self.sessions["writer"],
+                if_unheld=if_unheld, issued_at_tick=7,
+            )
+        except OtherHolder as refused:
+            return "held by", self.named(refused.holder_agent_id)
+        except GiverFenced as refused:
+            return "handed to", self.named(refused.successor), refused.version_at_transfer
+        assert {signal.artifact_id for signal in signals} <= {self.path}
+        return sorted(
+            (self.named(signal.victim_agent_id), signal.victim_state.name, signal.new_version,
+             signal.issued_at_tick, self.named(signal.issuer_agent_id))
+            for signal in signals
+        )
+
+    def left(self) -> dict[str, Any]:
+        """What the registry holds for the path once the writer was answered."""
+        artifact, generation = self.registry.get_artifact_and_generation(self.path)
+        record, live = self.registry.get_transfer_record(self.path) or (None, False)
+        return {
+            "version": (artifact.version, generation),
+            "states": {self.named(who): state.name for who, state in self.registry.get_state_map(self.path).items()},
+            "marks": {self.named(who): mark.name for who, mark in self.registry.get_transient_map(self.path).items()},
+            "seen": {who: self.registry.last_observed_version_for(self.path, agent) for who, agent in self.agents.items()},
+            "label": record and (record.status, self.named(record.counterparty), live, record.updated_at),
+        }
+
+    def commit(self) -> Any:
+        """How the writer's commit then ends."""
+        try:
+            self.act("writer commits")
+        except CoherenceError as refused:
+            return type(refused).__name__
+        return self.registry.get_artifact(self.path).version
+
+
+def _writes_after(registry: Any, if_unheld: bool, set_clock: Callable[[float], None]) -> dict[str, tuple[Any, ...]]:
+    """Every case on a path of its own: the writer's answer, what is left, and
+    how its commit ends. The caller's clock has moved on by the write."""
+    ended = {}
+    for number, before in enumerate(_BEFORE_A_WRITE):
+        cast = _Cast(registry, f"write-{number}.md")
+        set_clock(1000.5)
+        for step in filter(None, before.split(", ")):
+            cast.act(step)
+        set_clock(2000.5)
+        ended[before] = (cast.write(if_unheld), cast.left(), cast.commit())
+    return ended
+
+
+@pytest.mark.parametrize("if_unheld", [False, True], ids=["any", "free-only"])
+def test_a_write_ends_as_it_does_on_the_in_memory_registry(
+    registry: Any, if_unheld: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The store of the Postgres binding decides a write in one call. Its
+    answer, the copies it ends, their marks and the handoff's label with its
+    time are those of the sequence the coordinator runs on the other
+    registries."""
+
+    def set_clock(now: float) -> None:
+        monkeypatch.setattr(time, "time", lambda: now)
+
+    ended = _writes_after(registry, if_unheld, set_clock)
+    expected = _writes_after(ArtifactRegistry(), if_unheld, set_clock)
+
+    assert ended == expected
+    answers = [answer for answer, _, _ in ended.values()]
+    refusals = {answer[0] for answer in answers if isinstance(answer, tuple)}
+    assert refusals == ({"handed to", "held by"} if if_unheld else {"handed to"})
+    assert {signal[1] for answer in answers if isinstance(answer, list) for signal in answer} >= {"SHARED"}
 
 
 # --- heartbeats, reclamation records and holders ---------------------------------
