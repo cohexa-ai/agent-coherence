@@ -71,7 +71,10 @@ _MOVES: dict[_Route, _Requests] = {
         lambda good: {**good, "target": {"path": _PLAN}},
     ),
 }
-_LEAVES = sorted(set(_ROUTES) - set(_MOVES) - {_RESTORES, ("POST", "/admin/prepare-for-migration")})
+#: Gives back every write grant and stops the coordinator. It writes no version,
+#: and no other route can be asked after it.
+_STOPS: _Route = ("POST", "/admin/prepare-for-migration")
+_LEAVES = sorted(set(_ROUTES) - set(_MOVES) - {_RESTORES, _STOPS})
 _KNOWN = {
     "/hooks/pre-read", "/hooks/effect-fence", "/hooks/pre-edit", "/hooks/session-stop", "/hooks/session-start",
     "/hooks/pre-bash", "/hooks/pre-grep", "/policy/track", "/policy/untrack", "/session/begin", "/session/read",

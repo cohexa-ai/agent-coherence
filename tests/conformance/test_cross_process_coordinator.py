@@ -37,6 +37,7 @@ import time
 import urllib.error
 import uuid
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -188,15 +189,35 @@ def _commit_naming(endpoint: CoordinatorEndpoint, session_id: str, read: tuple[i
     return post(endpoint, "/hooks/post-edit-cas", {"session_id": session_id, "path": _PATH, **commit})
 
 
-def _child_commits_until_landed(ctx, workspace_str: str, session_id: str, times: int) -> list[dict]:
+@dataclass(frozen=True)
+class _Drill:
+    """What the clients and the operator beside them tell each other, as files."""
+
+    root: Path
+
+    @property
+    def met(self) -> Path:
+        """A client was refused over the operator's advance."""
+        return self.root / "a-client-met-an-advance"
+
+    @property
+    def over(self) -> Path:
+        """The operator advances no more."""
+        return self.root / "the-operator-is-done"
+
+
+def _child_commits_beside_an_operator(ctx, drill: _Drill, session_id: str, times: int) -> list[dict]:
     """Read, commit at that version and under that number, and after a refusal
-    read again: every answer, until ``times`` commits have landed."""
-    endpoint = resolve_endpoint(Path(workspace_str))
+    read again: every answer, until ``times`` commits have landed and the
+    operator is done."""
+    endpoint = resolve_endpoint(drill.root)
     ctx.barrier_wait()
     answers: list[dict] = []
-    while sum(answer.get("ok", False) for answer in answers) < times:
+    while sum(answer.get("ok", False) for answer in answers) < times or not drill.over.exists():
         read = _read_with_epoch(endpoint, session_id)
         answers.append(_commit_naming(endpoint, session_id, read, f"{session_id}:{len(answers)}"))
+        if answers[-1].get("reason") == "epoch_stale":
+            drill.met.touch()
     return answers
 
 
@@ -673,7 +694,7 @@ def test_coordinator_killed_mid_run_yields_typed_unavailable_on_postgres(
 
 # --- the coordinator epoch, through the coordinator and its store -----------------
 
-_CLIENTS, _COMMITS_EACH = 3, 8
+_CLIENTS, _COMMITS_EACH, _ADVANCES_AT_MOST = 3, 8, 10
 
 
 def _advance_as_operator(root: Path) -> None:
@@ -685,24 +706,35 @@ def _advance_as_operator(root: Path) -> None:
     assert done.returncode == 0, done.stderr
 
 
-def _clients_that_keep_losing_races(root: Path, *, advances: int) -> list[dict]:
-    """Every answer to clients that commit the same file at once, while an
-    operator advances ``advances`` times. The file ends at one version for
-    each commit that landed."""
-    clients = [ContenderSpec(_child_commits_until_landed, (str(root), _sid(), _COMMITS_EACH)) for _ in range(_CLIENTS)]
-    operator = threading.Thread(target=lambda: [_advance_as_operator(root) for _ in range(advances)])
-    operator.start()
-    outcomes = ProcessRaceHarness(timeout_sec=60.0).race(clients).outcomes
-    operator.join()
+def _advance_until_a_client_met_it(drill: _Drill) -> None:
+    try:
+        for _ in range(_ADVANCES_AT_MOST):
+            _advance_as_operator(drill.root)
+            if drill.met.exists():
+                return
+        pytest.fail("cannot tell: no commit met an advance")
+    finally:
+        drill.over.touch()
+
+
+def _reasons_clients_were_refused_for(root: Path, *, operator: Callable[[_Drill], None]) -> set[str]:
+    """Clients commit the same file at once beside ``operator``. The file ends
+    at one version for each commit that landed."""
+    drill = _Drill(root)
+    clients = [ContenderSpec(_child_commits_beside_an_operator, (drill, _sid(), _COMMITS_EACH)) for _ in range(_CLIENTS)]
+    with ThreadPoolExecutor(1) as beside:
+        done = beside.submit(operator, drill)
+        outcomes = ProcessRaceHarness(timeout_sec=60.0).race(clients).outcomes
+        done.result()
     assert not [one.error for one in outcomes if one.error]
+    answers = [answer for one in outcomes for answer in one.value]
     version, _epoch = _read_with_epoch(resolve_endpoint(root), _sid())
-    assert version == 1 + _CLIENTS * _COMMITS_EACH
-    return [answer for one in outcomes for answer in one.value]
+    assert version == 1 + sum(answer.get("ok", False) for answer in answers)
+    return {answer["reason"] for answer in answers if not answer.get("ok")}
 
 
 def _no_epoch_refusal_without_an_advance(root: Path) -> None:
-    answers = _clients_that_keep_losing_races(root, advances=0)
-    refused = {answer["reason"] for answer in answers if not answer.get("ok")}
+    refused = _reasons_clients_were_refused_for(root, operator=lambda drill: drill.over.touch())
     assert refused == {"version_mismatch"}, "every refusal is a peer's commit, and some client met one"
 
 
@@ -721,8 +753,8 @@ def _refused_after_an_advance_until_read_again(root: Path) -> None:
 
 
 def _a_batch_names_the_number_its_session_began_under(root: Path) -> None:
-    """A later read of the session answers a newer number, and the cut the
-    batch rests on is still the one the session began with."""
+    """A session begun after the advance answers a newer number, and the batch
+    of the first one still rests on the cut that one began with."""
     endpoint, session_id = resolve_endpoint(root), _sid()
 
     def ask(route: str, token: str | None = None, **fields: object) -> dict:
@@ -771,8 +803,8 @@ def test_clients_land_every_commit_while_an_operator_advances_on_postgres(
     postgres_workspace_quiet_sweep: _OnPostgres,
 ) -> None:
     def scenario(root: Path) -> None:
-        answers = _clients_that_keep_losing_races(root, advances=2)
-        assert {answer["reason"] for answer in answers if not answer.get("ok")} <= {"version_mismatch", "epoch_stale"}
+        refused = _reasons_clients_were_refused_for(root, operator=_advance_until_a_client_met_it)
+        assert "epoch_stale" in refused and refused <= {"version_mismatch", "epoch_stale"}
 
     _run_on_postgres(postgres_workspace_quiet_sweep, scenario)
 
