@@ -1,7 +1,7 @@
 # Copyright (c) 2026 agent-coherence contributors.
 # The Coherence Protocol for AI Agents
 
-"""The runner of the two-host commit race, on one machine and without a
+"""The runner of the two-host tests, on one machine and without a
 database: what it refuses, how it judges, and what it may write down."""
 
 from __future__ import annotations
@@ -18,6 +18,7 @@ import sys
 import time
 from collections.abc import Callable
 from dataclasses import asdict, replace
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -27,6 +28,7 @@ import pytest
 from tests.two_host import _agent, _capture, _hosts, _race, _report
 from tests.two_host._hosts import Agent, Hidden, Host, HostFailed, Refused
 from tests.two_host._race import CANNOT_TELL, PASSED, REFUTED, ROUNDS, Round
+from tests.two_host._samples import fence_report, head
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).parent
@@ -506,15 +508,9 @@ def test_a_capture_that_does_not_end_is_a_host_that_did_not_answer(
 
 
 def _sample() -> dict[str, Any]:
-    """An invented report of a run that passed."""
+    """An invented report of a race that passed."""
     report = {
-        "scope": _report.SCOPE,
-        "run": RUN,
-        "date": "2026-12-29",
-        "commit": "a" * 40,
-        "postgres": 170012,
-        "schema": 2,
-        "hosts": {A: {"machine": "1" * 16, "boot": "2" * 16}, B: {"machine": "3" * 16, "boot": "4" * 16}},
+        **head("commit-race", RUN),
         "forced_overlap": _report.as_rounds([FORCED] * ROUNDS),
         "shipped_client": _report.as_rounds([CLIENT] * ROUNDS),
         "version_check_removed": {
@@ -527,9 +523,20 @@ def _sample() -> dict[str, Any]:
     return json.loads(json.dumps(report))
 
 
-def test_a_report_stands_only_for_its_own_passing_run() -> None:
-    assert _report.problems(_sample(), RUN) == []
-    assert _report.problems(_sample(), "0badc0d3") == [(CANNOT_TELL, "report.run is another run's")]
+SAMPLES = {"commit-race": _sample, "commit-fence": lambda: fence_report(RUN)}
+_problems = partial(_report.problems, run=RUN, kind="commit-race")
+each_kind = pytest.mark.parametrize("kind", SAMPLES)
+
+
+@each_kind
+def test_a_report_stands_only_for_its_own_run(kind: str) -> None:
+    assert _report.problems(SAMPLES[kind](), RUN, kind) == []
+    assert _report.problems(SAMPLES[kind](), "0badc0d3", kind) == [(CANNOT_TELL, "report.run is another run's")]
+    (other,) = SAMPLES.keys() - {kind}
+    assert _report.problems(SAMPLES[other](), RUN, kind) != []
+
+
+def test_a_report_of_a_race_stands_only_for_a_passing_one() -> None:
     for change, word, why in (
         (lambda r: r["forced_overlap"].pop(), CANNOT_TELL, "forced_overlap: 19 rounds"),
         (lambda r: r["shipped_client"][3].update(refusals=2), REFUTED, "shipped_client: round 4"),
@@ -539,7 +546,28 @@ def test_a_report_stands_only_for_its_own_passing_run() -> None:
     ):
         report = _sample()
         change(report)
-        (found,) = _report.problems(report, RUN)
+        (found,) = _problems(report)
+        assert (found.word, found.why[: len(why)]) == (word, why)
+
+
+def test_a_report_of_a_fence_stands_only_for_a_passing_one() -> None:
+    def swap(report: dict[str, Any], leg: str, control: str) -> None:
+        report[leg] = report[control]["rounds"]
+
+    for change, word, why in (
+        (lambda r: r["stopped_writer"].pop(), CANNOT_TELL, "stopped_writer: 2 rounds"),
+        (lambda r: r["old_epoch"].clear(), CANNOT_TELL, "old_epoch: 0 rounds"),
+        (lambda r: r["stopped_writer"][1].update(states=["T", "S"]), CANNOT_TELL, "stopped_writer: round 2"),
+        (lambda r: r["old_epoch"][2]["commits"]["client"].update(counted={}), REFUTED, "old_epoch: round 3"),
+        (lambda r: swap(r, "stopped_writer", "generation_check_removed"), REFUTED, "stopped_writer: round 1"),
+        (lambda r: swap(r, "old_epoch", "epoch_check_removed"), REFUTED, "old_epoch: round 1"),
+        (lambda r: r["generation_check_removed"].update(rounds=r["stopped_writer"]), REFUTED, "generation_check_removed: "),
+        (lambda r: r["epoch_check_removed"].update(rounds=r["old_epoch"]), REFUTED, "epoch_check_removed: "),
+        (lambda r: r["epoch_check_removed"].update(changed=["commit_held"]), CANNOT_TELL, "report.epoch_check_removed"),
+    ):
+        report = fence_report(RUN)
+        change(report)
+        (found,) = _report.problems(report, RUN, "commit-fence")
         assert (found.word, found.why[: len(why)]) == (word, why)
 
 
@@ -574,36 +602,40 @@ def _leaves(value: Any, at: tuple[Any, ...] = ()) -> list[tuple[Any, ...]]:
     return [at] if inner is None else [leaf for key, one in inner for leaf in _leaves(one, (*at, key))]
 
 
-def test_no_field_of_a_report_takes_an_address_an_id_or_a_secret() -> None:
-    leaves = _leaves(_sample())
+@each_kind
+def test_no_field_of_a_report_takes_an_address_an_id_or_a_secret(kind: str) -> None:
+    leaves = _leaves(SAMPLES[kind]())
     assert len(leaves) > 40
     for leaf in leaves:
         for value in FORBIDDEN:
-            report = _sample()
+            report = SAMPLES[kind]()
             holder: Any = report
             for key in leaf[:-1]:
                 holder = holder[key]
             holder[leaf[-1]] = value
-            assert _report.problems(report, RUN), (leaf, value)
+            assert _report.problems(report, RUN, kind), (leaf, value)
+
+
+def test_no_part_of_a_report_takes_more_than_it_must_hold() -> None:
     for leaf, value in ((("forced_overlap", 0, "refusals"), True), (("capture", "packets"), 900.0)):
         report = _sample()
         holder = report
         for key in leaf[:-1]:
             holder = holder[key]
         holder[leaf[-1]] = value
-        assert _report.problems(report, RUN), (leaf, value)
+        assert _problems(report), (leaf, value)
     for holder in ("hosts", "capture", "version_check_removed"):
         report = _sample()
         report[holder]["note"] = 1
-        assert _report.problems(report, RUN) == [(CANNOT_TELL, f"report.{holder} is not what it must be")]
-    assert _report.problems({**_sample(), "note": 1}, RUN) == [(CANNOT_TELL, "report is not what it must be")]
-    assert _report.problems([], RUN) == [(CANNOT_TELL, "report is not what it must be")]
+        assert _problems(report) == [(CANNOT_TELL, f"report.{holder} is not what it must be")]
+    assert _problems({**_sample(), "note": 1}) == [(CANNOT_TELL, "report is not what it must be")]
+    assert _problems([]) == [(CANNOT_TELL, "report is not what it must be")]
 
 
 def test_a_misfit_is_named_by_its_place_and_never_shown() -> None:
     report = _sample()
     report["forced_overlap"][7]["stored_from"] = "203.0.113.7"
-    assert _report.problems(report, RUN) == [(CANNOT_TELL, "report.forced_overlap[7].stored_from is not what it must be")]
+    assert _problems(report) == [(CANNOT_TELL, "report.forced_overlap[7].stored_from is not what it must be")]
 
 
 def test_a_report_is_not_written_with_a_private_value_in_it() -> None:
@@ -626,9 +658,10 @@ def test_no_report_or_capture_is_committed() -> None:
 
 # --- the guard on a run -----------------------------------------------------------------
 
-RACE = TOOL["RACE"]
+SCENARIOS = TOOL["SCENARIOS"]
 MODULE = "tests.two_host.test_commit_race"
-NAMES = TOOL["MUST_PASS"]
+NAMES = SCENARIOS["commit-race"].must_pass
+_judge = partial(TOOL["judge"], name="commit-race")
 
 
 def _junit(folder: Path, cases: list[tuple[str, str, str]]) -> None:
@@ -636,23 +669,27 @@ def _junit(folder: Path, cases: list[tuple[str, str, str]]) -> None:
     (folder / "junit.xml").write_text(f"<testsuites><testsuite>{body}</testsuite></testsuites>")
 
 
-def _passing(folder: Path) -> list[tuple[str, str, str]]:
-    (folder / "report.json").write_text(json.dumps(_sample()))
-    return [(MODULE, name, "") for name in NAMES]
+def _passing(folder: Path, kind: str = "commit-race") -> list[tuple[str, str, str]]:
+    (folder / "report.json").write_text(json.dumps(SAMPLES[kind]()))
+    module = SCENARIOS[kind].file.removesuffix(".py").replace("/", ".")
+    return [(module, name, "") for name in SCENARIOS[kind].must_pass]
 
 
-def test_guard_passes_a_whole_run(tmp_path: Path) -> None:
-    _junit(tmp_path, _passing(tmp_path))
-    assert TOOL["judge"](tmp_path, RUN) == (0, [])
+@each_kind
+def test_guard_passes_a_whole_run_and_only_as_what_it_was(kind: str, tmp_path: Path) -> None:
+    _junit(tmp_path, _passing(tmp_path, kind))
+    assert TOOL["judge"](tmp_path, RUN, kind) == (0, [])
+    (other,) = SCENARIOS.keys() - {kind}
+    assert TOOL["judge"](tmp_path, RUN, other)[0] == 2
 
 
 def test_guard_fails_empty_run(tmp_path: Path) -> None:
     _passing(tmp_path)
-    assert TOOL["judge"](tmp_path, RUN)[0] == 2
+    assert _judge(tmp_path, RUN)[0] == 2
     _junit(tmp_path, [])
-    assert TOOL["judge"](tmp_path, RUN)[0] == 2
+    assert _judge(tmp_path, RUN)[0] == 2
     (tmp_path / "junit.xml").write_text("<testsuites")
-    assert TOOL["judge"](tmp_path, RUN)[0] == 2
+    assert _judge(tmp_path, RUN)[0] == 2
 
 
 def _instead(inner: str) -> Callable[..., Any]:
@@ -685,44 +722,53 @@ def test_guard_refuses_a_run_with_one_test_wrong(
     spoil: Callable[..., Any], code: int, wrong: str, tmp_path: Path
 ) -> None:
     _junit(tmp_path, spoil(_passing(tmp_path)))
-    got, found = TOOL["judge"](tmp_path, RUN)
+    got, found = _judge(tmp_path, RUN)
     assert (got, found[0][: len(wrong)]) == (code, wrong)
     assert "203.0.113.7" not in " ".join(found)
 
 
 def test_guard_refuses_a_run_without_its_own_report(tmp_path: Path) -> None:
     _junit(tmp_path, _passing(tmp_path))
-    assert TOOL["judge"](tmp_path, "0badc0d3") == (2, ["cannot tell: report.run is another run's"])
+    assert _judge(tmp_path, "0badc0d3") == (2, ["cannot tell: report.run is another run's"])
     report = _sample()
     report["forced_overlap"][0]["refusals"] = 2
     (tmp_path / "report.json").write_text(json.dumps(report))
-    assert TOOL["judge"](tmp_path, RUN)[0] == 1
+    assert _judge(tmp_path, RUN)[0] == 1
     (tmp_path / "report.json").unlink()
-    assert TOOL["judge"](tmp_path, RUN) == (2, ["cannot tell: the run left no report"])
+    assert _judge(tmp_path, RUN) == (2, ["cannot tell: the run left no report"])
 
 
-def test_guard_lists_every_test_of_the_race() -> None:
-    tree = ast.parse((REPO_ROOT / RACE).read_text())
+@each_kind
+def test_guard_lists_every_test_of_the_file(kind: str) -> None:
+    tree = ast.parse((REPO_ROOT / SCENARIOS[kind].file).read_text())
     tests = [node.name for node in tree.body if isinstance(node, ast.FunctionDef) and node.name.startswith("test")]
-    assert tuple(tests) == NAMES
+    assert tuple(tests) == SCENARIOS[kind].must_pass
 
 
-def test_one_machine_never_passes_the_race(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("kind", "clause"),
+    [
+        ("commit-race", "one-commit-wins-between-two-machines"),
+        ("commit-fence", "a-late-commit-from-another-machine-is-refused"),
+    ],
+)
+def test_one_machine_never_passes(kind: str, clause: str, tmp_path: Path) -> None:
     """Without a second host the real file skips, says what is not proved, and the guard is red."""
+    file, names = SCENARIOS[kind]
     child = subprocess.run(
         [sys.executable, "-m", "pytest", "-q", "-rs", "-n", "0", "-p", "no:cacheprovider", "--color=no"]
-        + [f"--junitxml={tmp_path / 'junit.xml'}", RACE],
+        + [f"--junitxml={tmp_path / 'junit.xml'}", file],
         cwd=REPO_ROOT,
         env={"PATH": "/usr/bin:/bin", "PYTHONPATH": str(REPO_ROOT / "src")},
         capture_output=True,
         text=True,
         check=False,
     )
-    assert f"{len(NAMES)} skipped" in child.stdout, child.stdout + child.stderr
-    assert "EXEMPT [one-commit-wins-between-two-machines]" in child.stdout
-    code, found = TOOL["judge"](tmp_path, RUN)
+    assert f"{len(names)} skipped" in child.stdout, child.stdout + child.stderr
+    assert f"EXEMPT [{clause}]" in child.stdout
+    code, found = TOOL["judge"](tmp_path, RUN, kind)
     assert code == 2
-    assert found[: len(NAMES)] == [f"{name}: skipped" for name in NAMES]
+    assert found[: len(names)] == [f"{name}: skipped" for name in names]
 
 
 def test_the_command_refuses_a_run_it_could_not_vouch_for(
@@ -749,29 +795,33 @@ def test_the_command_refuses_a_run_it_could_not_vouch_for(
     assert [line.partition(": ")[0] for line in said] == ["CANNOT TELL"] * 6
 
 
+@each_kind
 def test_a_report_leaves_the_runs_directory_only_after_a_pass(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    kind: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     main, names = TOOL["main"], TOOL["main"].__globals__
     kept = tmp_path / "kept"
     kept.mkdir()
 
-    def play(folder: Path, run: str, *, whole: bool) -> None:
-        cases = _passing(folder)
-        (folder / "report.json").write_text(json.dumps({**_sample(), "run": run}))
+    asked = ["commit-fence"] if kind == "commit-fence" else []
+
+    def play(folder: Path, run: str, file: str, *, whole: bool) -> None:
+        assert file == SCENARIOS[kind].file
+        cases = _passing(folder, kind)
+        (folder / "report.json").write_text(json.dumps({**SAMPLES[kind](), "run": run}))
         _junit(folder, cases if whole else cases[1:])
 
     monkeypatch.setenv("CCS_TWO_HOST_PEER", "second")
     monkeypatch.setitem(names, "clean_commit", lambda: "a" * 40)
-    monkeypatch.setitem(names, "play", lambda folder, run: play(folder, run, whole=False))
+    monkeypatch.setitem(names, "play", partial(play, whole=False))
     (tmp_path / "one").mkdir(mode=0o755)
-    assert main(["--dir", str(tmp_path / "one"), "--report-to", str(kept)]) == 2
+    assert main([*asked, "--dir", str(tmp_path / "one"), "--report-to", str(kept)]) == 2
     assert list(kept.iterdir()) == []
     assert (tmp_path / "one").stat().st_mode & 0o777 == 0o700
-    monkeypatch.setitem(names, "play", lambda folder, run: play(folder, run, whole=True))
-    assert main(["--dir", str(tmp_path / "two"), "--report-to", str(kept)]) == 0
+    monkeypatch.setitem(names, "play", partial(play, whole=True))
+    assert main([*asked, "--dir", str(tmp_path / "two"), "--report-to", str(kept)]) == 0
     (report,) = kept.iterdir()
-    assert re.fullmatch(r"commit-race-2026-12-29-[0-9a-f]{8}\.json", report.name)
+    assert re.fullmatch(rf"{kind}-2026-12-29-[0-9a-f]{{8}}\.json", report.name)
 
 
 @pytest.mark.parametrize("sent", [signal.SIGINT, signal.SIGTERM])
@@ -791,8 +841,7 @@ def test_an_interrupted_run_still_cleans_up(sent: signal.Signals, tmp_path: Path
         "import pathlib, runpy, signal\n"
         "signal.signal(signal.SIGINT, signal.SIG_IGN)  # as in a script's background job\n"
         f"play = runpy.run_path({str(REPO_ROOT / 'tools' / 'run_two_host.py')!r})['play']\n"
-        f"play.__globals__['RACE'] = {str(tmp_path / 'test_slow.py')!r}\n"
-        f"play(pathlib.Path({str(tmp_path)!r}), 'run')\n"
+        f"play(pathlib.Path({str(tmp_path)!r}), 'run', {str(tmp_path / 'test_slow.py')!r})\n"
     )
     driver = subprocess.Popen([sys.executable, str(tmp_path / "drive.py")], start_new_session=True)
     try:

@@ -2,8 +2,8 @@
 # The Coherence Protocol for AI Agents
 
 """The parts of the commit fence test, on one machine and without a database:
-how a process is stopped and let go on, how the epoch is advanced, how a
-round is judged, and what a report may say."""
+how a process is stopped and let go on, how the epoch is advanced, and
+how a round is judged."""
 
 from __future__ import annotations
 
@@ -21,9 +21,10 @@ from typing import Any
 import pytest
 
 from tests.two_host import _agent, _fence
-from tests.two_host._fence import HELD, LANDED, RECLAIMED, Advanced, Grant, Outcome, Reading, Sent, Stopped
+from tests.two_host._fence import HELD, LANDED, RECLAIMED, Grant, Outcome, Reading, Sent
 from tests.two_host._hosts import Agent, Host
 from tests.two_host._race import CANNOT_TELL, PASSED, REFUTED, SEED, Verdict
+from tests.two_host._samples import ADVANCED, ADVANCED_CONTROL, STOPPED, STOPPED_CONTROL, with_commits
 
 on_linux = pytest.mark.skipif(sys.platform != "linux", reason="reads a process's state from /proc (Linux)")
 
@@ -236,48 +237,6 @@ def test_a_grant_is_read_against_the_moment_it_was_given() -> None:
 
 # --- judging a round --------------------------------------------------------------------
 
-STOPPED = Stopped(
-    states=["T", "T"],
-    early=0,
-    beats=[24, 24],
-    waited_ms=9_000,
-    drift_ms=3,
-    epoch_moved=False,
-    held={"ordinary": HELD, "checked": HELD},
-    reclaimed={"ordinary": RECLAIMED, "checked": RECLAIMED, "neighbour": HELD},
-    commits={
-        "ordinary": _fence.NO_LONGER_HELD,
-        "checked": _fence.OLD_GENERATION,
-        "neighbour": LANDED,
-        "again": LANDED,
-    },
-)
-ADVANCED = Advanced(
-    exit=0,
-    rows=1,
-    newest="its own",
-    epoch="later",
-    epoch_moved=False,
-    held=HELD,
-    client_file=SEED,
-    commits={
-        "before": _fence.LANDED_CHECKED,
-        "ordinary": _fence.OLD_EPOCH,
-        "checked": _fence.OLD_EPOCH_CHECKED,
-        "client": _fence.OLD_EPOCH_CLIENT,
-        "again": _fence.LANDED_CHECKED,
-    },
-)
-
-
-def _with(played: Any, **commits: Outcome) -> Any:
-    return replace(played, commits={**played.commits, **commits})
-
-
-STOPPED_CONTROL = _with(STOPPED, checked=_fence.LANDED_CHECKED)
-ADVANCED_CONTROL = replace(
-    _with(ADVANCED, ordinary=LANDED, checked=_fence.LANDED_CHECKED, client=_fence.LANDED_CHECKED), client_file="its own"
-)
 UNANSWERED = Outcome("none")
 TAKEN_EARLY = {**STOPPED.held, "checked": RECLAIMED}
 
@@ -345,7 +304,7 @@ _NOTED = Outcome("noted")
 def test_a_stopped_writers_late_commits_are_judged_by_the_answers_and_the_store(
     commits: dict[str, Outcome], word: str
 ) -> None:
-    assert _fence.judge_stopped(_with(STOPPED, **commits)).word == word
+    assert _fence.judge_stopped(with_commits(STOPPED, **commits)).word == word
 
 
 _NOTHING_NEW = {"rows": 0, "newest": "other", "epoch": "same"}
@@ -397,7 +356,7 @@ def test_an_old_epochs_round_needs_every_sign_of_the_advance(change: dict[str, A
 def test_an_old_epochs_late_commits_are_judged_by_the_answers_and_the_store(
     commits: dict[str, Outcome], word: str
 ) -> None:
-    assert _fence.judge_advanced(_with(ADVANCED, **commits)).word == word
+    assert _fence.judge_advanced(with_commits(ADVANCED, **commits)).word == word
 
 
 @pytest.mark.parametrize(
@@ -405,14 +364,14 @@ def test_an_old_epochs_late_commits_are_judged_by_the_answers_and_the_store(
     [
         (_fence.judge_stopped_control, STOPPED_CONTROL, PASSED),
         (_fence.judge_stopped_control, STOPPED, REFUTED),
-        (_fence.judge_stopped_control, _with(STOPPED_CONTROL, ordinary=LANDED), REFUTED),
-        (_fence.judge_stopped_control, _with(STOPPED_CONTROL, checked=UNANSWERED), CANNOT_TELL),
-        (_fence.judge_stopped_control, _with(STOPPED_CONTROL, checked=_FALSE_SUCCESS), REFUTED),
+        (_fence.judge_stopped_control, with_commits(STOPPED_CONTROL, ordinary=LANDED), REFUTED),
+        (_fence.judge_stopped_control, with_commits(STOPPED_CONTROL, checked=UNANSWERED), CANNOT_TELL),
+        (_fence.judge_stopped_control, with_commits(STOPPED_CONTROL, checked=_FALSE_SUCCESS), REFUTED),
         (_fence.judge_stopped_control, replace(STOPPED_CONTROL, states=["T", "S"]), CANNOT_TELL),
         (_fence.judge_advanced_control, ADVANCED_CONTROL, PASSED),
         (_fence.judge_advanced_control, ADVANCED, REFUTED),
-        (_fence.judge_advanced_control, _with(ADVANCED_CONTROL, client=_fence.OLD_EPOCH_CLIENT), REFUTED),
-        (_fence.judge_advanced_control, _with(ADVANCED_CONTROL, ordinary=_fence.OLD_EPOCH), REFUTED),
+        (_fence.judge_advanced_control, with_commits(ADVANCED_CONTROL, client=_fence.OLD_EPOCH_CLIENT), REFUTED),
+        (_fence.judge_advanced_control, with_commits(ADVANCED_CONTROL, ordinary=_fence.OLD_EPOCH), REFUTED),
         (_fence.judge_advanced_control, replace(ADVANCED_CONTROL, client_file=SEED), REFUTED),
         (_fence.judge_advanced_control, replace(ADVANCED_CONTROL, exit=2, rows=0), CANNOT_TELL),
     ],
