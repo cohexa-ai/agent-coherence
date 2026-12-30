@@ -167,15 +167,15 @@ def judge_control(played: Round) -> Verdict:
     return Verdict(PASSED, "")
 
 
-def play_leg(play: Callable[[int], Round], judge: Callable[[Round], Verdict]) -> list[Round]:
+def play_leg(play: Callable[[int], Any], judge: Callable[[Any], Verdict], expected: int = ROUNDS) -> list[Any]:
     """The rounds of a leg. A refuted one is the last: a host that fails later must not hide it."""
-    rounds: list[Round] = []
-    while len(rounds) < ROUNDS and not (rounds and judge(rounds[-1]).word == REFUTED):
+    rounds: list[Any] = []
+    while len(rounds) < expected and not (rounds and judge(rounds[-1]).word == REFUTED):
         rounds.append(play(len(rounds)))
     return rounds
 
 
-def judge_leg(rounds: Sequence[Round], judge: Callable[[Round], Verdict], expected: int = ROUNDS) -> Verdict:
+def judge_leg(rounds: Sequence[Any], judge: Callable[[Any], Verdict], expected: int = ROUNDS) -> Verdict:
     """One verdict for a whole leg. A refuted round outranks one that cannot tell, and a leg cut short."""
     verdicts = [(number, judge(played)) for number, played in enumerate(rounds, 1)]
     for number, verdict in verdicts:

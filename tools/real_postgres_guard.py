@@ -1081,6 +1081,10 @@ MUST_PASS = frozenset(
         (_PAIR, "test_one_commit_wins_and_the_other_is_told_version_mismatch"),
         (_PAIR, "test_the_shipped_client_is_told_the_same"),
         (_PAIR, "test_negative_control_loses_a_write_without_the_version_check"),
+        (_PAIR, "test_a_stopped_writers_late_commits_are_refused"),
+        (_PAIR, "test_an_old_epochs_late_commits_are_refused"),
+        (_PAIR, "test_negative_control_lets_a_stopped_writer_in_without_the_generation_check"),
+        (_PAIR, "test_negative_control_lets_an_old_epoch_in_without_the_epoch_check"),
         # The coordinator epoch.
         (_EPOCH, "test_the_first_bind_starts_the_epoch_at_the_stores_clock"),
         (_EPOCH, "test_two_first_binds_at_once_start_one_epoch"),

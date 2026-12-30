@@ -1,7 +1,10 @@
 # Copyright (c) 2026 agent-coherence contributors.
 # The Coherence Protocol for AI Agents
 
-"""The store and the coordinators of a commit race. Not a test module.
+"""The store and the coordinators of a run. Not a test module.
+
+:func:`running_one` runs one coordinator, on the first host, which is the
+supported setup.
 
 :class:`Pair` runs one coordinator on each of two hosts on ONE tenant. That is
 NOT a supported setup: a tenant has one coordinator. The race does it only to
@@ -14,7 +17,7 @@ from __future__ import annotations
 import re
 import secrets
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from typing import Any
 
@@ -117,33 +120,21 @@ def changed_functions(owner: Agent, schema: str) -> set[str]:
     return {name for name in shipped.keys() | stored.keys() if shipped.get(name) != stored.get(name)}
 
 
-class Pair:
-    """A coordinator on each host, and on each host a driver of the OTHER
-    host's coordinator, so that every request crosses the link."""
+class Coordinators:
+    """The coordinators on one store, everything that runs beside them, and their end."""
 
     def __init__(self, hosts: tuple[Host, Host], store: Store, *, tls: bool) -> None:
         self.hosts, self.store, self._tls = hosts, store, tls
         self._agents: list[Agent] = []
         self._tag = secrets.token_hex(3)
         self.coordinators: dict[str, Agent] = {}
-        self.drivers: dict[str, Agent] = {}
 
-    def open(self) -> None:
-        first, second = self.hosts
-        self.coordinators[first.label] = self._bound(first)
-        self.coordinators[second.label] = self._bound(second, first=self.pin)
-        self.drivers = {on.label: self.client(on, "drive", at) for on, at in ((first, second), (second, first))}
-
-    def _bound(self, host: Host, **more: Any) -> Agent:
+    def start(self, host: Host, **more: Any) -> None:
+        """The coordinator of a host, once it says that it serves."""
         agent = self.serve(host, **more)
         if agent.hello.get("outcome") != "bound":
             raise HostFailed(f"{agent.name}: {agent.hello.get('refused') or 'it did not start a coordinator'}")
-        return agent
-
-    @property
-    def pin(self) -> dict[str, str]:
-        """The first coordinator's pin, which the second one's names."""
-        return self.coordinators[self.hosts[0].label].hello["pin"].reveal()
+        self.coordinators[host.label] = agent
 
     def serve(self, host: Host, name: str = "coordinator", **more: Any) -> Agent:
         arg = {"root": f"{host.folder}/{name}-{self._tag}/root", "environment": self.store.environment(host), **more}
@@ -152,7 +143,7 @@ class Pair:
         if self._tls:
             certs = f"{host.folder}/certs"
             arg |= {"bind": host.address.reveal(), "certificate": f"{certs}/server.pem", "key": f"{certs}/server.key"}
-        return self._keep(Agent(host, "serve", **arg))
+        return self.agent(host, "serve", **arg)
 
     def client(self, on: Host, role: str, at: Host) -> Agent:
         """A client on one host of the coordinator on another."""
@@ -160,9 +151,11 @@ class Pair:
         arg = {"address": at.address.reveal(), "port": hello["port"], "secret": hello["secret"].reveal()}
         if self._tls:
             arg |= {"ca": f"{on.folder}/certs/ca.pem"}
-        return self._keep(Agent(on, role, root=f"{on.folder}/{role}-{self._tag}", **arg))
+        return self.agent(on, role, root=f"{on.folder}/{role}-{self._tag}", **arg)
 
-    def _keep(self, agent: Agent) -> Agent:
+    def agent(self, host: Host, role: str, **arg: Any) -> Agent:
+        """An agent that ends with the coordinators, before every one started earlier."""
+        agent = Agent(host, role, **arg)
         self._agents.append(agent)
         return agent
 
@@ -172,11 +165,35 @@ class Pair:
             agent.close()
 
 
+class Pair(Coordinators):
+    """A coordinator on each host, and on each host a driver of the OTHER
+    host's coordinator, so that every request crosses the link."""
+
+    drivers: dict[str, Agent]
+
+    def open(self) -> None:
+        first, second = self.hosts
+        self.start(first)
+        self.start(second, first=self.pin)
+        self.drivers = {on.label: self.client(on, "drive", at) for on, at in ((first, second), (second, first))}
+
+    @property
+    def pin(self) -> dict[str, str]:
+        """The first coordinator's pin, which the second one's names."""
+        return self.coordinators[self.hosts[0].label].hello["pin"].reveal()
+
+
 @contextmanager
 def running_pair(hosts: tuple[Host, Host], store: Store, *, tls: bool) -> Iterator[Pair]:
-    pair = Pair(hosts, store, tls=tls)
-    try:
+    with closing(Pair(hosts, store, tls=tls)) as pair:
         pair.open()
         yield pair
-    finally:
-        pair.close()
+
+
+@contextmanager
+def running_one(hosts: tuple[Host, Host], store: Store, **config: float) -> Iterator[Coordinators]:
+    """One coordinator, on the first host and over TLS. Its clients can run on
+    either host. ``config`` is for its ``LifecycleConfig``."""
+    with closing(Coordinators(hosts, store, tls=True)) as one:
+        one.start(hosts[0], config=config)
+        yield one
