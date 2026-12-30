@@ -33,6 +33,19 @@ OCC_IS_SHARED_OR_INVALID_ONLY_REASON = "occ_is_shared_or_invalid_only"
 # (pessimistic path) so the two surfaces cannot drift.
 STALE_READ_GENERATION_REASON = "stale_read_generation"
 
+# The coordinator epoch a commit names: the number the coordinator answered the
+# view with that the commit rests on. ``epoch_stale``: the store's number has
+# advanced since. ``epoch_required``: the commit names none, and the coordinator
+# takes none without. No registry in this package compares the number, so none
+# answers with either; the words are fixed here for every surface at once.
+EPOCH_STALE_REASON = "epoch_stale"
+EPOCH_REQUIRED_REASON = "epoch_required"
+EPOCH_REFUSAL_REASONS: frozenset[str] = frozenset({EPOCH_STALE_REASON, EPOCH_REQUIRED_REASON})
+
+#: The class reason of :class:`CasUnissuable`: a commit names a value that the
+#: coordinator in use cannot have given out.
+CAS_UNISSUABLE_REASON = "cas_unissuable"
+
 # Effect-gate HOLD classes. A HOLD says "the effect did not fire"; the cause
 # says WHY. Kept as typed constants (never substring-matched on the message) so
 # an agent or operator can branch.
@@ -1005,6 +1018,40 @@ class StaleReadGeneration(_CarriesGenerationPair, CoherenceError):
     reason = STALE_READ_GENERATION_REASON
 
 
+#: What to do after each epoch refusal, shared by every message that names one.
+_EPOCH_ADVICE: dict[str, str] = {
+    EPOCH_STALE_REASON: (
+        "(no write landed; the coordinator epoch has advanced since this view was "
+        "read — reacquire and re-read, then make the change on what that returns)"
+    ),
+    EPOCH_REQUIRED_REASON: (
+        "(no write landed; the commit names no coordinator epoch, and this "
+        "coordinator takes none without — reacquire and re-read, then make the "
+        "change on what that returns)"
+    ),
+}
+
+
+class EpochRefused(CoherenceError):
+    """A commit under a write grant was refused over the coordinator epoch it
+    names. Nothing landed, and the refusal says nothing about the grant.
+
+    The form of the refusal for a commit that raises; a compare-and-swap
+    returns a :class:`~ccs.core.types.ConflictDetail` with the same reason.
+    ``reason`` is one of :data:`EPOCH_REFUSAL_REASONS`; any other is a
+    ``ValueError``. Rebuilds from it, so it pickles whole. No registry in this
+    package raises it."""
+
+    def __init__(self, reason: str) -> None:
+        if reason not in EPOCH_REFUSAL_REASONS:
+            raise ValueError(f"not a coordinator epoch refusal: {reason!r}")
+        super().__init__(f"{reason} {_EPOCH_ADVICE[reason]}")
+        self.reason = reason
+
+    def __reduce__(self) -> tuple[type[EpochRefused], tuple[str]]:
+        return (type(self), (self.reason,))
+
+
 class CommitNotAllowed(_CarriesGenerationPair, CoherenceError):
     """The coordinator refused a pessimistic commit because the committer does
     not hold the artifact's write grant (M or E): a sweep reclaimed it, a peer
@@ -1873,6 +1920,32 @@ class CasRetryable(CoherenceError):
         return (type(self), (self.artifact_id, self.cause))
 
 
+class CasUnissuable(CoherenceError):
+    """A commit names a value that the coordinator in use cannot have given
+    out: not one from an earlier view, which would be stale, but one from no
+    view of this store. Nothing landed. The same request is refused again, so
+    it is not retry-eligible: find out which coordinator the value came from.
+
+    ``artifact_id`` names what the commit was about (one id, several, or
+    ``None``); ``comparand`` names the refused value's field, never the value.
+    Rebuilds from those two, so it pickles whole. No registry in this package
+    raises it."""
+
+    reason = CAS_UNISSUABLE_REASON
+
+    def __init__(self, artifact_id: object, comparand: str) -> None:
+        super().__init__(
+            f"{CAS_UNISSUABLE_REASON} artifact={artifact_id} comparand={comparand} "
+            "(nothing landed; the coordinator in use did not give this value out, "
+            "so the same request is refused again)"
+        )
+        self.artifact_id = artifact_id
+        self.comparand = comparand
+
+    def __reduce__(self) -> tuple[type[CasUnissuable], tuple[object, str]]:
+        return (type(self), (self.artifact_id, self.comparand))
+
+
 class CasIndeterminate(CommitUnconfirmed):
     """A registry call that changes state lost its answer after it reached the
     store, so it may or may not have landed. It is not retry-eligible on its
@@ -2261,7 +2334,7 @@ class InternalConcurrencyError(CoherenceError):
 
 
 #: Per-reason recovery advice for :class:`CasVersionConflict`'s message. The
-#: four reasons do not share a recovery: only a genuine lost race is fixed by
+#: reasons do not share a recovery: only a genuine lost race is fixed by
 #: re-reading and re-merging.
 _CAS_CONFLICT_ADVICE: dict[str, str] = {
     VERSION_MISMATCH_REASON: (
@@ -2280,6 +2353,7 @@ _CAS_CONFLICT_ADVICE: dict[str, str] = {
         "(no write landed; a peer invalidated this session between its read "
         "and its CAS — recover with a fresh identity)"
     ),
+    **_EPOCH_ADVICE,
 }
 
 #: Used when the coordinator reports a reason this table does not know.
@@ -2308,6 +2382,7 @@ _CAS_EXHAUSTED_ADVICE: dict[str, str] = {
         "(no write landed — a peer's write() invalidated this caller between its "
         "last read and its CAS; that peer may still hold the grant)"
     ),
+    **_EPOCH_ADVICE,
 }
 
 
@@ -2316,7 +2391,7 @@ class CasVersionConflict(_CarriesGenerationPair, CoherenceError):
     write landed, and both versions are carried so the client can recover
     without another read.
 
-    WHY it was rejected is :attr:`reason`, and the four values do not share a
+    WHY it was rejected is :attr:`reason`, and its values do not share a
     recovery. ``version_mismatch`` is the lost race the class is named for — a
     peer committed in between, so re-read at ``current_version``, re-merge and
     retry. ``other_holder`` means a pessimistic peer holds the grant with the
@@ -2324,7 +2399,9 @@ class CasVersionConflict(_CarriesGenerationPair, CoherenceError):
     makes progress. ``stale_read_generation`` means the claim this read was
     taken under was reclaimed by the sweep: reacquire, then re-read.
     ``caller_in_transient_state`` means a peer invalidated this session between
-    its read and its CAS: recover with a fresh identity.
+    its read and its CAS: recover with a fresh identity. ``epoch_stale`` and
+    ``epoch_required`` are about the coordinator epoch the commit names, which
+    no registry in this package compares: reacquire, then re-read.
 
     ``current_version`` is authoritative when the coordinator itself reported it
     (a volume's refused compare-and-swap). On a substrate-side CAS loss — where
@@ -2354,9 +2431,10 @@ class CasVersionConflict(_CarriesGenerationPair, CoherenceError):
         owner_generation: object = None,
     ) -> None:
         """``reason`` is the coordinator's refusal reason when the raise site
-        has one. The coordinator distinguishes four — ``version_mismatch``,
-        ``other_holder``, ``stale_read_generation`` and
-        ``caller_in_transient_state`` — and each needs different recovery, so
+        has one. The coordinator distinguishes ``version_mismatch``,
+        ``other_holder``, ``stale_read_generation``,
+        ``caller_in_transient_state``, ``epoch_stale`` and ``epoch_required``,
+        and they need different recoveries, so
         collapsing them into the class default misdirected the caller. The
         worst case is ``other_holder``: the version has NOT moved, so
         "re-read at current and re-merge" produces a byte-identical CAS that

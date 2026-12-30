@@ -450,9 +450,9 @@ def test_cas_exhausted_message_names_the_refusal_that_exhausted_it():
 
 
 def test_cas_refusal_reasons_map_to_distinct_recovery_verbs():
-    """All four CAS refusals used to arrive as ``version_mismatch`` +
-    ``read_then_merge``. Re-merging cannot make progress on three of them, so
-    the recover verb is keyed on the coordinator's reason."""
+    """Every CAS refusal used to arrive as ``version_mismatch`` +
+    ``read_then_merge``. Re-merging makes progress on that one alone of the
+    six, so the recover verb is keyed on the coordinator's reason."""
     from ccs.core.exceptions import CasVersionConflict
 
     def _mapped(reason):
@@ -469,6 +469,8 @@ def test_cas_refusal_reasons_map_to_distinct_recovery_verbs():
     assert _mapped("caller_in_transient_state")[:2] == (
         "caller_in_transient_state", "reacquire",
     )
+    for reason in ("epoch_stale", "epoch_required"):
+        assert _mapped(reason) == (reason, "reacquire_and_reread", False)
 
     # An unknown reason is still a conflict, never internal_error.
     assert _mapped("a_reason_from_a_newer_coordinator")[0] == "version_mismatch"

@@ -63,6 +63,9 @@ _FROZEN_TARGET_REFUSALS = frozenset(
         "caller_in_transient_state",
         "handed_off",
         "occ_is_shared_or_invalid_only",
+        "epoch_stale",
+        "epoch_required",
+        "cas_unissuable",
     }
 )
 
@@ -109,7 +112,7 @@ def test_the_recovery_map_is_total_and_only_unconfirmed_retries() -> None:
 
 def test_target_refusal_tokens_equal_the_frozen_set_apart_from_basis_reasons() -> None:
     assert BASIS_TARGET_REFUSAL_REASONS == _FROZEN_TARGET_REFUSALS
-    assert len(BASIS_TARGET_REFUSAL_REASONS) == 5
+    assert len(BASIS_TARGET_REFUSAL_REASONS) == 8
     assert BASIS_TARGET_REFUSAL_REASONS.isdisjoint(BASIS_HOLD_REASONS)
     assert exc.GIVER_FENCED_REASON in BASIS_TARGET_REFUSAL_REASONS
 

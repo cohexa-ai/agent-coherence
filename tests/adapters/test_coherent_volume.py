@@ -3406,9 +3406,10 @@ def test_the_giver_reason_is_never_in_the_cas_retry_set() -> None:
     from unittest.mock import MagicMock
 
     assert CoherentVolume._CAS_RETRY_REASONS == frozenset(
-        {"version_mismatch", "other_holder", "caller_in_transient_state", "stale_read_generation"}
+        {"version_mismatch", "other_holder", "caller_in_transient_state", "stale_read_generation",
+         "epoch_stale", "epoch_required"}
     )
-    assert len(CoherentVolume._CAS_RETRY_REASONS) == 4
+    assert len(CoherentVolume._CAS_RETRY_REASONS) == 6
     assert "handed_off" not in CoherentVolume._CAS_RETRY_REASONS
     stub = MagicMock(spec=CoherentVolume)
     stub._CAS_RETRY_REASONS = CoherentVolume._CAS_RETRY_REASONS

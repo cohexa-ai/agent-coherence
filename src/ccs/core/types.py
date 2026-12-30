@@ -55,7 +55,7 @@ class ConflictDetail:
 
     Returned (never raised) by the registry ``commit_cas`` primitive and the
     service ``commit_cas`` orchestration when a compare-and-swap loses the
-    race (OCC write API, plan R2 / R-OCC-2). The three retry-eligible reasons:
+    race. The retry-eligible reasons:
 
     - ``"version_mismatch"`` — the caller's ``expected_version`` is *behind*
       the registry's current version (another writer committed first). Two
@@ -70,8 +70,12 @@ class ConflictDetail:
       catches this; version-CAS cannot (the version is unchanged on a
       no-successor reclaim). An absent read_generation is NOT this conflict
       (a plain OCC writer is arbitrated by version-CAS).
+    - ``"epoch_stale"`` / ``"epoch_required"`` — the coordinator epoch the
+      commit names is behind the store's, or it names none where one is
+      required. No registry in this package compares it, so none returns
+      either; a registry that does declares it (``compares_coordinator_epoch``).
 
-    Both are retry-eligible (re-read → recompute → retry). ``current_version``
+    All are retry-eligible (re-read → recompute → retry). ``current_version``
     is the registry's authoritative version at the point the conflict was
     detected, so the caller can re-seed its retry. Corruption
     (``expected_version > current``) is signalled separately (it is never a
@@ -89,7 +93,9 @@ class ConflictDetail:
     sees a dropped or over-filled pair.
     """
 
-    reason: Literal["version_mismatch", "other_holder", "stale_read_generation"]
+    reason: Literal[
+        "version_mismatch", "other_holder", "stale_read_generation", "epoch_stale", "epoch_required"
+    ]
     current_version: int
     captured_generation: Optional[int] = field(default=None, kw_only=True, repr=False)
     owner_generation: Optional[int] = field(default=None, kw_only=True, repr=False)
@@ -110,6 +116,19 @@ class CasCorruption:
     """
 
     current_version: int
+
+
+@dataclass(frozen=True)
+class EpochClaim:
+    """What a commit says about the coordinator epoch of the view it rests on.
+
+    ``token`` is the number the client was answered with and sent back, as it
+    arrived, or ``None`` when it sent none. ``required`` is the coordinator's
+    own rule, never the request's: whether a commit without one is refused.
+    Handed only to a registry that declares that it compares the two."""
+
+    token: Optional[str] = None
+    required: bool = False
 
 
 @dataclass(frozen=True)

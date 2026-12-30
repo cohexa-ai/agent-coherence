@@ -78,6 +78,16 @@ gives each command.
   a backend of your own may offer and need not. The guide's
   [The coordinator epoch](docs/guide.md#the-coordinator-epoch) section has the
   command and the limits.
+- **A volume over https names, in each commit, the `coordinator_epoch` its read was
+  answered with** (remote coordinator mode, experimental). It sends
+  `want_coordinator_epoch` with a read or a write grant, and returns the answer's
+  number as `epoch_token`. Nothing compares the number: a commit that names an old
+  one, or none, is answered as before, so do not rely on it. Requests over plain
+  HTTP are unchanged. `ccs.core.exceptions` gains `EpochRefused` and
+  `CasUnissuable`, and `BASIS_TARGET_REFUSAL_REASONS` the reasons `epoch_stale`,
+  `epoch_required` and `cas_unissuable`; no registry in this package answers with
+  one. The guide's [The number a commit names](docs/guide.md#the-number-a-commit-names)
+  has the calls, the HTTP keys and the limits.
 - **`CoordinatorService.enforce_liveness` runs one sweep by the clock the
   registry's times are on:** the two passes there were, on a registry that
   keeps its callers' ticks, or the store's own sweep. It takes the three

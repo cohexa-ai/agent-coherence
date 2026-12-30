@@ -409,6 +409,7 @@ def test_r12_names_every_event_that_advances_the_epoch_and_what_does_not() -> No
     assert all("No shipped registry does this" in what for what in others)
     assert "read again" in R12_EPOCH.advance_cost
     assert "No commit compares the epoch" in R12_EPOCH.advance_cost
+    assert "carries that no further than the service" in R12_EPOCH.advance_cost
     for not_one in ("restart", "reconnect", "first bind"):
         assert not_one in R12_EPOCH.backend_contract, not_one
 
