@@ -137,6 +137,7 @@ from ccs.coordinator.registry import ArtifactRegistry
 from ccs.coordinator.registry_protocol import BasisMoved, HeldCommitRequest, LivenessThresholds, TransferRequest
 from ccs.coordinator.service import CoordinatorService, ReleaseRequest
 from ccs.coordinator.sqlite_registry import SqliteArtifactRegistry
+from ccs.coordinator.store_steps import held_commit_store
 from ccs.core.clock import monotonic_seconds
 from ccs.core.exceptions import (
     CAS_UNISSUABLE_REASON,
@@ -1351,6 +1352,34 @@ def assert_commit_all_refusals_carry_each_members_generation_pair(factory: Regis
             _pair_on(detail), expected[artifact_id],
             f"commit_all's {reason} refusal for the {label} member",
         )
+
+
+def assert_commit_all_refuses_a_recorded_member_that_must_be_new(factory: RegistryFactory) -> None:
+    """A batch may mark a file that must not exist yet (MUST-MATCH). A path is
+    registered at version 1 without content, and a first read records its content
+    at the same version, so the version cannot tell the two apart. A marked member
+    whose row has recorded content is refused ``version_mismatch`` in the step
+    that commits, and holds the whole batch. One whose row has none lands."""
+    reg = factory()
+    agent, recorded, fresh = uuid4(), uuid4(), uuid4()
+    _register(reg, recorded, name="recorded.md")
+    reg.register_artifact(Artifact(id=fresh, name="fresh.md", version=1, content_hash=""), content="")  # type: ignore[attr-defined]
+    before = [reg.get_artifact(artifact_id) for artifact_id in (recorded, fresh)]  # type: ignore[attr-defined]
+    must_be_new = CommitAllEntry(expected_version=1, content_hash=_hash("new"), must_be_new=True)
+
+    held = reg.commit_all(agent, {recorded: must_be_new, fresh: must_be_new})  # type: ignore[attr-defined]
+    assert isinstance(held, MultiCommitConflict), (
+        f"a member that must be new landed over recorded content: commit_all answered {held!r}"
+    )
+    reasons = {artifact_id: detail.reason for artifact_id, detail in held.per_artifact.items()}
+    assert reasons == {recorded: VERSION_MISMATCH_REASON}, reasons
+    after = [reg.get_artifact(artifact_id) for artifact_id in (recorded, fresh)]  # type: ignore[attr-defined]
+    assert after == before, "a held batch must change neither member"
+
+    unmarked = CommitAllEntry(expected_version=1, content_hash=_hash("read, then written"))
+    landed = reg.commit_all(agent, {recorded: unmarked, fresh: must_be_new})  # type: ignore[attr-defined]
+    assert isinstance(landed, MultiCommitResult), f"a file with no recorded content is new, got {landed!r}"
+    assert dict(landed.versions) == {recorded: 2, fresh: 2}
 
 
 def assert_fenced_persist_raise_carries_the_generation_pair(factory: RegistryFactory) -> None:
@@ -2805,6 +2834,8 @@ def _assert_stamps_are_the_stores_time(run: _OutsideRun, where: str) -> None:
 #: Every call that commits. A registry that compares the epoch takes them all,
 #: ``commit_held`` included: a commit made of several calls could not compare.
 _EPOCH_CALLS = ("commit_cas", "commit_cas_if_basis", "commit_all", "commit_held")
+#: The cause of ``commit_held``'s refusal over the version.
+_HELD_VERSION_MOVED = "commit_version_moved"
 _NOT_COMPARING = "does not declare that its commits compare the coordinator epoch"
 _MISSED_AN_ADVANCE = (
     "landed after an advance it did not take into account: the compare does not run inside the step that "
@@ -2842,6 +2873,8 @@ class _EpochCommit:
             answer = answer.per_artifact[self.artifact_id]
         if isinstance(answer, ConflictDetail):
             return _EpochRefusal(answer.reason, answer.named_epoch, answer.store_epoch)
+        if isinstance(answer, _EpochRefusal):
+            return answer
         return reg.get_artifact(self.artifact_id).version  # type: ignore[attr-defined]
 
     def _commit_cas(self, reg: object, claim: EpochClaim | None) -> object:
@@ -2850,10 +2883,11 @@ class _EpochCommit:
         )
 
     def _commit_cas_if_basis(self, reg: object, claim: EpochClaim | None) -> object:
-        return reg.commit_cas_if_basis(  # type: ignore[attr-defined]
+        answer = reg.commit_cas_if_basis(  # type: ignore[attr-defined]
             {self.artifact_id: 1}, self.artifact_id, self.agent_id,
             expected_version=1, content_hash=_hash("new"), epoch_claim=claim,
         )
+        return _EpochRefusal(VERSION_MISMATCH_REASON) if isinstance(answer, BasisMoved) else answer
 
     def _commit_all(self, reg: object, claim: EpochClaim | None) -> object:
         entry = CommitAllEntry(expected_version=1, content_hash=_hash("new"))
@@ -2864,12 +2898,18 @@ class _EpochCommit:
             artifact_id=self.artifact_id, agent_id=self.agent_id, identity=self.agent_id,
             expected_version=1, content_hash=_hash("new"),
         )
-        return reg.commit_held(request, epoch_claim=claim)  # type: ignore[attr-defined]
+        try:
+            return reg.commit_held(request, epoch_claim=claim)  # type: ignore[attr-defined]
+        except CasRetryable as refused:
+            if refused.cause != _HELD_VERSION_MOVED:
+                raise
+            return _EpochRefusal(VERSION_MISMATCH_REASON)
 
 
 def _comparing_registry(factory: RegistryFactory) -> object:
     reg = factory()
     assert getattr(reg, "compares_coordinator_epoch", False) is True, f"{type(reg).__name__} {_NOT_COMPARING}"
+    held_commit_store(reg)  # raises where the coordinator would refuse each commit under a grant
     return reg
 
 
@@ -2895,10 +2935,14 @@ def _assert_current_epoch_lands(reg: object, commit: _EpochCommit) -> None:
     assert answer == 2, f"{commit.call} naming the store's own number, {current}, answered {answer}"
 
 
+def _advance(registry: object) -> str:
+    return str(_sent_until_the_store_answers(partial(registry.advance_epoch, "a conformance run")))  # type: ignore[attr-defined]
+
+
 def _advance_from_elsewhere(_ctx: ContenderContext, open_registry: Callable[[], object]) -> str:
     registry = open_registry()
     try:
-        return registry.advance_epoch("a conformance run")  # type: ignore[attr-defined]
+        return _advance(registry)
     finally:
         getattr(registry, "close", lambda: None)()
 
@@ -2910,14 +2954,16 @@ def assert_epoch_stale_rejected_inside_step(factory: RegistryFactory, open_regis
     First one after the other: another process advances the store, and each of
     the four commit calls that names the old number is refused
     ``epoch_stale`` with both numbers, changes nothing, and lands with the new
-    one. A commit off an old version is still refused ``version_mismatch``.
+    one. A commit that is behind on the version too is refused for the version,
+    in each call's own way.
 
     Then at once: one process commits file after file under the number it has
     just read, and another advances and looks at the file being written. A
     file that was still at its old version after an advance may land only
     under that advance's number or a later one. A backend that compares in one
-    transaction and commits in the next passes the first part and fails here. A
-    run in which no commit met an advance fails with "cannot tell".
+    transaction and commits in the next passes the first part, and is caught
+    here when an advance falls between the two. The race is run again when no
+    commit met an advance, and fails with "cannot tell" when none ever does.
 
     ``open_registry`` opens a registry on the store the factory's registries
     use. It is called in other processes, so it must pickle, as in
@@ -2932,21 +2978,29 @@ def assert_epoch_stale_rejected_inside_step(factory: RegistryFactory, open_regis
         assert now == new, f"current_epoch() answers {now} after another process advanced the store to {new}"
         _assert_epoch_refusal(reg, commit, EpochClaim(old, required=True), _EpochRefusal("epoch_stale", old, new))
         _assert_current_epoch_lands(reg, commit)
-        answer = commit.named(reg, EpochClaim(old)) if call == "commit_cas" else None
-        assert answer is None or answer.reason == VERSION_MISMATCH_REASON, (  # type: ignore[union-attr]
-            f"a commit off an old version was refused {answer}: the epoch is compared last"
+        answer = commit.named(reg, EpochClaim(old))
+        assert getattr(answer, "reason", None) == VERSION_MISMATCH_REASON, (
+            f"a {call} off an old version was answered {answer}: the epoch is compared last"
         )
-    commits = [_commit_of_a_held_file(reg, call) for call in _EPOCH_CALLS * _FILES_PER_CALL]
-    _assert_no_commit_misses_an_advance(commits, open_registry)
+    for _ in range(_RACES):
+        commits = [_commit_of_a_held_file(reg, call) for call in _EPOCH_CALLS * _FILES_PER_CALL]
+        if _commits_that_met_an_advance(commits, open_registry):
+            return
+    raise AssertionError("cannot tell: no commit met an advance")
 
 
-#: How many files each call commits while another process advances.
+#: How many files each call commits while another process advances, and how
+#: often that is done anew when no commit met an advance.
 _FILES_PER_CALL = 20
+_RACES = 5
 #: The advancing process pauses this long between two advances, and longer the
 #: longer one file has waited, so a slow store gets on. After this many for one
 #: file it stops: the committing process has failed, or needs to be left alone.
 _BETWEEN_ADVANCES_SEC = 0.003
 _ADVANCES_FOR_ONE_FILE = 80
+#: The committing process pauses this long between reading the number and
+#: naming it, so that on a fast store too some commits meet an advance.
+_READ_TO_COMMIT_SEC = 0.002
 
 
 def _commit_each_file(
@@ -2961,6 +3015,7 @@ def _commit_each_file(
         for commit in commits:
             while True:
                 number = registry.current_epoch()  # type: ignore[attr-defined]
+                time.sleep(_READ_TO_COMMIT_SEC)
                 answer = commit.named(registry, EpochClaim(number, required=True))
                 if answer == 2:
                     landed.append(number)
@@ -2983,7 +3038,7 @@ def _advance_until_all_landed(
     try:
         ctx.barrier_wait()
         while True:
-            number = registry.advance_epoch("a conformance run")  # type: ignore[attr-defined]
+            number = _advance(registry)
             before = first
             while first < len(commits) and registry.get_artifact(commits[first].artifact_id).version != 1:  # type: ignore[attr-defined]
                 first += 1
@@ -2996,7 +3051,9 @@ def _advance_until_all_landed(
         getattr(registry, "close", lambda: None)()
 
 
-def _assert_no_commit_misses_an_advance(commits: list[_EpochCommit], open_registry: Callable[[], object]) -> None:
+def _commits_that_met_an_advance(commits: list[_EpochCommit], open_registry: Callable[[], object]) -> int:
+    """Race them against advances: how many tries an advance refused, once no
+    commit is seen to have missed one."""
     outcomes = ProcessRaceHarness().race(
         [ContenderSpec(run, (open_registry, commits)) for run in (_commit_each_file, _advance_until_all_landed)]
     ).outcomes
@@ -3007,7 +3064,7 @@ def _assert_no_commit_misses_an_advance(commits: list[_EpochCommit], open_regist
             f"a {commits[place].call} that names {landed[place]} {_MISSED_AN_ADVANCE} "
             f"(the store was at {number} while the file was still at its old version)"
         )
-    assert refused, "cannot tell: no commit met an advance"
+    return refused
 
 
 def assert_absent_epoch_rejected_on_routed_write(factory: RegistryFactory) -> None:

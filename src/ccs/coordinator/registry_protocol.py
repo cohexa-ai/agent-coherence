@@ -2084,7 +2084,12 @@ class HeldCommitStore(Protocol):
         :data:`INVALIDATION_MARKS` says, and the agent goes MODIFIED, having
         observed the version it wrote. Returns each agent it ended with the
         state that copy had. A refusal changes no version, state or mark. A
-        missing artifact raises ``KeyError``."""
+        missing artifact raises ``KeyError``.
+
+        A registry that declares ``compares_coordinator_epoch`` also takes the
+        keyword ``epoch_claim``, and compares it after the version: it refuses
+        with ``EpochRefused``, or with ``CasUnissuable`` for a number it never
+        gave out."""
         ...
 
 

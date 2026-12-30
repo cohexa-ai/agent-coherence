@@ -624,6 +624,7 @@ MUST_PASS = frozenset(
         (_PAR, "test_fence_admits_absent_read_generation[postgres]"),
         (_PAR, "test_commit_cas_refusals_carry_the_generation_pair[postgres]"),
         (_PAR, "test_commit_all_refusals_carry_each_members_generation_pair[postgres]"),
+        (_PAR, "test_commit_all_refuses_a_recorded_member_that_must_be_new[postgres]"),
         (_PAR, "test_fenced_persist_raise_carries_the_generation_pair[postgres]"),
         (_PAR, "test_commit_refusal_pairs_come_from_the_decision_snapshot[postgres]"),
         (_PAR, "test_fenced_persist_raise_pair_comes_from_the_decision_snapshot[postgres]"),

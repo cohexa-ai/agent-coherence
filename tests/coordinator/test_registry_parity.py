@@ -773,6 +773,10 @@ def test_commit_all_refusals_carry_each_members_generation_pair(registry_factory
     kit.assert_commit_all_refusals_carry_each_members_generation_pair(registry_factory)
 
 
+def test_commit_all_refuses_a_recorded_member_that_must_be_new(registry_factory: Any) -> None:
+    kit.assert_commit_all_refuses_a_recorded_member_that_must_be_new(registry_factory)
+
+
 def test_fenced_persist_raise_carries_the_generation_pair(registry_factory: Any) -> None:
     kit.assert_fenced_persist_raise_carries_the_generation_pair(registry_factory)
 

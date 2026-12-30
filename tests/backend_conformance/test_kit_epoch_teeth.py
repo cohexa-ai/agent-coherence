@@ -26,8 +26,14 @@ import pytest
 
 from ccs.coordinator.registry_protocol import HeldCommitRequest
 from ccs.coordinator.sqlite_registry import SqliteArtifactRegistry
-from ccs.coordinator.store_steps import epoch_refusal
-from ccs.core.exceptions import CAS_UNISSUABLE_REASON, EPOCH_STALE_REASON, CasUnissuable, EpochRefused
+from ccs.coordinator.store_steps import StoreStepUnavailable, epoch_refusal
+from ccs.core.exceptions import (
+    CAS_UNISSUABLE_REASON,
+    EPOCH_STALE_REASON,
+    CasRetryable,
+    CasUnissuable,
+    EpochRefused,
+)
 from ccs.core.types import CommitAllEntry, EpochClaim
 from ccs.testing.backend_conformance import kit
 
@@ -36,6 +42,7 @@ class _FileComparesTheEpoch(SqliteArtifactRegistry):
     """Compares in the step that commits, after every other check."""
 
     compares_coordinator_epoch = True
+    one_step_operations = frozenset({"commit_held"})
 
     def __init__(self, path: Path) -> None:
         super().__init__(path)
@@ -175,13 +182,49 @@ class _DoesNotWaitForAnAdvance(_FileComparesTheEpoch):
             self._numbers.execute("COMMIT")
 
 
-class _ComparesFirst(_FileComparesTheEpoch):
-    """Refuses over the number what is refused for its version too."""
+class _ComparesFirstInCas(_FileComparesTheEpoch):
+    """Refuses over the number what is refused for its version too, in one of
+    the four calls. The three below do it in one of the others."""
 
-    def _commit(self, at: tuple[UUID, int], claim: EpochClaim | None, land: Callable[[], object]) -> object:
-        with self._step():
-            self._compare(claim)
-            return land()
+    def commit_cas(self, *args: object, epoch_claim: EpochClaim | None = None, **cas: object):
+        self._compare(epoch_claim)
+        return super().commit_cas(*args, epoch_claim=epoch_claim, **cas)
+
+
+class _ComparesFirstInBasis(_FileComparesTheEpoch):
+    def commit_cas_if_basis(self, *args: object, epoch_claim: EpochClaim | None = None, **cas: object):
+        self._compare(epoch_claim)
+        return super().commit_cas_if_basis(*args, epoch_claim=epoch_claim, **cas)
+
+
+class _ComparesFirstInBatch(_FileComparesTheEpoch):
+    def commit_all(self, *args: object, epoch_claim: EpochClaim | None = None):
+        self._compare(epoch_claim)
+        return super().commit_all(*args, epoch_claim=epoch_claim)
+
+
+class _ComparesFirstWhenHeld(_FileComparesTheEpoch):
+    def commit_held(self, request: HeldCommitRequest, *, epoch_claim: EpochClaim | None = None):
+        self._compare(epoch_claim)
+        return super().commit_held(request, epoch_claim=epoch_claim)
+
+
+class _TellsTheOperatorToRepeat(_FileComparesTheEpoch):
+    """Answers every other advance with "nothing changed, send it again"."""
+
+    _asked = 0
+
+    def advance_epoch(self, reason: str) -> str:
+        self._asked += 1
+        if self._asked % 2:
+            raise CasRetryable(None, "55P03")
+        return super().advance_epoch(reason)
+
+
+class _TakesNoHeldCommit(_FileComparesTheEpoch):
+    """Compares in all four calls, and does not say that it takes the fourth."""
+
+    one_step_operations = frozenset()
 
 
 class _RemembersItsNumber(_FileComparesTheEpoch):
@@ -268,7 +311,10 @@ def test_a_store_that_compares_in_the_step_that_commits_passes(run: Callable[...
         (_AdmitsAnOldNumber, "stale", "answered 2, not .*epoch_stale"),
         (_ComparesBeforeItsStep, "stale", "landed after an advance it did not take into account"),
         (_DoesNotWaitForAnAdvance, "stale", "landed after an advance it did not take into account"),
-        (_ComparesFirst, "stale", "the epoch is compared last"),
+        (_ComparesFirstInCas, "stale", "a commit_cas off an old version .*the epoch is compared last"),
+        (_ComparesFirstInBasis, "stale", "a commit_cas_if_basis off an old version .*the epoch is compared last"),
+        (_ComparesFirstInBatch, "stale", "a commit_all off an old version .*the epoch is compared last"),
+        (_ComparesFirstWhenHeld, "stale", "a commit_held off an old version .*the epoch is compared last"),
         (_RemembersItsNumber, "stale", "after another process advanced the store"),
         (_LandsAndRefuses, "stale", "refused with epoch_stale changed"),
         (_AdmitsNone, "absent", "answered 2, not .*epoch_required"),
@@ -293,6 +339,7 @@ def test_a_store_that_gets_the_compare_wrong_fails_the_kit(
         (_AlwaysRequires, "stale"), (_AlwaysRequires, "unissuable"),
         (_AdmitsANumberAboveItsOwn, "stale"), (_AdmitsANumberAboveItsOwn, "absent"),
         (_CallsAnotherStoresLabelOld, "stale"), (_CallsAnotherStoresLabelOld, "absent"),
+        (_TellsTheOperatorToRepeat, "stale"),
     ],
 )
 def test_a_stub_passes_the_scenarios_about_what_it_gets_right(
@@ -307,6 +354,13 @@ def test_a_race_in_which_no_commit_met_an_advance_is_reported_as_one(
     monkeypatch.setattr(kit, "_FILES_PER_CALL", 0)
     with pytest.raises(AssertionError, match="cannot tell: no commit met an advance"):
         run(_FileComparesTheEpoch, "stale")
+
+
+@pytest.mark.parametrize("scenario", _SCENARIOS)
+def test_a_store_that_does_not_say_it_takes_a_held_commit_is_told_so(run: Callable[..., None], scenario: str) -> None:
+    """The coordinator would refuse each commit under a grant on it."""
+    with pytest.raises(StoreStepUnavailable, match="_TakesNoHeldCommit.*does not take commit_held in one call"):
+        run(_TakesNoHeldCommit, scenario)
 
 
 @pytest.mark.parametrize("scenario", _SCENARIOS)
