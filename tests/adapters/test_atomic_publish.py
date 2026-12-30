@@ -555,6 +555,36 @@ def test_an_unconfirmed_commit_all_answer_is_commit_unconfirmed_in_both_modes(
         stop_coordinator(tmp_path)
 
 
+@pytest.mark.parametrize("on_error", ["strict", "degrade"])
+@pytest.mark.parametrize("version", [0, 1], ids=["new files", "files that were read"])
+def test_a_session_not_opened_in_time_says_so_in_both_modes(
+    tmp_path: Path, fast_cfg: LifecycleConfig, monkeypatch: pytest.MonkeyPatch, version: int, on_error: str
+) -> None:
+    """The coordinator's watchdog answer to the opening names no session and no
+    version, so no member may be reported as moved or as not new."""
+    paths = ("data/a.txt", "data/b.txt")
+    for path in paths if version else ():
+        _seed(tmp_path, path, b"v1")
+    vol = CoherentVolume(tmp_path, managed=("data/**",), on_error=on_error, config=fast_cfg)  # type: ignore[arg-type]
+    try:
+        sent: list[str] = []
+
+        def post(_endpoint: CoordinatorEndpoint, route: str, _payload: dict, **_kwargs: object) -> object:
+            sent.append(route)
+            return {"ok": True, "degraded": True}
+
+        monkeypatch.setattr(coherent_volume_module, "_coordinator_post", post)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            with pytest.raises(CoherenceError, match="session") as untold:
+                vol.atomic_publish([(path, version, b"v2") for path in paths])
+        assert type(untold.value) is (CoherenceError if on_error == "strict" else CommitUnconfirmed)
+        assert sent == ["/session/begin"], "no commit was sent"
+        assert [(tmp_path / path).exists() for path in paths] == [bool(version)] * 2
+    finally:
+        stop_coordinator(tmp_path)
+
+
 # ----------------------------------------------------------------------
 # A batch commit with no answer: never sent, or delivered (AE2, AE9)
 # ----------------------------------------------------------------------

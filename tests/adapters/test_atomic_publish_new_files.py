@@ -175,6 +175,24 @@ def test_a_link_with_no_file_behind_it_is_not_taken_for_one(comparing: _Desk) ->
     assert comparing.on_disk(_N2) == b"mine"
 
 
+@pytest.mark.parametrize("folder_first", [True, False])
+def test_a_file_inside_another_member_is_refused_before_anything_is_sent(folder_first: bool, comparing: _Desk) -> None:
+    """The coordinator would record both, and no disk can hold them."""
+    vol = comparing.volume()
+    comparing.requests.clear()
+    members = [("data/new", 0), ("data/new/below.txt", 0), ("data/new-er.txt", 0)]
+    with pytest.raises(ValueError, match="cannot make data/new/below.txt"):
+        _publish(vol, *(members if folder_first else members[::-1]))
+    assert comparing.requests == []
+    assert _publish(vol, members[0], members[2]) == {"data/new": 2, "data/new-er.txt": 2}
+
+
+def test_one_new_file_is_text_as_the_files_of_a_larger_batch_are(comparing: _Desk) -> None:
+    with pytest.raises(ValueError, match="of several files, or of a new one, requires UTF-8 text"):
+        comparing.volume().atomic_publish([(_N1, 0, b"\xff\xfe")])
+    assert not (comparing.root / _N1).exists()
+
+
 def test_a_place_that_cannot_be_looked_at_is_no_free_place(comparing: _Desk) -> None:
     comparing.file(_A)
     vol = comparing.volume()
@@ -220,7 +238,8 @@ def test_the_way_out_for_a_recorded_file_that_is_not_here_leads_to_a_landing(
     assert not (comparing.root / _N1).exists()
     refused = _refused(vol, (_N1, 0), (_N2, 0))
     assert refused.reason == "new_file_recorded"
-    assert "write() it, read it, and publish at the version that read returns" in str(refused)
+    assert "look for the file again" in str(refused)
+    assert "Only if it is still missing and still to be made, write() it, read it, and publish" in str(refused)
     members = []
     for rel in (_N1, _N2):
         vol.write(rel, b"mine")
@@ -228,11 +247,38 @@ def test_the_way_out_for_a_recorded_file_that_is_not_here_leads_to_a_landing(
     assert _publish(vol, *members) == {_N1: 4, _N2: 4}
 
 
+def test_the_way_out_for_a_file_another_agent_is_making_keeps_what_that_agent_wrote(
+    comparing: _Desk, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The peer's batch is committed and its files are on their way to the disk:
+    a write() of the same name on the spot would replace them."""
+    vol, peer = comparing.volume(), comparing.volume()
+    seen: list[str] = []
+
+    def answered(answer: dict) -> dict:
+        seen.append(_refused(vol, (_N1, 0), (_N2, 0)).reason)
+        return answer
+
+    with monkeypatch.context() as between:
+        _scripted(comparing, between, "/session/commit_all", answered)
+        peer.atomic_publish([(rel, 0, b"theirs") for rel in (_N1, _N2)])
+    assert seen == ["new_file_recorded"]
+
+    members = []
+    for rel in (_N1, _N2):  # on disk now: the change is made on what a read returns
+        data, version = vol.read_with_version(rel)
+        assert data == b"theirs"
+        members.append((rel, version, data + b" and mine"))
+    assert vol.atomic_publish(members) == {_N1: 3, _N2: 3}
+    assert comparing.on_disk(_N1) == b"theirs and mine"
+
+
 def test_a_file_the_coordinator_does_not_track_is_refused(comparing: _Desk) -> None:
     vol = comparing.volume()
     refused = _refused(vol, (_N1, 0), (_UNTRACKED, 0))
     assert (refused.reason, refused.artifact_id) == ("new_file_untracked", _UNTRACKED)
-    assert "tracked" in str(refused) and "leave it out" in str(refused)
+    assert "have it tracked and publish the batch again, still at version 0, or leave it out" in str(refused)
+    assert "read" not in str(refused), "there is nothing to read, and a read would give no other version"
     assert comparing.commits() == []
     assert not (comparing.root / _N1).exists()
 

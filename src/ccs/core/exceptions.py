@@ -2433,14 +2433,16 @@ _CAS_CONFLICT_ADVICE: dict[str, str] = {
     NEW_FILE_RECORDED_REASON: (
         "(nothing was published; version 0 in a batch means a file that must not "
         "exist yet, and the coordinator has content recorded for this one, though it "
-        "is not on disk here: it was deleted, another agent made it, or an earlier "
-        "publish of it landed without an answer — if it is still to be made, write() "
-        "it, read it, and publish at the version that read returns, and do so for each "
-        "such file of the batch)"
+        "was not on disk here: it was deleted, another agent is making it, or an earlier "
+        "publish of it landed without an answer — look for the file again: if it is on "
+        "disk now, read it, make the change on what that returns and name that version. "
+        "Only if it is still missing and still to be made, write() it, read it, and "
+        "publish at the version that read returns. Do so for each such file of the batch)"
     ),
     NEW_FILE_UNTRACKED_REASON: (
         "(nothing was published; the coordinator does not track this file, so it "
-        f"cannot say that it is new — {_UNTRACKED_ADVICE})"
+        "cannot say that it is new — have it tracked and publish the batch again, still "
+        "at version 0, or leave it out of the batch)"
     ),
     NEW_FILE_UNCHECKED_REASON: (
         "(nothing was published; this coordinator does not say whether a file is new, "

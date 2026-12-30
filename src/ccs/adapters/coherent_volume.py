@@ -61,7 +61,7 @@ import warnings
 import weakref
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, replace
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Literal, NamedTuple, TypeVar
 
 from ccs.adapters._epoch_tokens import EpochTokens, answered_epoch, epoch_field, lowest_epoch
@@ -5113,6 +5113,8 @@ class CoherentVolume:
         single CAS's — a lost race there is HELD (``StaleView``), never a silent
         torn commit. A multi-member set requires UTF-8 text content (the session
         commit wire is text); a single-member publish accepts arbitrary bytes.
+        One member named at version 0 goes the way of a larger set, here and
+        below: the coordinator has to say that the file is new.
 
         **Single-host, cooperative** (like the rest of the volume): recovery from
         a HELD publish is ``reacquire`` + re-read + retry; the caller must write
@@ -5141,9 +5143,10 @@ class CoherentVolume:
         writes: Sequence[tuple[str | os.PathLike[str], int, bytes | bytearray | str]],
     ) -> list[tuple[Path, str, int, bytes]]:
         """Validate + resolve the write-set to ``[(abs_path, rel, expected_version,
-        disk_bytes), ...]``. Rejects an empty set, a bad content type, or a
+        disk_bytes), ...]``. Rejects an empty set, a bad content type, a
         DUPLICATE path — a duplicate would silently collapse a member out of an
-        all-or-nothing batch, so it fails loud before any coordinator I/O."""
+        all-or-nothing batch — or a file inside another member, so each fails
+        loud before any coordinator I/O."""
         if not writes:
             raise ValueError("atomic_publish requires a non-empty write-set")
         resolved: list[tuple[Path, str, int, bytes]] = []
@@ -5164,6 +5167,9 @@ class CoherentVolume:
                 raise ValueError(f"atomic_publish write-set has a duplicate path: {rel}")
             seen.add(key)
             resolved.append((abs_path, rel, int(expected_version), disk_bytes))
+        for key in seen:
+            if any(str(folder) in seen for folder in PurePosixPath(key).parents):
+                raise ValueError(f"atomic_publish cannot make {key}: the write-set makes a file of a folder above it")
         return resolved
 
     @staticmethod
@@ -5252,7 +5258,7 @@ class CoherentVolume:
             ]
         except UnicodeDecodeError as exc:
             raise ValueError(
-                "atomic_publish of a multi-file set requires UTF-8 text content "
+                "atomic_publish of several files, or of a new one, requires UTF-8 text content "
                 "(the snapshot-session commit wire is text); a non-UTF-8 member "
                 f"cannot be batch-published ({exc})."
             ) from None
@@ -5278,6 +5284,12 @@ class CoherentVolume:
         if begin.get("degraded"):
             self._fail_closed_or_degrade(
                 "coordinator watchdog timeout opening the publish session"
+            )
+            # Degrade mode has warned. This answer names no session and no
+            # version, so nothing in it says that a member moved or is not new.
+            raise CommitUnconfirmed(
+                "atomic_publish could not open a snapshot session (the coordinator "
+                "did not answer in time); nothing was published. retry."
             )
         if not begin.get("ok"):
             raise CoherenceError(
