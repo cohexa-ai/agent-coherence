@@ -40,6 +40,7 @@ import pytest
 from ccs.coordinator.backend_contract import MEMBER_CLASSIFICATION
 from ccs.coordinator.postgres import _epoch, _vocab, provisioning
 from ccs.coordinator.postgres import registry as pg_registry
+from ccs.coordinator.postgres._wire import AdvanceStillBehind
 from ccs.coordinator.postgres.registry import PostgresArtifactRegistry, PostgresRegistryConfig
 from ccs.coordinator.registry import ArtifactRegistry
 from ccs.coordinator.registry_protocol import (
@@ -576,7 +577,7 @@ def test_an_advance_that_stays_below_the_number_read_before_says_it_was_made() -
     told so, and can tell this error from one where nothing was written."""
     reg = _bound_registry(_RecordingDriver(row=_bind_row(), epoch=100))
     reg._conn.epoch = 99  # noqa: SLF001
-    with pytest.raises(pg_registry.PostgresBindingError) as refused:
+    with pytest.raises(AdvanceStillBehind) as refused:
         reg.advance_epoch("restored from a dump")
     assert str(refused.value).startswith("the advance to 99 was made and recorded, but ")
     assert "below the 100 this registry read before" in str(refused.value)
@@ -584,7 +585,7 @@ def test_an_advance_that_stays_below_the_number_read_before_says_it_was_made() -
 
     with pytest.raises(pg_registry.PostgresBindingError) as read:
         reg.current_epoch()
-    assert "the advance" not in str(read.value)
+    assert "the advance" not in str(read.value) and not isinstance(read.value, AdvanceStillBehind)
 
 
 def test_a_tenant_without_an_epoch_is_a_typed_refusal() -> None:

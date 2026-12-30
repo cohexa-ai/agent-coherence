@@ -54,6 +54,13 @@ class PostgresBindingError(RuntimeError):
         self.sqlstate = sqlstate
 
 
+class AdvanceStillBehind(PostgresBindingError):
+    """An advance of the coordinator epoch that was made, and whose number is
+    still below one this registry read before: the store went back to an
+    earlier state. Any other :class:`PostgresBindingError` from an advance
+    means that none was made."""
+
+
 @dataclass(frozen=True)
 class PostgresRegistryConfig:
     """Where the registry's store is, how long a call may wait, and whether

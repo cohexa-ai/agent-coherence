@@ -346,7 +346,7 @@ class _ConnectionMixin:
             raise PostgresBindingError(
                 f"the store's coordinator epoch is {epoch}, below the {self._epoch} this registry read before: "
                 "the store went back to an earlier state. If it is the one to serve from, run "
-                "agent-coherence-coordinator --advance-epoch in the workspace, or "
+                "agent-coherence-coordinator --advance-epoch --reason '<reason>' in the workspace, or "
                 + self._sql("SELECT {sch}.advance_epoch('<tenant>', '<reason>')")
                 + " on the store with the tenant from the workspace's pin, then try again"
             )

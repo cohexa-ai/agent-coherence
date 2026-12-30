@@ -13,6 +13,8 @@ for a tenant that store does not know, and an advance of it would succeed.
 from __future__ import annotations
 
 import contextlib
+import os
+import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -56,7 +58,9 @@ _WHAT_IT_DOES = """\
 Every remote client has to read again before it writes. A client on the
 coordinator's own machine names no number, so an advance does not stop it.
 
-After a restore, advance once before any coordinator starts on the copy. One
+After a restore, advance once before any coordinator starts on the copy. A copy
+keeps the store id of its original, so this command cannot tell the two apart:
+check that the server and the database printed above are the copy's. One
 advance is not enough when the store's clock was set back, when it runs behind
 the clock of the old server, or when the epoch had been advanced more often
 than once a second. In those cases wait until the store's clock is past the
@@ -131,13 +135,36 @@ def _advance(target: _Target, reason: str, *, quiet: bool) -> int:
         )
         return CANNOT_TELL
     except store_faults() as exc:
-        err(f"{_PROGRAM}: cannot confirm the advance: {escape_nonprintable(str(exc))}")
-        return CANNOT_TELL
-    where = _describe(target)
-    if not quiet:
-        _print_advance(before, after, where)
-    _warn_about_the_clock(after, where)
+        return _after_a_fault(exc)
+    _report(target, (before, after), quiet=quiet)
     return ADVANCED
+
+
+def _after_a_fault(exc: Exception) -> int:
+    """The server undid what it answered with an error, so nothing was
+    advanced, except where the binding says that the advance was made."""
+    from ccs.coordinator.postgres._wire import AdvanceStillBehind  # noqa: PLC0415 - as in reason_refusal
+
+    if not isinstance(exc, AdvanceStillBehind):
+        return _not_advanced(str(exc))
+    err(f"{_PROGRAM}: cannot confirm the advance: {escape_nonprintable(str(exc))}")
+    return CANNOT_TELL
+
+
+def _report(target: _Target, numbers: tuple[str, str], *, quiet: bool) -> None:
+    """Say what was done. The advance is made by then, so output that cannot
+    be written must not end the command as if it were not."""
+    before, after = numbers
+    where = _describe(target)
+    try:
+        if not quiet:
+            _print_advance(before, after, where)
+        _warn_about_the_clock(after, where)
+    except (OSError, UnicodeEncodeError):
+        with contextlib.suppress(OSError):  # a stream that is no file has nothing to flush at the end
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        with contextlib.suppress(OSError):
+            err(f"{_PROGRAM}: advanced from {before} to {after}, and the rest could not be printed")
 
 
 def _not_advanced(why: str) -> int:
@@ -172,7 +199,7 @@ def _describe(target: _Target) -> StoreDescription | None:
 def _print_advance(before: str, after: str, where: StoreDescription | None) -> None:
     print(f"advance-epoch: the coordinator epoch went from {before} to {after}")
     if where is not None:
-        names = f"database {where.database}, schema {where.schema}, login {where.login}"
+        names = f"server {where.server}, database {where.database}, schema {where.schema}, login {where.login}"
         print(escape_nonprintable(f"{names}, store clock {where.clock}"))
     print(f"\n{_WHAT_IT_DOES}", flush=True)
 

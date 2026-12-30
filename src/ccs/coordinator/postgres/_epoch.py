@@ -14,7 +14,7 @@ from uuid import UUID
 
 from ccs.coordinator.postgres._connection import _SQL_ARTIFACT_WITH_EPOCH, _ArtifactRow, _ConnectionMixin
 from ccs.coordinator.postgres._vocab import _EPOCH_LOCK_KEY_SQL, _STORE_CLOCK_SQL, EPOCH_REASON_MAX_CHARS
-from ccs.coordinator.postgres._wire import PostgresBindingError, _Call, _key, _Kind
+from ccs.coordinator.postgres._wire import AdvanceStillBehind, PostgresBindingError, _Call, _key, _Kind
 from ccs.core.types import Artifact
 
 _CALL_ADVANCE_EPOCH = "SELECT {sch}.advance_epoch(%s, %s)"
@@ -31,8 +31,11 @@ _LOCK_HOLDERS_QUERY = (
 
 class StoreDescription(NamedTuple):
     """Which store a registry is bound to, as the store names it, and its
-    clock in whole unix seconds. ``login`` is the one an advance records."""
+    clock in whole unix seconds. ``login`` is the one an advance records, and
+    ``server`` the host and port the driver connected to: a copy on another
+    server can have all the other names of its original."""
 
+    server: str
     database: str
     schema: str
     login: str
@@ -95,19 +98,22 @@ class _EpochMixin(_ConnectionMixin):
         :class:`~ccs.core.exceptions.CasIndeterminate`: the number may have
         risen, and advancing again only raises it further. On a store that
         went back to an earlier state, one advance may still stay below the
-        number this registry read before. The advance is kept, and the
-        :class:`PostgresBindingError` says so."""
+        number this registry read before. The advance is kept, and
+        :class:`AdvanceStillBehind` says so."""
         text = require_reason(reason)
         with self._lock:
             ((epoch,),) = self._mutate(_CALL_ADVANCE_EPOCH, None, (text,))
             try:
                 return self._note_epoch(epoch)
             except PostgresBindingError as exc:
-                raise PostgresBindingError(f"the advance to {epoch} was made and recorded, but {exc}") from None
+                raise AdvanceStillBehind(f"the advance to {epoch} was made and recorded, but {exc}") from None
 
     def describe_store(self) -> StoreDescription:
         """Which store this registry is bound to and what its clock says now,
         for an operator who has to see where a command acted."""
         call = _Call(_Kind.READ, None, _SQL_DESCRIBE_STORE, ())
-        ((database, login, clock),) = self._run(call)
-        return StoreDescription(database, self._config.schema, login, clock)
+        with self._lock:
+            ((database, login, clock),) = self._run(call)
+            reached = self._conn.info
+            server = f"{reached.host}:{reached.port}"
+        return StoreDescription(server, database, self._config.schema, login, clock)

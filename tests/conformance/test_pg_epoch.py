@@ -27,6 +27,7 @@ import pytest
 from ccs.adapters.claude_code.backend_pin import BackendPin, write_pin
 from ccs.cli import coherence_coordinator
 from ccs.coordinator.postgres import _epoch
+from ccs.coordinator.postgres._wire import AdvanceStillBehind
 from ccs.coordinator.postgres.registry import (
     PostgresArtifactRegistry,
     PostgresBindingError,
@@ -356,7 +357,7 @@ def test_a_burst_of_advances_outruns_the_clock_so_one_after_a_restore_can_fall_s
             assert copied < fresh < last
         # The registry that read the higher number is told its advance was
         # made, though the store is still below that number.
-        with pytest.raises(PostgresBindingError, match=r"the advance to \d+ was made and recorded") as refused:
+        with pytest.raises(AdvanceStillBehind, match=r"the advance to \d+ was made and recorded") as refused:
             registry.advance_epoch("again")
         ((kept,),) = _ask(store, "SELECT epoch FROM {sch}.epoch_advances WHERE reason = 'again'")
         assert fresh < kept < last and f"the advance to {kept} was" in str(refused.value)
@@ -408,7 +409,11 @@ def test_the_command_advances_the_pinned_tenant_while_its_coordinator_serves(
     assert int(after) > int(before)
     assert f"from {before} to {after}" in out
     ((database,),) = _ask(store, "SELECT current_database()::text")
-    assert f"database {database}, schema {store.roles.schema}, login {store.roles.app_role}, store clock " in out
+    from psycopg.conninfo import conninfo_to_dict  # noqa: PLC0415 - the live half needs the extra
+
+    where = conninfo_to_dict(store.roles.url())
+    server = f"{where['host']}:{where.get('port', 5432)}"
+    assert f"server {server}, database {database}, schema {store.roles.schema}, login {store.roles.app_role}, store clock " in out
     assert err == ""
     assert _ask(store, "SELECT tenant_id, epoch, reason, advanced_by FROM {sch}.epoch_advances") == [
         (pin.tenant, int(after), "put back from a dump", store.roles.app_role)

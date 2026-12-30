@@ -10,9 +10,13 @@ A stand-in store answers here. The command on a real Postgres store is in
 
 from __future__ import annotations
 
+import io
+import os
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TextIO
 
 import pytest
 
@@ -20,7 +24,7 @@ from ccs.adapters.claude_code.backend_pin import pin_path, read_pin, write_pin
 from ccs.cli import _advance_epoch, coherence_coordinator
 from ccs.coordinator.backend_selection import POSTGRES_BACKEND, BackendSelection
 from ccs.coordinator.postgres._epoch import StoreDescription
-from ccs.coordinator.postgres._wire import PostgresBindingError
+from ccs.coordinator.postgres._wire import AdvanceStillBehind, PostgresBindingError
 from ccs.core.exceptions import (
     BIND_CAUSE_STORE_UNAVAILABLE,
     BackendBindRefused,
@@ -40,6 +44,7 @@ class _Store:
     incarnation: str
     epoch: int = 17
     clock: int = 1000
+    database: str = "ledger"
     fault: Exception | None = None
     unreadable: Exception | None = None
     tenants: list[str | None] = field(default_factory=list)
@@ -64,7 +69,7 @@ class _Store:
     def describe_store(self) -> StoreDescription:
         if self.unreadable is not None:
             raise self.unreadable
-        return StoreDescription("ledger", "ccs_main", "ccs_app", self.clock)
+        return StoreDescription("db.example:5432", self.database, "ccs_main", "ccs_app", self.clock)
 
     def close(self) -> None:
         self.closed = True
@@ -112,7 +117,7 @@ def test_an_advance_prints_where_it_was_made_both_numbers_and_the_clock(
     assert store.tenants == [pin.tenant]
     assert store.reasons == [_REASON]
     assert store.closed
-    for said in ("from 17 to 1000", "ledger", "ccs_main", "ccs_app", "clock 1000"):
+    for said in ("from 17 to 1000", "db.example:5432", "ledger", "ccs_main", "ccs_app", "clock 1000"):
         assert said in out
     assert err == ""
 
@@ -172,6 +177,28 @@ def test_an_advance_whose_store_cannot_be_read_afterwards_is_still_an_advance(
     assert "cannot tell whether 1000 is above the store's clock" in err
 
 
+@pytest.mark.parametrize("quiet", [False, True])
+@pytest.mark.parametrize("stream", ["a pipe nobody reads", "a terminal without the letter"])
+def test_an_advance_that_cannot_be_reported_is_still_an_advance(
+    store: _Store, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
+    stream: str, quiet: bool,
+) -> None:
+    """A script takes exit 1 for a mode that never began."""
+    store.database = "caf\u00e9"
+    out = _pipe_nobody_reads() if stream == "a pipe nobody reads" else io.TextIOWrapper(io.BytesIO(), encoding="ascii")
+    monkeypatch.setattr(sys, "stdout", out)
+    assert _run(tmp_path, *(["--quiet"] if quiet else [])) == 0
+    out.close()  # what the interpreter does last, and what raises when a line is left over
+    assert store.reasons == [_REASON]
+    assert ("advanced from 17 to 1000" in capfd.readouterr().err) is not quiet
+
+
+def _pipe_nobody_reads() -> TextIO:
+    read_end, write_end = os.pipe()
+    os.close(read_end)
+    return os.fdopen(write_end, "w", encoding="utf-8")
+
+
 # --- what a store answers instead ---------------------------------------------
 
 
@@ -208,13 +235,25 @@ def test_an_advance_whose_answer_was_lost_is_reported_as_unknown(
 def test_an_advance_the_binding_cannot_vouch_for_is_reported_as_unknown_in_its_words(
     store: _Store, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    store.fault = PostgresBindingError("the advance to 12 was made and recorded, but the store went back")
+    store.fault = AdvanceStillBehind("the advance to 12 was made and recorded, but the store went back")
     assert _run(tmp_path) == 3
     err = capsys.readouterr().err
     assert "the advance to 12 was made and recorded" in err
 
 
 # --- refused before the store -------------------------------------------------
+
+
+@pytest.mark.parametrize("sqlstate", ["25006", "42501", "53100", "CC010"])
+def test_an_advance_the_store_answered_with_an_error_was_not_made(
+    store: _Store, tmp_path: Path, capsys: pytest.CaptureFixture[str], sqlstate: str
+) -> None:
+    """Such as a server that is still read-only after a restore: it undid the
+    call, so running the command again and again changes nothing."""
+    store.fault = PostgresBindingError(f"the store refused the call (sqlstate {sqlstate})", sqlstate)
+    assert _run(tmp_path) == 2
+    err = capsys.readouterr().err
+    assert f"not advanced: the store refused the call (sqlstate {sqlstate})" in err
 
 
 def test_a_store_that_is_not_the_pinned_one_is_not_advanced(
