@@ -769,6 +769,7 @@ def test_one_machine_never_passes(kind: str, clause: str, tmp_path: Path) -> Non
     )
     assert f"{len(names)} skipped" in child.stdout, child.stdout + child.stderr
     assert f"EXEMPT [{clause}]" in child.stdout
+    assert f"With two machines: tools/run_two_host.py {kind}" in child.stdout
     code, found = TOOL["judge"](tmp_path, RUN, kind)
     assert code == 2
     assert found[: len(names)] == [f"{name}: skipped" for name in names]

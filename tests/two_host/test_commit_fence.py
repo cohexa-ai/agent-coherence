@@ -22,9 +22,10 @@ neighbour that was sent the same reads shows that a grant that is kept is good.
 
 What this does not show:
 
-- Nobody else takes or commits the stopped writer's files. If somebody did,
-  the version check or the other writer's grant would refuse the late commit,
-  and the generation check would not decide.
+- Nobody else takes or commits the stopped writer's files. If somebody had
+  committed one of them, or still held it, the version check or that writer's
+  grant would refuse the late commit first, and the generation check would not
+  decide.
 - The sweep acts on silence. A writer that only says nothing loses its grant
   the same way.
 - The store counts no refusal for an ordinary commit whose grant is gone.
@@ -33,12 +34,15 @@ What this does not show:
   raises ``CommitPreempted`` with the new bytes already in its own file, and
   ``write_cas_at`` commits under a new identity, so after a stop alone it lands.
   Nothing is lost by that, since nobody changed the file.
+- A commit of several files at once is decided by a function of its own, which
+  makes both checks itself. None is sent here.
 - Only commits through the coordinator are checked. ``CoherentRow`` and
   ``CoherentObject`` commit without it.
 - A writer whose process has ended is not run here.
-- A silent holder loses its grant after 10 s here, with a sweep every second,
-  and after 3 s in ``test_one_machine.py``. As shipped it is 600 s, so how long
-  the sweep took here says nothing about that and is no bound.
+- A silent holder loses its grant after about 10 s here, with at most a second
+  between two sweeps, and after about 3 s in ``test_one_machine.py``. As shipped
+  it is 600 s, so how long the sweep took here says nothing about that and is no
+  bound.
 - The link works, there is one coordinator, and the epoch moves only because
   the test plays an operator who advances it. No second coordinator takes
   over. The containers in ``examples/cross_host/docker`` run on one machine and
@@ -47,7 +51,8 @@ What this does not show:
 CI never runs it: every test here skips without a second machine. An operator
 runs it with ``tools/run_two_host.py commit-fence``, which also judges the run.
 ``_run.py`` says what the hosts need. A writer that is stopped goes on by itself
-when the run ends or is killed, and after a minute at the latest.
+when the run ends or is killed, and after a minute at the latest, unless the
+process that stopped it was itself killed on that host.
 """
 
 from __future__ import annotations
@@ -63,24 +68,27 @@ from tests.two_host._race import Verdict, judge_leg, play_leg, settle
 from tests.two_host._run import LEG_SEC, Run, needs_two_machines
 from tests.two_host._setup import changed_functions, execute, provision, running_one
 
-pytestmark = needs_two_machines("a-late-commit-from-another-machine-is-refused", "")
+pytestmark = needs_two_machines("commit-fence", "a-late-commit-from-another-machine-is-refused")
 
 # Far more than the way to the other machine takes, so that a grant is seen
-# held after the stop. The sweep looks every second.
+# held after the stop. The sweep looks at least once a second.
 WINDOW_SEC = 10
 
 
-class _Leg(NamedTuple):
-    """One leg, on a store and a coordinator of its own."""
+class Leg(NamedTuple):
+    """One leg, on a store and a coordinator of its own. ``name`` is its name in the report."""
 
+    name: str
     play: Callable[[_fence.Table, int], Any]
     judge: Callable[[Any], Verdict]
     window: int = _fence.SHIPPED_WINDOW_SEC
-    # What replaces the store's own functions before the coordinator starts, by name.
+    # A control has a label, and what replaces the store's own functions before
+    # the coordinator starts, by name.
+    label: str = ""
     instead: dict[str, Callable[[str], str]] = {}
 
 
-def _rounds(run: Run, server: tuple[Agent, Hidden], leg: _Leg) -> list[Any]:
+def play(run: Run, server: tuple[Agent, Hidden], leg: Leg) -> None:
     owner, store = server[0], provision(*server)
     for statement in leg.instead.values():
         execute(owner, statement(store.schema))
@@ -91,12 +99,12 @@ def _rounds(run: Run, server: tuple[Agent, Hidden], leg: _Leg) -> list[Any]:
         pin = table.coordinator.hello["pin"].reveal()
         run.private += [table.coordinator.hello["secret"], store.password, Hidden(pin["tenant"]), Hidden(pin["store"])]
         rounds = play_leg(lambda number: leg.play(table, number), leg.judge, _fence.ROUNDS)
+    played = _report.as_rounds(rounds)
+    changed = {"label": leg.label, "changed": sorted(leg.instead), "rounds": played}
+    run.report[leg.name] = changed if leg.label else played
+    # Before the store is asked once more: a host that is gone by then must not hide a refuted round.
+    settle(judge_leg(rounds, leg.judge, _fence.ROUNDS))
     assert changed_functions(owner, store.schema) == set(leg.instead)
-    return rounds
-
-
-def _control(leg: _Leg, label: str, rounds: list[Any]) -> dict[str, Any]:
-    return {"label": label, "changed": sorted(leg.instead), "rounds": _report.as_rounds(rounds)}
 
 
 def test_two_machines_run_the_commits_code(run: Run) -> None:
@@ -105,47 +113,42 @@ def test_two_machines_run_the_commits_code(run: Run) -> None:
 
 
 def test_a_stopped_writers_late_commits_are_refused(run: Run, server: tuple[Agent, Hidden]) -> None:
-    leg = _Leg(_fence.Table.stopped, _fence.judge_stopped, WINDOW_SEC)
-
-    rounds = _rounds(run, server, leg)
-
-    run.report |= {"window_sec": WINDOW_SEC, "stopped_writer": _report.as_rounds(rounds)}
-    settle(judge_leg(rounds, leg.judge, _fence.ROUNDS))
+    run.report["window_sec"] = WINDOW_SEC
+    play(run, server, Leg("stopped_writer", _fence.Table.stopped, _fence.judge_stopped, WINDOW_SEC))
 
 
 def test_an_old_epochs_late_commits_are_refused(run: Run, server: tuple[Agent, Hidden]) -> None:
-    leg = _Leg(_fence.Table.advanced, _fence.judge_advanced)
-
-    rounds = _rounds(run, server, leg)
-
-    run.report["old_epoch"] = _report.as_rounds(rounds)
-    settle(judge_leg(rounds, leg.judge, _fence.ROUNDS))
+    play(run, server, Leg("old_epoch", _fence.Table.advanced, _fence.judge_advanced))
 
 
 def test_negative_control_lets_a_stopped_writer_in_without_the_generation_check(
     run: Run, server: tuple[Agent, Hidden]
 ) -> None:
-    unchecked = {DECIDE_FUNCTION: lambda schema: decision_without(FENCE_LEG, schema)}
-    leg = _Leg(_fence.Table.stopped, _fence.judge_stopped_control, WINDOW_SEC, unchecked)
-
-    rounds = _rounds(run, server, leg)
-
-    run.report["generation_check_removed"] = _control(leg, _report.STOPPED_CONTROL, rounds)
-    settle(judge_leg(rounds, leg.judge, _fence.ROUNDS))
+    leg = Leg(
+        "generation_check_removed",
+        _fence.Table.stopped,
+        _fence.judge_stopped_control,
+        WINDOW_SEC,
+        _report.STOPPED_CONTROL,
+        {DECIDE_FUNCTION: lambda schema: decision_without(FENCE_LEG, schema)},
+    )
+    play(run, server, leg)
 
 
 def test_negative_control_lets_an_old_epoch_in_without_the_epoch_check(
     run: Run, server: tuple[Agent, Hidden]
 ) -> None:
-    unchecked = {
-        name: lambda schema, name=name: function_without_epoch_check(name, schema) for name in _fence.EPOCH_CHECKED_IN
-    }
-    leg = _Leg(_fence.Table.advanced, _fence.judge_advanced_control, instead=unchecked)
-
-    rounds = _rounds(run, server, leg)
-
-    run.report["epoch_check_removed"] = _control(leg, _report.ADVANCED_CONTROL, rounds)
-    settle(judge_leg(rounds, leg.judge, _fence.ROUNDS))
+    leg = Leg(
+        "epoch_check_removed",
+        _fence.Table.advanced,
+        _fence.judge_advanced_control,
+        label=_report.ADVANCED_CONTROL,
+        instead={
+            name: lambda schema, name=name: function_without_epoch_check(name, schema)
+            for name in _fence.EPOCH_CHECKED_IN
+        },
+    )
+    play(run, server, leg)
 
 
 def test_the_report_is_written(run: Run) -> None:

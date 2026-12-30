@@ -191,7 +191,8 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_CANNOT_TELL
     play(folder, run, SCENARIOS[args.scenario].file)
     code, wrong = judge(folder, run, args.scenario)
-    print({EXIT_PASS: "PASS", EXIT_FAIL: "FAIL"}.get(code, "CANNOT TELL") + f": run {run}, kept in {folder}")
+    word = {EXIT_PASS: "PASS", EXIT_FAIL: "FAIL"}.get(code, "CANNOT TELL")
+    print(f"{word}: {args.scenario}, run {run}, kept in {folder}")
     print("\n".join(f"  {line}" for line in wrong), end="\n" if wrong else "")
     if code == EXIT_PASS and args.report_to:
         date = json.loads((folder / "report.json").read_text())["date"]

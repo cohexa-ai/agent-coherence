@@ -3,8 +3,7 @@
 
 """The store and the coordinators of a run. Not a test module.
 
-:func:`running_one` runs one coordinator, on the first host, which is the
-supported setup.
+:func:`running_one` runs one coordinator, on the first host: a tenant has one.
 
 :class:`Pair` runs one coordinator on each of two hosts on ONE tenant. That is
 NOT a supported setup: a tenant has one coordinator. The race does it only to

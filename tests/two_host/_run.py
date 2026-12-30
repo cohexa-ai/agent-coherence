@@ -7,7 +7,7 @@ leaves. Not a test module.
 ``tools/run_two_host.py`` starts a run and judges it. From a machine that can
 reach both hosts by SSH::
 
-    CCS_TWO_HOST_FIRST=<name> CCS_TWO_HOST_PEER=<name> python3 tools/run_two_host.py
+    CCS_TWO_HOST_FIRST=<name> CCS_TWO_HOST_PEER=<name> python3 tools/run_two_host.py [NAME]
 
 Without ``CCS_TWO_HOST_FIRST`` the first host is the machine this runs on.
 ``CCS_TWO_HOST_SSH_CONFIG`` names an SSH config for the names, and
@@ -62,10 +62,11 @@ PEER = os.environ.get("CCS_TWO_HOST_PEER", "")
 LEG_SEC = 300
 
 
-def needs_two_machines(clause: str, reason: str) -> pytest.MarkDecorator:
-    """The mark of a file that one machine skips, with a line that says what is not shown."""
+def needs_two_machines(scenario: str, clause: str, reason: str = "") -> pytest.MarkDecorator:
+    """The mark of a file that one machine skips, with a line that says what is
+    not shown, and which scenario of the command shows it."""
     harness = ProcessRaceHarness()
-    told = f"not shown by this run{reason}. With two machines: tools/run_two_host.py"
+    told = f"not shown by this run{reason}. With two machines: tools/run_two_host.py {scenario}"
     harness.declare_exemption(subject=PostgresArtifactRegistry.__name__, clause=clause, reason=told)
     return pytest.mark.skipif(not PEER, reason=harness.report()[0])
 

@@ -37,7 +37,9 @@ from tests.two_host._run import LEG_SEC, Run, needs_two_machines
 from tests.two_host._setup import Pair, changed_functions, execute, provision, running_pair
 
 pytestmark = needs_two_machines(
-    "one-commit-wins-between-two-machines", ", and more than one coordinator on a tenant is not supported"
+    "commit-race",
+    "one-commit-wins-between-two-machines",
+    ", and more than one coordinator on a tenant is not supported",
 )
 
 
