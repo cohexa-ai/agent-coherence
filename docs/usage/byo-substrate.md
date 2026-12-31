@@ -453,6 +453,7 @@ pytest -m real_substrate -n 0 \
   tests/conformance/test_pg_epoch_compare.py \
   tests/conformance/test_pg_fan_in.py \
   tests/conformance/test_pg_generation_bump_race.py \
+  tests/conformance/test_pg_lost_commit.py \
   tests/conformance/test_pg_three_leg_negative_controls.py \
   tests/conformance/test_pg_tier1.py \
   tests/conformance/test_tier_honesty.py \
@@ -460,7 +461,8 @@ pytest -m real_substrate -n 0 \
   tests/coordinator/test_postgres_provisioning.py \
   tests/coordinator/test_postgres_registry.py \
   tests/coordinator/test_registry_parity.py \
-  tests/test_registry_selection.py
+  tests/test_registry_selection.py \
+  tests/two_host/test_one_machine.py
 ```
 
 Before the tests, the job puts wrappers on `PATH` that run the server's own
@@ -489,7 +491,8 @@ reads the run's JUnit report and fails the job unless:
   from a plain and a custom-format dump; see
   [the guide](../guide.md#keeping-coordinator-state-in-postgres)), five
   cross-process coordinator cases run with the coordinator's state in Postgres,
-  the tests of the [coordinator epoch](../guide.md#the-coordinator-epoch), and the
+  the tests of the [coordinator epoch](../guide.md#the-coordinator-epoch), the
+  commits whose answer from the store is lost, before or after they landed, and the
   races on the coordinator's Postgres store, most of them between separate processes:
   commits off one version, a commit against a new write grant, a commit
   against the sweep that ends its grant, 8 and 16 sessions on one artifact, as

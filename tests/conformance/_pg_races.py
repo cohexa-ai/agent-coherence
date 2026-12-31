@@ -51,6 +51,8 @@ from tests.coordinator._pg_app_role import AppRoleStore, app_role_store, owner_d
 
 TENANT = "races"
 SEED_HASH = "h0"
+# What the store records in place of a won version for a token that never wins.
+_CANCELLED = 0
 # Long enough that no contender gives up while the others start and queue.
 _PATIENT_MS = 30_000
 _SEEN_WAITING_WITHIN_SEC = 30.0
@@ -119,10 +121,12 @@ def function_without_epoch_check(name: str, schema: str) -> str:
 
 
 def _without(leg: str, shipped: str) -> str:
-    return _with_instead("", leg, shipped)
+    return with_instead("", leg, shipped)
 
 
-def _with_instead(new: str, leg: str, shipped: str) -> str:
+def with_instead(new: str, leg: str, shipped: str) -> str:
+    """The shipped function with ``new`` where it has ``leg``, replacing the one
+    in the schema."""
     found = shipped.count(leg)
     if found != 1:
         raise ValueError(f"the leg is in the shipped function {found} times, not once")
@@ -142,10 +146,11 @@ class Rows(NamedTuple):
     states: dict[UUID, str]
     refusals: dict[tuple[UUID, str], int]
     anchor_writes: int
-    # The version each recorded commit token won, and whether the artifact row
-    # carries the token of its own version.
+    # The version each recorded commit token won, whether the artifact row
+    # carries the token of its own version, and how many tokens were cancelled.
     won_versions: list[int]
     token_is_current: bool
+    cancelled: int = 0
 
 
 @dataclass(frozen=True)
@@ -220,7 +225,8 @@ class RaceStore:
             version, generation, content_hash, None if writer is None else UUID(writer),
             {UUID(agent): state for agent, state in states},
             {(UUID(agent), reason): count for agent, reason, count in refusals},
-            anchor_writes, [won for won, _ in tokens], (version, token) in tokens,
+            anchor_writes, [won for won, _ in tokens if won != _CANCELLED], (version, token) in tokens,
+            sum(won == _CANCELLED for won, _ in tokens),
         )
 
     def everything(self) -> dict[str, list[str]]:
@@ -280,11 +286,11 @@ def weaken_sweep(store: RaceStore) -> None:
     anchor too, so the sweep gets a copy that does not; every other caller
     keeps the shipped one."""
     schema, transition = store.roles.schema, GRANT_TRANSITION_FUNCTION
-    unlocked = _with_instead(ANCHOR_READ, ANCHOR_WRITE, shipped_function(transition, schema))
-    sweep = _with_instead(ANCHOR_READ, ANCHOR_WRITE, shipped_function("sweep_pair", schema))
+    unlocked = with_instead(ANCHOR_READ, ANCHOR_WRITE, shipped_function(transition, schema))
+    sweep = with_instead(ANCHOR_READ, ANCHOR_WRITE, shipped_function("sweep_pair", schema))
     with store.owner() as conn:
-        conn.execute(_with_instead(f"{schema}.{UNLOCKED_TRANSITION}(", f"{schema}.{transition}(", unlocked))
-        conn.execute(_with_instead(f"PERFORM {UNLOCKED_TRANSITION}(", f"PERFORM {transition}(", sweep))
+        conn.execute(with_instead(f"{schema}.{UNLOCKED_TRANSITION}(", f"{schema}.{transition}(", unlocked))
+        conn.execute(with_instead(f"PERFORM {UNLOCKED_TRANSITION}(", f"PERFORM {transition}(", sweep))
 
 
 # --- contenders ------------------------------------------------------------------------
@@ -328,23 +334,27 @@ class CommitCall:
     agent: UUID
     claim: EpochClaim | None = None
     version: int = 1
+    size: int | None = None
 
     def send(self, registry: PostgresArtifactRegistry) -> Any:
         """The version it landed, or the refusal the call answered. A refusal
         that the binding raises is raised."""
+        answer = self.answer(registry)
+        return self.version + 1 if self.call == "commit_held" else version_or_refusal(answer, self.artifact)
+
+    def answer(self, registry: PostgresArtifactRegistry) -> Any:
+        """What the registry returned."""
         target = {"artifact_id": self.artifact, "agent_id": self.agent}
-        given = {"expected_version": self.version, "content_hash": "new"}
+        given = {"expected_version": self.version, "content_hash": "new", "size_tokens": self.size}
         if self.call == "commit_held":
-            registry.commit_held(HeldCommitRequest(**target, identity=self.agent, **given), epoch_claim=self.claim)
-            return self.version + 1
+            request = HeldCommitRequest(**target, identity=self.agent, **given)
+            return registry.commit_held(request, epoch_claim=self.claim)
         if self.call == "commit_all":
-            batch = {self.artifact: CommitAllEntry(**given)}
-            return version_or_refusal(registry.commit_all(self.agent, batch, epoch_claim=self.claim), self.artifact)
+            return registry.commit_all(self.agent, {self.artifact: CommitAllEntry(**given)}, epoch_claim=self.claim)
         if self.call == "commit_cas_if_basis":
             basis = {self.artifact: self.version}
-            answer = registry.commit_cas_if_basis(basis, **target, **given, epoch_claim=self.claim)
-            return version_or_refusal(answer, self.artifact)
-        return version_or_refusal(registry.commit_cas(**target, **given, epoch_claim=self.claim), self.artifact)
+            return registry.commit_cas_if_basis(basis, **target, **given, epoch_claim=self.claim)
+        return registry.commit_cas(**target, **given, epoch_claim=self.claim)
 
 
 def version_or_refusal(answer: Any, artifact: UUID) -> Any:

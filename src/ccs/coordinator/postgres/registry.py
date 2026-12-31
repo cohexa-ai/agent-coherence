@@ -47,7 +47,8 @@ Layout. This module composes the class from one mixin per family, each in its
 own private module over the binding's leaf ``_wire``: the connection, the
 guard and the core reads (``_connection``), the conflict counts and callbacks
 (``_counters``), the commits and transitions (``_arbitration``, built on the
-counts), the write grant (``_writes``), registration, removal and an artifact's body reads
+counts), the write grant (``_writes``), a commit whose answer was lost
+(``_lost_commit``), registration, removal and an artifact's body reads
 (``_lifecycle``), sessions, checkpoints, transfer records, caller
 principals, heartbeats, reclamation records and forgetting an agent
 (``_agents``), the sweep (``_liveness``), preemption notices (``_notices``), foreign-write detection
@@ -152,6 +153,26 @@ refusals is :class:`~ccs.core.exceptions.CasRetryable` with the cause
 ``commit_version_moved``: the grant stands, and nothing retries for the caller.
 A lost answer leaves the whole commit in doubt, never a part of it.
 
+Lost answers. A version-checked commit, one of ``commit_cas``,
+``commit_cas_if_basis``, ``commit_all`` and ``commit_held``, does not leave that
+doubt to its caller when its connection ends before the answer. The registry
+connects again and has the store cancel the commit, by a token the commit
+carried. If it had landed, the caller gets the win, whatever was written since.
+If not, it can never land, even when it still arrives, and the registry sends it
+again under a new token and gives the caller the store's answer to that. This
+goes on for ``lost_commit_timeout_ms`` and the one statement or connect that is
+open then, with the registry's lock held. A connect has at least two seconds for
+each address of the server. Two answers are left for the rest.
+:class:`~ccs.core.exceptions.CasIndeterminate` says that the store did not tell
+in that time, that the artifact is gone, or that the registry refuses the store
+it reached. ``CasRetryable`` with the cause ``commit_cancelled`` says that nothing
+landed and nothing was sent again, because the time was over or the caller had
+been given up on. A win found this way names every copy that is not valid by
+then, one that something else ended included, but not that of an agent that has
+read the artifact again since. The store is not asked about the persist, a
+grant, a state change or any other change: they raise ``CasIndeterminate`` as
+Errors below says.
+
 Registration. Registering, resolving and removing an artifact each take a
 lock on its name in the store, so two coordinators resolving one new name get
 one id, and a registration waits out a removal of its name in flight. Two
@@ -177,8 +198,9 @@ are accepted and unused, and no name kind is stored.
 
 Errors. The store's answer, never its message, decides what a failed call
 raises. A connection lost after a call was sent raises
-:class:`~ccs.core.exceptions.CasIndeterminate` for a call that changes state
-and :class:`~ccs.core.exceptions.CasRetryable` for a read, and the next call
+:class:`~ccs.core.exceptions.CasIndeterminate` for a call that changes state,
+a version-checked commit only when the store did not tell, and
+:class:`~ccs.core.exceptions.CasRetryable` for a read, and the next call
 reconnects. A server that answered with an error on a live connection rolled
 the statement back, so the outcome is known: a serialization failure, a
 deadlock, or a lock or statement timeout raises ``CasRetryable`` (nothing
@@ -385,8 +407,10 @@ and are stated here rather than lost:
   counts again; and ``detection_runs`` lists the runs of every coordinator on
   the tenant, so a coordinator whose own detector never ran reads another's
   runs as coverage, and an empty answer means no coordinator there ran one.
-- A refusal whose answer is lost after it landed raises ``CasIndeterminate``,
-  so it is counted and fires no callback.
+- A refusal whose answer is lost was counted by then. A version-checked commit
+  is sent again and refused again, so it counts twice and fires its callbacks
+  once. A cancelled attempt that reaches the server after the next one has won
+  is refused over its version, which is counted too and fires nothing.
 """
 
 from __future__ import annotations

@@ -99,7 +99,8 @@ _EXEMPTIONS = (
     ),
     Exemption(
         "a link that stops answering",
-        "The settings are checked, and no test cuts a live link. tcp_user_timeout works on Linux only.",
+        "The settings are checked. Tests close a live link, and none leaves one open and silent. tcp_user_timeout "
+        "works on Linux only.",
     ),
 )
 
