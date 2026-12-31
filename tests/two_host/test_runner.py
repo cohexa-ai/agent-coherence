@@ -871,10 +871,14 @@ def test_an_interrupted_run_still_cleans_up(sent: signal.Signals, tmp_path: Path
         "HERE = pathlib.Path(__file__).parent\n"
         "@pytest.fixture\n"
         "def host():\n"
-        "    yield (HERE / 'started').touch()\n"
+        "    yield\n"
         "    time.sleep(1)\n"
         "    (HERE / 'cleaned').touch()\n"
-        "def test_slow(host): time.sleep(60)\n"
+        # Not in the fixture: before its yield is over there is nothing to clean up.
+        "def test_slow(host):\n"
+        "    (HERE / 'started').touch()\n"
+        # In short steps: a signal that comes just before a sleep does not end it.
+        "    for _ in range(600): time.sleep(0.1)\n"
     )
     (tmp_path / "drive.py").write_text(
         "import pathlib, runpy, signal\n"
