@@ -51,6 +51,17 @@ gives each command.
 
 ### Added
 
+- **The coordinator runs as a service.** `agent-coherence-coordinator --serve
+  --root <workspace>` keeps it in the foreground on `127.0.0.1`, with no idle stop,
+  until `SIGTERM`, `SIGINT` or `--prepare-for-migration` stops it; its exit code says
+  whether a new start can help. `--print-unit USER` prints a hardened systemd unit for
+  a workspace, and `examples/coordinator_service` has a Compose file with a sample
+  executor. A served workspace holds `.coherence/service`, and while that file is
+  there no Python client starts a coordinator of its own: with the service down a
+  strict `CoherentVolume` raises `CoordinatorUnreachable`, `ensure_coordinator`
+  returns `-1`, and `agent-coherence-coordinator` and the `stale-write-guard-fs` server
+  exit `2`. No other workspace changes.
+  See [Running the coordinator as a service](docs/guide.md#running-the-coordinator-as-a-service).
 - **A coordinator beyond loopback serves https itself** (remote coordinator mode,
   experimental and off by default). `agent-coherence-coordinator --bind-host
   <address>` takes `--tls-cert` and `--tls-key`, or `CCS_SERVE_TLS_CERT_FILE` and
@@ -272,6 +283,11 @@ gives each command.
   that open gets `StoreHeldError`, and a worker that retries without a limit keeps
   both processes running. Also, a child forked while another thread was opening a
   store could keep that store's lock after its parent ended. It no longer does.
+- **The `stale-write-guard-fs` server refuses two more starts on one line.** With no
+  coordinator to attach to, as while one that runs as a service is down, or with one
+  that does not enforce the server's globs, it ended with a traceback and exit `1`. It
+  now says why on one line of stderr and exits `2`, as for its other refused starts. A
+  start that cannot open `.coherence/state.db` still ends with a traceback.
 - **The docs say more exactly who may share an effect identity, what a lookup
   must show before a settle, and that an effect is not fired after it.** The
   guide and `CoordinatorService.effect_begin` said that an identity that begins

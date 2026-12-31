@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple, Protocol, TypeAlias, runtime_checkable
 
 from ccs.adapters.claude_code.coordinator_server import write_start_policy
+from ccs.adapters.claude_code.service_mark import runs_as_service, why_none_is_started
 from ccs.adapters.claude_code.state_dir import check_coherence_dir
 from ccs.cli._coherence_client import (
     PRINCIPAL_REFUSED_AGAIN,
@@ -621,6 +622,8 @@ class SubstrateCoordinatorSession:
         # it. Its refusals propagate: a session has no check after it attaches,
         # so going on without the merge would run it unenforced with no signal.
         if not pre_existing:
+            if runs_as_service(self._root):
+                raise CoordinatorUnreachable(why_none_is_started(self._root, bind_host))
             write_start_policy(self._root, self._managed)
         # No coordinator to spawn or attach, or none to name, is the same fact
         # to this caller as one that will not answer: nothing will.

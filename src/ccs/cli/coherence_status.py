@@ -38,6 +38,7 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from ccs.adapters.claude_code.resolver import find_coordinator_root
+from ccs.adapters.claude_code.service_mark import runs_as_service
 from ccs.cli._coherence_client import (
     NODE_BACKEND,
     NOT_A_JSON_OBJECT_LINE,
@@ -297,11 +298,13 @@ def _run_self_test(root: Path, *, json_mode: bool = False) -> int:
     try:
         endpoint = resolve_endpoint(root)
     except CoordinatorUnavailable as exc:
-        err(
-            f"agent-coherence-status --self-test: coordinator unreachable "
-            f"({escape_nonprintable(exc)}). Spawn one first by running any hook (or "
-            f"``agent-coherence-coordinator``)."
+        # The cause already names the step when the coordinator runs as a service.
+        step = (
+            ""
+            if runs_as_service(root)
+            else " Spawn one first by running any hook (or ``agent-coherence-coordinator``)."
         )
+        err(f"agent-coherence-status --self-test: coordinator unreachable ({escape_nonprintable(exc)}).{step}")
         return 3
 
     # Two FRESH synthetic sessions per run. One process drives both from start
