@@ -2,8 +2,9 @@
 # The Coherence Protocol for AI Agents
 
 """The lifecycle family of the provisioning script: registering, resolving and
-removing an artifact under its name's lock, and what a removal leaves behind,
-the last owner generation each removed name reached and every removed id."""
+removing an artifact under its name's lock, what a removal leaves behind, the
+last owner generation each removed name reached and every removed id, and the
+content a read records for an artifact registered without any."""
 
 from __future__ import annotations
 
@@ -42,14 +43,20 @@ CREATE TABLE {sch}.retired_artifact_ids (
     CHECK (tenant_id <> '{sentinel_tenant}')
 );"""
 
-# Where a name's owner generation starts: 0 for a name never removed in the
-# tenant, one above the last generation it reached otherwise, since the fence
-# admits a claim equal to the owner generation. Read under the name's lock in
-# a statement of its own, so a removal that committed while the caller waited
-# is seen.
-_START_GENERATION_SQL = """\
-SELECT coalesce(max(r.last_owner_generation) + 1, 0) INTO v_generation
-    FROM removed_names r WHERE r.tenant_id = p_tenant_id AND r.name = p_name;"""
+
+def _start_generation(name_sql: str) -> str:
+    """Where a name's owner generation starts, as one value: 0 for a name never
+    removed in the tenant, one above the last generation it reached otherwise,
+    since the fence admits a claim equal to the owner generation. A registration
+    reads it under the name's lock in a statement of its own, so a removal that
+    committed while the caller waited is seen. While an artifact lives, no
+    removal changes its name's entry, so this is still the generation the
+    artifact was registered at."""
+    return (
+        "(SELECT coalesce(max(r.last_owner_generation) + 1, 0)\n"
+        f"    FROM removed_names r WHERE r.tenant_id = p_tenant_id AND r.name = {name_sql})"
+    )
+
 
 # The new artifact row, stamped with the server's clock: transfer-record
 # eviction ages from it.
@@ -103,7 +110,7 @@ BEGIN
         RAISE EXCEPTION 'ccs: the name % is registered already', p_name
             USING ERRCODE = '{registration_refused}';
     END IF;
-    {start_generation}
+    v_generation := {start_generation};
     {insert_registered}
 END;
 $ccs$;
@@ -190,9 +197,57 @@ BEGIN
         RETURN v_found;
     END IF;
     INSERT INTO anchor (tenant_id, artifact_id) VALUES (p_tenant_id, p_new_artifact_id);
-    {start_generation}
+    v_generation := {start_generation};
     {insert_resolved}
     RETURN p_new_artifact_id;
+END;
+$ccs$;
+
+-- Record the content of an artifact that has none, from a read, and return
+-- whether this call did. The anchor comes first, as for every writer, so a
+-- claim, a commit or a removal in flight is waited out and then seen. An owner
+-- generation past the one the artifact was registered at means that a write
+-- claim was reclaimed, released or handed off since. A read_generation is set
+-- on every agent that holds a claim, and stays when a take-over cut off
+-- half-way ends it without moving the owner generation. Either may have left
+-- part of an edit on disk. The last writer and the update time stay, since
+-- nobody wrote the artifact.
+CREATE FUNCTION {sch}.record_first_content(
+    p_tenant_id text,
+    p_artifact_id text,
+    p_agent text,
+    p_content_hash text
+)
+RETURNS boolean
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = {sch}, pg_temp
+AS $ccs$
+BEGIN
+    IF p_artifact_id IS NULL OR p_agent IS NULL OR p_content_hash IS NULL THEN
+        RAISE EXCEPTION 'ccs: no id, reader or hash for a first content'
+            USING ERRCODE = '{null_comparand}';
+    END IF;
+    UPDATE anchor SET forced_writes = forced_writes + 1
+        WHERE tenant_id = p_tenant_id AND artifact_id = p_artifact_id;
+    IF NOT FOUND THEN
+        RETURN false;
+    END IF;
+    UPDATE artifacts a SET content_hash = p_content_hash
+        WHERE a.tenant_id = p_tenant_id AND a.artifact_id = p_artifact_id
+          AND a.version = 1 AND coalesce(a.content_hash, '') = ''
+          AND a.owner_generation = {registered_generation}
+          AND EXISTS (
+              SELECT 1 FROM agent_states s
+              WHERE s.tenant_id = a.tenant_id AND s.artifact_id = a.artifact_id
+                AND s.agent = p_agent AND s.state = 'SHARED'
+          )
+          AND NOT EXISTS (
+              SELECT 1 FROM agent_states s
+              WHERE s.tenant_id = a.tenant_id AND s.artifact_id = a.artifact_id AND s.read_generation IS NOT NULL
+          );
+    RETURN FOUND;
 END;
 $ccs$;"""
 
@@ -208,13 +263,14 @@ def render_lifecycle_tables(sch: str) -> str:
 
 
 def render_lifecycle_functions(sch: str) -> str:
-    """Register, remove and resolve."""
+    """Register, remove, resolve and the first content."""
     return _format_functions(
         _LIFECYCLE_FUNCTIONS_DDL,
         sch,
         lock_name=_name_lock("p_name"),
         lock_removed_name=_name_lock("v_name"),
-        start_generation=_indented(_START_GENERATION_SQL, 4),
+        start_generation=_indented(_start_generation("p_name"), 4),
+        registered_generation=_indented(_start_generation("a.name"), 10),
         insert_registered=_insert_artifact("p_artifact_id", "p_version", "p_size_tokens"),
         insert_resolved=_insert_artifact("p_new_artifact_id", "1", "NULL"),
     )

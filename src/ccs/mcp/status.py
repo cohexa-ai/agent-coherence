@@ -37,9 +37,12 @@ apart. Every caller of one server process is one agent to the coordinator, so
 
 ``principal_claim`` is the session's own caller-principal state
 (:attr:`~ccs.adapters.coherent_volume.CoherentVolume.principal_claim_outcome`):
-``refused`` means every later ``swg_write`` / ``swg_read`` / ``swg_gate`` is
-answered with the typed ``caller_principal_*`` deny while the coordinator is
-still ``on`` — the session, not the coordinator, lost coordination — so an
+``refused`` means every later call that writes, gives back a hold, begins or
+settles is refused, with the typed ``caller_principal_*`` deny while the
+coordinator is still ``on`` (a refuse-mode ``swg_write`` of a session that holds
+no principal can answer ``internal_error`` instead), and ``swg_read``, ``swg_gate``
+and ``swg_reacquire`` get that deny too when the session holds a principal — the
+session, not the coordinator, lost coordination — so an
 agent can tell that from a transient before its next call; ``unconfirmed`` is
 that transient — the last claim's answer was lost, and the next tool call
 claims again with the same nonce by itself before it runs. The two

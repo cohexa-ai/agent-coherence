@@ -185,19 +185,42 @@ def gate(
             a commit whose disk write failed, or a write whose commit did not
             reach the coordinator), or the coordinator records no content for
             the file. The effect did not run.
-            Recover via ``volume.reacquire(path)`` then re-decide. A file with
-            no recorded content (``hold_cause`` ``content_claim_absent``)
-            stays held until a commit records it. While
-            ``agent-coherence-status`` shows a session holding the file
-            EXCLUSIVE or MODIFIED, wait and gate again: that edit's commit
-            records it, and a ``write()`` would take the file from it.
+            Recover via ``volume.reacquire(path)`` then re-decide, except in
+            the cases below. When its ``reason`` is ``split_pair``, as it usually is
+            while a peer's commit still reaches disk, call ``gate()`` again for
+            up to about a minute, the commit-landing bound, with no
+            ``reacquire()``, which drops every hold and can return the old
+            content. Once that commit has landed, a HOLD means this volume's
+            view is no longer current: then reacquire and re-decide. A refusal
+            that outlasts the minute can be another session's open edit, and a
+            ``write()`` takes the file from it: call ``volume.reacquire(path)``,
+            which gives back this volume's own holds, then run
+            ``agent-coherence-status --root ROOT``, with ``ROOT`` the value of
+            ``volume.root`` (for a ``remote_endpoint`` volume, run it where its
+            coordinator runs, with that coordinator's root). It may list the
+            file in another spelling that opens it, under the path a link leads
+            to, or with the middle of a long path cut out. While it shows a
+            session holding the file EXCLUSIVE or MODIFIED, or does not list the
+            file, which means it cannot tell, wait and gate again, and report it
+            after 30 minutes. Otherwise re-reading will not clear it: ``write()`` the
+            bytes ``volume.reacquire(path)`` returned (or a merge of them) to
+            record them, then re-decide. When its
+            ``hold_cause`` is ``content_claim_absent``, the file has no
+            recorded content and stays held until a commit records it. Call
+            ``volume.reacquire(path)`` and run the same command, and wait, gate
+            again and report on the same terms: an open edit's commit records
+            the content, and a ``write()`` would take the file from that edit.
             Otherwise ``volume.reacquire(path)``, check that the bytes are what
-            the file should hold, ``write()`` them once, then re-decide. A
-            refusal from a peer's commit clears once that commit lands, so retry that
-            for up to about a minute, the commit-landing bound; if it outlasts
-            that, re-reading will not clear it: ``write()`` the bytes
-            ``volume.reacquire(path)`` returned (or a merge of them) to record
-            them, then re-decide. With a key, a HOLD this gate raised carries
+            the file should hold, ``write()`` them once, then re-decide. When
+            its ``hold_cause`` is ``generation_unconfirmed``, reacquire and
+            re-decide for up to about a minute only, since a peer's commit
+            still landing clears by itself. If it outlasts that, the file may
+            have been changed outside the coordinator: check the bytes
+            ``volume.reacquire(path)`` returns, ``write()`` them once, then
+            re-decide. If it still holds, the coordinator does not report what
+            the gate needs: restart it on the current version, or report it
+            when it is the Claude Code plugin's own.
+            With a key, a HOLD this gate raised carries
             ``key_state``, one of :data:`~ccs.core.exceptions.KEY_STATES`, and
             ``begin_outcome``, the begin's answer when one was sent; a
             ``StaleView`` from the capture read or from ``decide`` carries
@@ -398,7 +421,8 @@ def _keyed_hold(volume: "CoherentVolume", read: _KeyedRead, verdict: "_Verdict")
 
 def _held_admission_row(outcome: "BeginOutcome") -> str:
     """The row of a begin a HOLD sent, were it admitted: whether the store
-    keeps a durable record decides where a new key can go."""
+    keeps a durable record decides which key the next try takes, and on
+    which store."""
     durable = isinstance(outcome, EffectBeginAdmitted) and outcome.durable
     return _ADMITTED_UNDER_HOLD if durable else _ADMITTED_UNDER_HOLD_NOT_DURABLE
 
@@ -495,13 +519,26 @@ _HOLD_DETAILS: dict[str, Callable[[FenceComparands], str]] = {
 _HOLD_RECOVERIES: dict[str, str] = {
     # The wait comes first, as on the read refusal for the same answer: a
     # write() made while a peer's commit is still to land preempts it, or is
-    # overwritten when it lands. "About a minute" is the commit-landing bound
-    # (#670), the longest a compare-and-swap commit's bytes may take to land.
+    # overwritten when it lands. An edit another session has open outlasts the
+    # wait, and a write() would take the file from it; the reacquire() before
+    # that check leaves no hold of the caller's own to wait on, and a file the
+    # command does not list is one it could not ask about. "About a
+    # minute" is the commit-landing bound (#670), the longest a
+    # compare-and-swap commit's bytes may take to land.
     HOLD_SPLIT_PAIR: (
         "a peer's write still landing clears by itself, so re-gate for up to "
-        "about a minute; only a hold that outlasts that is a change the "
-        "coordinator has not recorded: then reacquire() and write() the bytes it "
-        "returns, or your merge of them, to record them, then read and re-decide"
+        "about a minute; a hold that outlasts that can be another session's open "
+        "edit, and a write() takes the file from it: reacquire(), which gives back "
+        "this volume's own holds, then run agent-coherence-status --root ROOT, with "
+        "ROOT this volume's root (for a remote_endpoint volume, run it where its "
+        "coordinator runs, with that coordinator's root); it may list the file in "
+        "another spelling that opens "
+        "it, under the path a link leads to, or with the middle of a long path cut "
+        "out; while it shows a session holding the file EXCLUSIVE or MODIFIED, or "
+        "does not list the file, which means it cannot tell, wait and re-gate, "
+        "and report it after 30 minutes; otherwise it is a change the coordinator has "
+        "not recorded: write() the bytes reacquire() returns, or your merge of "
+        "them, to record them, then read and re-decide"
     ),
     # A read that can record the content has done so by now. For the rest no
     # version moves until a commit records it, so a reacquire gives the same
@@ -510,10 +547,17 @@ _HOLD_RECOVERIES: dict[str, str] = {
     # the write: with nothing recorded, an outside edit to this file went
     # unreported.
     HOLD_CONTENT_CLAIM_ABSENT: (
-        "reading it again, or reacquire(), does not record it. While "
-        "agent-coherence-status shows a session holding the file EXCLUSIVE or "
-        "MODIFIED, wait and re-gate: that edit's commit records it, and a write() "
-        "would take the file from it. Otherwise reacquire(), check that the bytes "
+        "reading it again, or reacquire(), does not record it. Call reacquire(), "
+        "which gives back this volume's own holds, then run "
+        "agent-coherence-status --root ROOT, with ROOT this volume's root (for a "
+        "remote_endpoint volume, run it where its coordinator runs, with that "
+        "coordinator's root). It may "
+        "list the file in another spelling that opens it, under the path a link "
+        "leads to, or with the middle of a long path cut out. While it shows a "
+        "session holding the file EXCLUSIVE or MODIFIED, or does not list the "
+        "file, which means it cannot tell, wait and re-gate, and report it after "
+        "30 minutes: an open edit's commit records the content, and a write() "
+        "would take the file from that edit. Otherwise reacquire(), check that the bytes "
         "it returns are what the file should hold, write() them once to record "
         "them, then read and re-decide"
     ),
@@ -613,8 +657,9 @@ _READ_THE_RECORD = "the key already has a record: read it with get_effect_record
 _RECONCILE_AT_THE_TARGET = (
     "may have lost an earlier attempt under it, so look for the effect at its "
     "target, whatever key it went under, before any settle: settle confirmed "
-    "if it is there, rejected only if the target shows it did not happen and "
-    "cannot still happen, and when you cannot tell, leave the key unknown, do "
+    "if it is there and was applied, rejected only if the target shows it did "
+    "not happen and cannot still happen (a search or a list that can lag behind "
+    "is no proof), and when you cannot tell, leave the key unknown, do "
     "not run the effect, with a key or without one, on this store or another, "
     "and report the key; the named reconciler settles it when one is named, "
     "this volume otherwise"
@@ -622,37 +667,54 @@ _RECONCILE_AT_THE_TARGET = (
 _HELD_MEMBER_ADMITTED = (
     "this call did not run the effect; a store that admits a held member, such "
     f"as one restored from an older copy, {_RECONCILE_AT_THE_TARGET}; only "
-    "after a rejected settle, reacquire, re-decide and use a new key"
+    "after a rejected settle, reacquire, re-decide and use "
 )
-# A store that admits without a durable record admits every key that way, so a
-# new key helps only on another store.
-_ON_A_DURABLE_STORE = " on a durable store: every admission here is non-durable"
+_THE_NEXT_RETRY_KEY = "the effect's next retry key: its first key plus /2 for the first retry, then /3 in its place"
+# A store that admits without a durable record admits every key that way, so
+# only another store helps. That one may hold no record of this effect: a retry
+# key begun there and another worker's first key would both be admitted.
+_THE_FIRST_KEY_ELSEWHERE = "the effect's first key on a durable store: every admission here is non-durable"
 _KEY_STATE_ROWS: dict[str, tuple[str, str]] = {
     # Nothing was stored, so the key is as fresh as before the call, and the
     # recovery is a plain HOLD's, byte for byte.
     EFFECT_BASIS_STALE_REASON: (KEY_STATE_FRESH, _REACQUIRE_AND_RE_DECIDE),
     EFFECT_OUTCOME_UNKNOWN_REASON: (
         KEY_STATE_RECORDED,
-        "an earlier attempt may have run the effect: do not run it under this "
-        "key or a new one while the record is unknown; the named reconciler "
-        "settles it when one is named, the session that began it otherwise, and "
-        "settles it rejected only when the effect did not happen and cannot "
-        "still happen",
+        "an earlier attempt may have run the effect or may be running it now: "
+        "do not run it under this key or a new one while the record is unknown; "
+        "the named reconciler settles it when one is named, the session that "
+        "began it otherwise: confirmed only if it was applied, rejected only if "
+        "it did not happen and cannot still happen (a search or a list that can "
+        "lag behind is no proof); when you cannot tell, leave the key unknown "
+        "and report it; only after a rejected settle, to try the effect again on "
+        f"this store, re-decide and use {_THE_NEXT_RETRY_KEY}",
     ),
     EFFECT_ALREADY_CONFIRMED_REASON: (KEY_STATE_RECORDED, _READ_THE_RECORD),
-    EFFECT_KEY_REJECTED_REASON: (KEY_STATE_RECORDED, _READ_THE_RECORD),
-    EFFECT_PAYLOAD_MISMATCH_REASON: (KEY_STATE_RECORDED, _READ_THE_RECORD),
+    EFFECT_KEY_REJECTED_REASON: (
+        KEY_STATE_RECORDED,
+        "the key is settled rejected and stays spent: to try the effect again on "
+        f"this store, re-decide and use {_THE_NEXT_RETRY_KEY}",
+    ),
+    EFFECT_PAYLOAD_MISMATCH_REASON: (
+        KEY_STATE_RECORDED,
+        "the key is settled with another payload: read it with "
+        "get_effect_record(); other payload bytes alone do not make it another "
+        "effect, and only another effect takes a key of its own; for this same "
+        "effect, confirmed means that it is done, and after rejected, to try it "
+        f"again on this store, re-decide and use {_THE_NEXT_RETRY_KEY}; when you "
+        "cannot tell which it is, do not run the effect, and report the key",
+    ),
     _ADMITTED_NOT_DURABLE: (
         KEY_STATE_RECORDED,
         "this call did not run the effect, because the record would not survive "
         "a coordinator restart; a store that admits the key "
         f"{_RECONCILE_AT_THE_TARGET}; only after a rejected settle, re-decide "
-        f"under a new key{_ON_A_DURABLE_STORE}",
+        f"and use {_THE_FIRST_KEY_ELSEWHERE}",
     ),
-    _ADMITTED_UNDER_HOLD: (KEY_STATE_RECORDED, _HELD_MEMBER_ADMITTED),
+    _ADMITTED_UNDER_HOLD: (KEY_STATE_RECORDED, f"{_HELD_MEMBER_ADMITTED}{_THE_NEXT_RETRY_KEY}"),
     _ADMITTED_UNDER_HOLD_NOT_DURABLE: (
         KEY_STATE_RECORDED,
-        f"{_HELD_MEMBER_ADMITTED}{_ON_A_DURABLE_STORE}",
+        f"{_HELD_MEMBER_ADMITTED}{_THE_FIRST_KEY_ELSEWHERE}",
     ),
     _BEGIN_RAISED: (
         KEY_STATE_UNKNOWN,

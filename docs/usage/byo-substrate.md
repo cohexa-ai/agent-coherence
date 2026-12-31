@@ -131,9 +131,10 @@ row.commit("ws-42", expected_token=token, new_bytes=revised)
 ```
 
 Each agent builds its own `SubstrateCoordinatorSession` over the same workspace
-root. When no coordinator is running there, the session writes its `managed`
-globs into the workspace's `.coherence/tracked.yaml` and `strict_mode.yaml` and
-then starts one, which loads those files as it starts. A session that attaches
+root. When no coordinator is running there and none
+[runs as a service](../guide.md#running-the-coordinator-as-a-service), the session
+writes its `managed` globs into the workspace's `.coherence/tracked.yaml` and
+`strict_mode.yaml` and then starts one, which loads those files as it starts. A session that attaches
 to a running coordinator writes no globs, so its `managed` adds nothing. A key
 that matches none of the coordinator's globs gets no deny before the write: a
 stale commit of it is refused only at write time, by the row's compare-and-set,
@@ -449,11 +450,20 @@ starts a Postgres 17 server pinned by image digest, sets only
 pytest -m real_substrate -n 0 \
   tests/adapters/test_coherent_row.py \
   tests/conformance/test_cross_process_coordinator.py \
+  tests/conformance/test_pg_epoch.py \
+  tests/conformance/test_pg_epoch_compare.py \
+  tests/conformance/test_pg_fan_in.py \
+  tests/conformance/test_pg_generation_bump_race.py \
+  tests/conformance/test_pg_lost_commit.py \
+  tests/conformance/test_pg_three_leg_negative_controls.py \
+  tests/conformance/test_pg_tier1.py \
   tests/conformance/test_tier_honesty.py \
+  tests/coordinator/test_postgres_liveness.py \
   tests/coordinator/test_postgres_provisioning.py \
   tests/coordinator/test_postgres_registry.py \
   tests/coordinator/test_registry_parity.py \
-  tests/test_registry_selection.py
+  tests/test_registry_selection.py \
+  tests/two_host/test_one_machine.py
 ```
 
 Before the tests, the job puts wrappers on `PATH` that run the server's own
@@ -477,10 +487,24 @@ reads the run's JUnit report and fails the job unless:
   it, including the shared registry contract run against that binding, the
   selection tests (a coordinator started with its state in Postgres, its
   workspace pin and its start refusals, among them a pinned start on another
-  database, another schema or the same schema provisioned again, and a store
-  restored from a plain and a custom-format dump; see
-  [the guide](../guide.md#keeping-coordinator-state-in-postgres)), and five
-  cross-process coordinator cases run with the coordinator's state in Postgres;
+  database, another schema or the same schema provisioned again, a pinned
+  start on a store upgraded from schema version 1 or 2, and a store restored
+  from a plain and a custom-format dump; see
+  [the guide](../guide.md#keeping-coordinator-state-in-postgres)), five
+  cross-process coordinator cases run with the coordinator's state in Postgres,
+  the tests of the [coordinator epoch](../guide.md#the-coordinator-epoch), the
+  commits whose answer from the store is lost, before or after they landed, and the
+  races on the coordinator's Postgres store, most of them between separate processes:
+  commits off one version, a commit against a new write grant, a commit
+  against the sweep that ends its grant, 8 and 16 sessions on one artifact, as
+  many asking for one free file, a giver's write that arrives after its
+  handoff, a write and a read that arrive, each on a connection of its own,
+  during a commit under a write grant, a commit ended by the statement
+  timeout, and a control for each check of the commit decision, of the write
+  grant and of the commit under it, where a store without that check, or with
+  the check in a call of its own, admits the write the real one refuses. These
+  races test the store. Running more than one coordinator on a tenant is not
+  supported;
 - **three tests skipped, each for its own reason:** the limited-role trigger
   test, which skips without a non-owner role in `CCS_TEST_PG_LIMITED_DSN` (and
   also lacks the table fixture it would need to pass with one:

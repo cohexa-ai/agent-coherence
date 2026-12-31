@@ -36,8 +36,9 @@ FOLDING_RUNNER_IMAGE = "macos-26"
 FOLDING_STEP = "Run the folding tests on the runner's disk"
 EXPECT_FOLD_PROFILE = "AGENT_COHERENCE_EXPECT_FOLD_PROFILE"
 # Every suite whose tests take another branch, or stop skipping, on a disk
-# that folds names. Frozen on purpose: a suite dropped from the macOS job
-# would be checked only on Ubuntu, where nothing folds, with every job green.
+# that folds names, and the one that loads a certificate through /dev/fd, whose
+# descriptors share one offset on macOS only. Frozen on purpose: a suite dropped
+# from the macOS job would be checked only on Ubuntu, with every job green.
 FOLDING_SUITES = frozenset(
     {
         "tests/test_path_fold.py",
@@ -55,9 +56,10 @@ FOLDING_SUITES = frozenset(
         "tests/adapters/test_coherent_volume_release.py",
         "tests/adapters/test_coherent_volume_state_rule.py",
         "tests/test_claude_code_workspace_files.py",
+        "tests/test_coordinator_server_tls.py",
     }
 )
-FOLDING_SUITE_COUNT = 15
+FOLDING_SUITE_COUNT = 16
 # Everything the folding step's command holds besides the suites. A list of
 # what is allowed, not of what is not: `-kfold`, `-vk fold` and
 # `--deselect=<id>` each narrow a run without a bare `-k` or `--deselect`.
@@ -524,9 +526,10 @@ def test_the_lanes_run_as_tests_conftest_expects() -> None:
 
 MAKEFILE = REPO_ROOT / "Makefile"
 TLA_BINS = ("tla-check-1", "tla-check-2", "tla-check-3")
-# The ten (spec, config) pairs `make tla-check` runs. Frozen on
+# The thirteen (spec, config) pairs `make tla-check` runs. Frozen on
 # purpose: a bin that dropped one would check less with every job green.
 # Every config is the spec's _CI one except MESI_Standalone, which has none;
+# EpochFence has a second one, for two artifacts;
 # AtomicPublish stays out (its state space does not converge in CI).
 TLA_SPEC_CONFIGS = frozenset(
     {
@@ -535,14 +538,17 @@ TLA_SPEC_CONFIGS = frozenset(
         ("OCC.tla", "OCC_CI.cfg"),
         ("Fencing.tla", "Fencing_CI.cfg"),
         ("ZombieRevoke.tla", "ZombieRevoke_CI.cfg"),
+        ("EpochFence.tla", "EpochFence_CI.cfg"),
+        ("EpochFence.tla", "EpochFence_TwoArtifacts_CI.cfg"),
         ("EffectGate.tla", "EffectGate_CI.cfg"),
         ("Retention.tla", "Retention_CI.cfg"),
         ("Snapshot.tla", "Snapshot_CI.cfg"),
         ("WorkspaceVersion.tla", "WorkspaceVersion_CI.cfg"),
         ("BasisGate.tla", "BasisGate_CI.cfg"),
+        ("EffectRecord.tla", "EffectRecord_CI.cfg"),
     }
 )
-TLA_SPEC_CONFIG_COUNT = 10
+TLA_SPEC_CONFIG_COUNT = 13
 TLC_RUN = re.compile(r"\$\(TLC\) -config formal/tla/(\S+) formal/tla/(\S+)")
 
 
@@ -923,11 +929,20 @@ REAL_PG_FILES = frozenset(
     {
         "tests/adapters/test_coherent_row.py",
         "tests/conformance/test_cross_process_coordinator.py",
+        "tests/conformance/test_pg_epoch.py",
+        "tests/conformance/test_pg_epoch_compare.py",
+        "tests/conformance/test_pg_fan_in.py",
+        "tests/conformance/test_pg_generation_bump_race.py",
+        "tests/conformance/test_pg_lost_commit.py",
+        "tests/conformance/test_pg_three_leg_negative_controls.py",
+        "tests/conformance/test_pg_tier1.py",
         "tests/conformance/test_tier_honesty.py",
+        "tests/coordinator/test_postgres_liveness.py",
         "tests/coordinator/test_postgres_provisioning.py",
         "tests/coordinator/test_postgres_registry.py",
         "tests/coordinator/test_registry_parity.py",
         "tests/test_registry_selection.py",
+        "tests/two_host/test_one_machine.py",
     }
 )
 REAL_PG_PYTEST_ARGS = (
@@ -999,6 +1014,53 @@ def test_the_real_postgres_job_runs_the_gated_files_and_nothing_narrows_it() -> 
     assert [s.get("name") for s in job["steps"] if "env" in s] == [REAL_PG_CLIENT_STEP, REAL_PG_RUN_STEP]
     for variable in REAL_PG_UNSET_VARIABLES:
         assert not any(variable in text for text in _strings(job)), variable
+
+
+def _make_conformance_pg(tmp_path: Path, driver_exit: int, dsn: str | None) -> tuple[int, str, list[str]]:
+    """Run ``make conformance-pg`` with a stand-in ``python`` whose import of
+    the driver ends with ``driver_exit``: the exit code, what it printed, and
+    each command the stand-in was given."""
+    calls = tmp_path / "calls"
+    python = tmp_path / "python"
+    python.write_text(f'#!/bin/sh\necho "$@" >> {calls}\ncase "$1" in -c) exit {driver_exit};; esac\n')
+    python.chmod(0o755)
+    env = {"PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}"}
+    proc = subprocess.run(
+        ["make", "-f", str(MAKEFILE), "conformance-pg"],
+        cwd=REPO_ROOT,
+        env=env if dsn is None else {**env, "CCS_TEST_PG_DSN": dsn},
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    return proc.returncode, proc.stdout + proc.stderr, calls.read_text().splitlines() if calls.exists() else []
+
+
+def test_make_conformance_pg_runs_the_process_races_the_job_runs(tmp_path: Path) -> None:
+    code, _, calls = _make_conformance_pg(tmp_path, driver_exit=0, dsn=REAL_PG_DSN)
+
+    assert code == 0
+    arguments = calls[-1].split()
+    assert arguments[:2] == ["-m", "pytest"] and "real_substrate" in arguments
+    files = {argument for argument in arguments if argument.startswith("tests/")}
+    assert files == {path for path in REAL_PG_FILES if path.startswith("tests/conformance/test_pg_")}
+
+
+@pytest.mark.parametrize(
+    ("driver_exit", "dsn", "named"),
+    [(0, None, "CCS_TEST_PG_DSN"), (0, "", "CCS_TEST_PG_DSN"), (1, "postgresql://unused", "coherent-row")],
+    ids=["no-variable", "empty-variable", "no-driver"],
+)
+def test_make_conformance_pg_refuses_a_run_that_would_only_skip(
+    tmp_path: Path, driver_exit: int, dsn: str | None, named: str
+) -> None:
+    """Every test it runs skips itself without the variable or the driver,
+    and a run of skips exits 0."""
+    code, printed, calls = _make_conformance_pg(tmp_path, driver_exit, dsn)
+
+    assert code != 0 and named in printed
+    assert not [call for call in calls if "pytest" in call]
 
 
 def test_the_real_postgres_job_puts_the_servers_own_client_tools_on_path_before_the_tests() -> None:

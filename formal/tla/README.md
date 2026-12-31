@@ -1,6 +1,6 @@
 # TLA+ Formal Verification
 
-TLC model checking for the MESI coherence protocol, its crash-recovery extension, the optimistic commit-CAS (OCC), the read-generation fence, the effect-ordering gate, bounded version retention with read-at-version, consistent multi-artifact snapshot sessions, atomic multi-artifact publish, workspace-restore registration, and the basis check with its commit under a basis.
+TLC model checking for the MESI coherence protocol, its crash-recovery extension, the optimistic commit-CAS (OCC), the read-generation fence, the coordinator-epoch fence, the effect-ordering gate, bounded version retention with read-at-version, consistent multi-artifact snapshot sessions, atomic multi-artifact publish, workspace-restore registration, and the basis check with its commit under a basis. One spec is a design model of a protocol the package does not have: an owner lease, a takeover and a fence token for effect records.
 
 ## What is modeled
 
@@ -13,23 +13,25 @@ TLC model checking for the MESI coherence protocol, its crash-recovery extension
 - **Reclamation slot lifecycle** — slot preserved through I→S, cleared on I→M∪E re-acquire.
 - **Optimistic commit-CAS (OCC)** — a version-checked commit (`commit_cas`) that bypasses the pessimistic acquire: an S/I writer reads the version (`ObserveAction`), then commits only if its observed version still matches and no other agent holds M∪E. Closes the concurrent lost-update. Corresponds to `commit_cas` in `src/ccs/coordinator/`.
 - **Read-generation fence (Fencing)** — a per-artifact ownership epoch (`ownerGeneration`) bumped atomically on every sweep reclamation, captured into `readGeneration` when an agent establishes its write-claim (`ObserveGenAction` — deliberately decoupled so the sweep can interleave between capture and commit), and enforced by a generation-guarded commit (`FencingCommitAction`): a writer whose captured generation was superseded by a reclamation is rejected even when the version is unchanged — the reclaim-zombie write the version CAS cannot see. The capture rule itself is pinned as an action property (`NoUnearnedCapture`): a captured generation is written only by its owner's own read or acquire, never by a peer's fetch, so a refusal stays sticky until the refused agent re-reads. Corresponds to `owner_generation` / `read_generation` in `src/ccs/coordinator/`.
+- **Coordinator-epoch fence (EpochFence)** — the check the Postgres store makes on a commit; SQLite and memory make none. In the model a shared store keeps one coordinator epoch, and deposing a coordinator (ending its authority over the store) moves that number and nothing else (`DeposeAction`): no version, no `ownerGeneration`, no grant. Neither the version compare nor the read-generation fence can see it. Each agent therefore captures the epoch as its token, in the same two steps as its read-generation and per artifact (`EFObserveAction`, `EFWriteAction`), and the store compares the token inside the commit (`EFCommitAction`). A token that was sent must be the current epoch. A token that was not sent is refused on the routed path (a commit sent to a coordinator on a non-loopback address) and admitted on the local one (loopback), where the version compare arbitrates. The path, and whether the writer sends its token, are chosen freely at every commit. Proves `NoStaleEpochApply`, `NoAbsentRoutedAdmit` and the action property `NoUnearnedToken`. `ZombieRevoke` carries the matching rule for signals, which is a design rule the package does not have: a peer's signal issued under a superseded coordinator epoch cannot end a write claim (an agent's own release is exempt). Left out: a token the store never issued, which the store refuses under a name of its own.
 - **Effect-ordering gate (EffectGate)** — the builder-facing `gate()` wrapper modeled over the fence world: a per-artifact gate machine captures the `(version, ownerGeneration)` pair at decision time (`EffectDecideAction` — one atomic read, matching the registry's pair-atomic `get_artifact_and_generation`), re-validates it at the effect boundary (`EffectAdmitAction`, guarded on BOTH comparands), HOLDs on a moved pair (`EffectHoldAction`), and fires from an unguarded separate action (`EffectFireAction`) — the admit/fire split keeps the disclaimed re-validate→fire residual window model-visible instead of proving it away. Proves `NoStaleAdmit`: the gate never admits an effect whose captured pair had moved as of the re-validate read — in particular the reclaim case, where a sweep bumps the generation while the version never moves. Two exact abstractions keep it CI-convergent: moved-since-capture (a boolean; both comparands are monotonic, so equality-with-captured IS unchanged-since-capture — no ABA) instead of concrete captured values, and one gate machine per artifact (the admit consults only per-artifact registry state; the caller's identity never enters the check). Corresponds to `gate()` in `src/ccs/adapters/effect_gate.py`.
 - **Bounded version retention + read-at-version (Retention)** — a per-artifact K-bounded history of committed versions (`history`, content abstracted as the version number), extended and garbage-collected atomically inside the fence-guarded commit (`RetentionCommitAction` — commit + retain + K-GC are one action, mirroring the same-transaction capture discipline), plus an off-protocol read-at-version request (`VersionedReadAction`) proven to be a protocol no-op. Every inherited invariant is re-checked with retention composed in — safety **preservation**, not behavioral equivalence (no refinement mapping). Corresponds to the retention capture points and `CoordinatorService.read_at_version`.
 - **Consistent multi-artifact snapshot sessions (Snapshot)** — a session captures a per-artifact version-vector at ONE atomic linearization point (`BeginSessionAction`), reads a coherent cut with no cross-artifact read skew (`NoReadSkewWithinCut`), and holds its pinned versions against the K-bounded GC for its lifetime via the exemptions seam (`PinAlwaysRetained` — `SnapRetainAndCollect` keeps the newest-K window ∪ live-session pins, with session liveness the state the GC reads). Single-artifact commits only — atomic multi-artifact *publish* is modeled separately in `AtomicPublish.tla` (below). The read-skew detector lives in the commit and is vacuous under atomic capture; the split mutant gives it teeth (the `staleApply`/`collectedRead` idiom). Corresponds to `begin_session` / the read-side transaction layer.
 - **Atomic multi-artifact publish (AtomicPublish)** — a write-set-quantified commit action (no other spec in the chain has one; all inherited commits are single-`(agent, artifact)`): a batch of members either all advance to their next version atomically or none do (`NoPartialPublish`), and no peer observes an INVALID for a member of a batch that did not commit (broadcast-after-commit). `EXTENDS OCC` — the write race lives in the version-CAS, which keeps the state space lighter than extending Snapshot. Corresponds to `commit_all` in `src/ccs/coordinator/`. **Held out of the `make tla-check` CI sweep:** the write-set state space (≈ 2^|Artifacts| × MaxVersion^|Artifacts|) exceeds the 5-minute CI budget on the reference machine; the spec parses and the invariant is checkable on a smaller/longer local run, with CI-budget convergence tuning tracked as a follow-up.
 - **Workspace-restore registration (WorkspaceVersion)** — the coordinator-registration layer of the Workspace-Versioning restore engine, modeled as the registration code implements it: the checkpoint status marker machine (`none → in_progress → registered → concluded`, `registered` one-shot and reachable only via a committed/empty registration), the member-class partition (written file members → one `commit_all` batch; S3 members manifest-side; deletes as records; the empty write-set as a no-commit transition), the hash-equality already-registered filter, the comparand-gap HELD → bounded re-drive, the fence-terminal refusal, crash/resume at every step, and a concurrent registered-writer bump. Proves `NoPartialRestoreRegistered` (all-or-nothing registration), `NoVersionRegression` (restore-as-forward-commit — old bytes at a strictly increasing version, never a rollback), and `ExactlyOnceRegistration` (the `registered` marker ∨ the hash filter across every crash window). **STANDALONE** — deliberately not `EXTENDS AtomicPublish`: `commit_all`'s internal all-or-nothing is AtomicPublish's proven theorem (`NoPartialPublish`) and the per-leg CAS arbitration is OCC's `NoLostUpdate`, so `commit_all` enters this model as ONE atomic action, keeping the state space CI-convergent (extending AtomicPublish would inherit exactly the state space that holds it out of the sweep). Corresponds to `WorkspaceVersioner._restore_locked` / `_registration_seam` / `_drive_registration` in `src/ccs/adapters/workspace.py` and `CoordinatorService.register_workspace_restore` in `src/ccs/coordinator/service.py`.
 - **Basis gate (BasisGate)** — the basis check and the commit under a basis (`CoordinatorService.check_basis` / `commit_if_basis`) on the in-memory and SQLite registries, one host, the Python coordinator only: a caller records each input's version, and its registration when it asks for one (`RecordAction`); the coordinator classifies every member and the target at one instant under one hold of its session and registry locks (`AcquireHoldAction`, `LookupAction`, `ClassifyAction`); a commit then compares every resolved id's version again inside the registry's own transaction for the target, before the compare-and-swap leg (`RegistryCommitAction`). Anonymous writers commit, rewind, delete and register a path again; in memory they wait for the hold, and on SQLite they may land at any moment outside the registry's transaction, a superset of what the single-writer lock allows. Proves `NoStaleBasisAdmit`, `NoMissedBasisMove`, `NoMovedTargetCasLeg`, `HoldMeansNothingWritten` and the action property `OnlyTargetWritten`. **STANDALONE**, like WorkspaceVersion: the member compare reads a row's version and registration and nothing else, so no grant or MESI state enters it; the target's grant refusals are OCC's and Fencing's and enter as refusals that write nothing. A change to `ClassifyAction` or `RegistryCommitAction`, or to the code they stand for, re-runs recipes 20–25: they are the reachability proofs for the branches those actions take. Corresponds to `check_basis` / `commit_if_basis` / `_commit_on_held_basis` in `src/ccs/coordinator/service.py`, `classify_member` in `src/ccs/core/basis.py`, `commit_cas_if_basis` in both registries, and the `/basis/*` handlers in `src/ccs/adapters/claude_code/coordinator_server.py`.
+- **Owner lease and takeover for effect records (EffectRecord)** — a design model. The package keeps effect records (`effect_begin` / `effect_settle`), but it has no lease, no takeover and no token. A worker records an effect as `unknown` under a key and gets a lease (`BeginAction`), sends one write to a destination (`SendAction`), and settles the record (`SettleAction`). Once the lease has ended, another worker takes the key over (`TakeMarkAction`, `TakeCommitAction`, `TakePublishAction`); the takeover count is its token. It raises the destination's fence for that key (`RaiseAction`), looks up whether the write was applied (`LookupAction`), and settles; after `rejected` it goes on under the next key. Workers pause and come back at any point, the answers to a begin, a takeover and a settle are lost (`SettleLostAction`), and the store restarts and forgets every expiry (`RestartAction`, `GraceAction`). Proves that the effect is applied at most once over all its keys (`NoDoubleApply`), that a `rejected` key was not applied and never will be (`NoRejectedApply`), that a `confirmed` key was applied (`ConfirmedApplied`), that a worker that runs and renews keeps its key (`NoLiveOwnerTaken`), and that nobody else settles it (`NoSettleOverLive`). `NoLiveOwnerTaken` assumes that renewals reach the store in time while it serves; with `StoreMayStall = TRUE` it fails and the others hold. The lookup is assumed to show every write that the destination has applied; where it can miss one, the effect can be applied twice (recipe 53). The invariants do not cover three checks: a renewal by a replaced holder is refused, a settle of a settled record is refused, and a raise never lowers a destination's fence. A model without one of these checks still passes; one whose destination forgets a fence does not (recipe 46). `STANDALONE` like `BasisGate`: no grant, version or MESI state enters it.
 
 ## What is deliberately out of scope
 
 | Exclusion | Reason |
 |-----------|--------|
 | Transient states (ISG, IED, EIA, SIA, MWB, MSA) | Covered by `enforce_transient_timeouts`; do not interact with the crash-recovery sweep beyond the skip rule. Note the fence-coverage nuance: the implementation's `trigger="timeout"` transient eviction does **not** bump `owner_generation` — Fencing and Retention model only the sweep triggers (heartbeat / max_hold) and claim no eviction coverage beyond them |
-| Coordinator restart / epoch reset | In TLA+ the model state IS the durable truth, so "lost in-memory mirror" has no analog (`Fencing.tla` restart exclusion). Retention inherits this: restart-survival of retained rows is an implementation/test property (replay-resolver restart proof), not modelable here |
+| Coordinator restart / epoch reset | In TLA+ the model state IS the durable truth, so "lost in-memory mirror" has no analog (`Fencing.tla` restart exclusion). Retention inherits this: restart-survival of retained rows is an implementation/test property (replay-resolver restart proof), not modelable here. A coordinator epoch that a depose moves in the store is a different matter, and is modeled (`EpochFence.tla`). So is a restart that forgets only when each lease ends (`EffectRecord.tla`) |
 | Network partitions | Deferred until partition-safe reclamation scheme lands |
 | Agent-side caching / `ArtifactCache` | Data-plane concern; protocol model is control-plane only |
 | Token-savings / cost metrics | Observability, not correctness |
-| Strategy-specific behavior (lease TTL, access counts, broadcast) | Strategies compose atop the base protocol; invariants hold regardless of strategy |
+| Strategy-specific behavior (lease TTL, access counts, broadcast) | Strategies compose atop the base protocol; invariants hold regardless of strategy. The owner lease of an effect record is a separate protocol, and is modeled without durations (`EffectRecord.tla`) |
 | `delete` operation | Artifact deletion invalidates all holders but does not interact with the sweep. `Artifacts` is a CONSTANT throughout the chain — live-membership guards on every inherited action would be a disproportionate rewrite. Delete-drops-history (cascade) is owned by Python tests. The standalone `BasisGate.tla`, outside the chain, models a delete and a registration again, for the basis compare only |
 | `register_artifact` | No register action exists anywhere in the MESI chain (`BasisGate.tla`, standalone, has one for registration identity only); Retention's initial state retains version 1, covering the trivial case. Per-capture-point coverage is owned by the Python parity suite |
 | Retention policy changes across runs | `MaxRetained` (K) is a per-run CONSTANT; a re-opened store is equivalent to a fresh bounded store. Policy persistence/toggles are owned by Python tests |
@@ -57,6 +59,10 @@ formal/tla/
 ├── ZombieRevoke.tla        # amendment: EXTENDS Fencing, pins the REVOKE (NoZombieRevoke)
 ├── ZombieRevoke.cfg        # TLC config: 3 agents (local deep runs)
 ├── ZombieRevoke_CI.cfg     # TLC config: 2 agents, MaxTicks=3 (CI, ~80s)
+├── EpochFence.tla          # amendment: EXTENDS Fencing, adds the coordinator epoch, tokens and the compare at commit
+├── EpochFence.cfg          # TLC config: 2 agents, MaxTicks=3, MaxEpoch=3 (local deep runs)
+├── EpochFence_CI.cfg       # TLC config: 2 agents, MaxTicks=2, MaxEpoch=2 (CI, ~25s)
+├── EpochFence_TwoArtifacts_CI.cfg # TLC config: 1 agent, 2 artifacts, MaxTicks=1 (CI, ~3s; one token per artifact)
 ├── EffectGate.tla          # amendment: EXTENDS Fencing, adds the effect-ordering gate machine
 ├── EffectGate.cfg          # TLC config: 3 agents (local deep runs)
 ├── EffectGate_CI.cfg       # TLC config: 2 agents, MaxTicks=3, HeartbeatTimeout=1 (CI; see budget notes)
@@ -75,6 +81,9 @@ formal/tla/
 ├── BasisGate.tla           # STANDALONE: the basis check and the commit under a basis (two compares; memory and SQLite arms)
 ├── BasisGate.cfg           # TLC config: 2 paths, MaxVersion=4, MaxReregistrations=2 (local deep runs)
 ├── BasisGate_CI.cfg        # TLC config: 2 paths, MaxVersion=3, MaxReregistrations=1 (CI, ~10s)
+├── EffectRecord.tla        # STANDALONE, a design model: owner lease, takeover and fence token for effect records
+├── EffectRecord.cfg        # TLC config: 3 workers, 3 keys, 3 takeovers per key (local deep runs)
+├── EffectRecord_CI.cfg     # TLC config: 3 workers, 3 keys, 2 takeovers per key (CI, ~1min)
 ├── lib/
 │   └── tla2tools.jar       # committed TLC binary (see version below)
 └── README.md               # this file
@@ -87,9 +96,9 @@ formal/tla/
 make tla-check
 
 # One of the three bins CI runs as parallel jobs (together they are tla-check)
-make tla-check-1   # EffectGate
+make tla-check-1   # EffectGate, EpochFence
 make tla-check-2   # Retention, Snapshot, OCC
-make tla-check-3   # Fencing, ZombieRevoke, MESI_Standalone, CrashRecovery, WorkspaceVersion, BasisGate
+make tla-check-3   # Fencing, ZombieRevoke, MESI_Standalone, CrashRecovery, WorkspaceVersion, BasisGate, EffectRecord
 
 # Individual models
 java -XX:+UseParallelGC -cp formal/tla/lib/tla2tools.jar tlc2.TLC \
@@ -108,6 +117,12 @@ java -XX:+UseParallelGC -cp formal/tla/lib/tla2tools.jar tlc2.TLC \
   -config formal/tla/ZombieRevoke_CI.cfg formal/tla/ZombieRevoke.tla -workers auto
 
 java -XX:+UseParallelGC -cp formal/tla/lib/tla2tools.jar tlc2.TLC \
+  -config formal/tla/EpochFence_CI.cfg formal/tla/EpochFence.tla -workers auto
+
+java -XX:+UseParallelGC -cp formal/tla/lib/tla2tools.jar tlc2.TLC \
+  -config formal/tla/EpochFence_TwoArtifacts_CI.cfg formal/tla/EpochFence.tla -workers auto
+
+java -XX:+UseParallelGC -cp formal/tla/lib/tla2tools.jar tlc2.TLC \
   -config formal/tla/Retention_CI.cfg formal/tla/Retention.tla -workers auto
 
 java -XX:+UseParallelGC -cp formal/tla/lib/tla2tools.jar tlc2.TLC \
@@ -118,6 +133,9 @@ java -XX:+UseParallelGC -cp formal/tla/lib/tla2tools.jar tlc2.TLC \
 
 java -XX:+UseParallelGC -cp formal/tla/lib/tla2tools.jar tlc2.TLC \
   -config formal/tla/BasisGate_CI.cfg formal/tla/BasisGate.tla -workers auto
+
+java -XX:+UseParallelGC -cp formal/tla/lib/tla2tools.jar tlc2.TLC \
+  -config formal/tla/EffectRecord_CI.cfg formal/tla/EffectRecord.tla -workers auto
 ```
 
 Requires Java 17+. CI uses Temurin via `actions/setup-java`.
@@ -126,19 +144,22 @@ Requires Java 17+. CI uses Temurin via `actions/setup-java`.
 
 | ID | TLA+ Name | Checked In | Description |
 |----|-----------|-----------|-------------|
-| I1 | `SingleWriter` | All seven | At most one agent holds M∪E per artifact |
-| I2 | `MonotonicVersion` | All seven | Artifact version never decreases (≥ 1) |
-| — | `TypeOK` / `CRTypeOK` / `OCCTypeOK` / `FencingTypeOK` / `EffectGateTypeOK` / `RetentionTypeOK` / `SnapshotTypeOK` | All seven | State variables have correct types and bounds (Retention pins the history domain ⊆ `1..MaxVersion`, row count ≤ `MaxRetained`, and the marker-is-the-version abstraction; Snapshot relaxes the row-count bound to `MaxRetained + |Sessions|` for the exemptions seam and types the session vars) |
-| I3 | `SweepExclusivity` | CrashRecovery, OCC, Fencing, Retention, Snapshot | No (agent, artifact) reclaimed twice in one tick |
-| I4 | `TriggerExclusivity` | CrashRecovery, OCC, Fencing, Retention, Snapshot | Each reclamation has exactly one trigger |
-| I5 | `TickMonotonicity` | CrashRecovery, OCC, Fencing, Retention, Snapshot | `lastHeartbeat` never decreases |
-| I6 | `SlotPreservedThroughSHARED` | CrashRecovery, OCC, Fencing, Retention, Snapshot | Reclamation slot persists across I→S, cleared only on I→M∪E |
+| I1 | `SingleWriter` | All nine | At most one agent holds M∪E per artifact |
+| I2 | `MonotonicVersion` | All nine | Artifact version never decreases (≥ 1) |
+| — | `TypeOK` / `CRTypeOK` / `OCCTypeOK` / `FencingTypeOK` / `ZRTypeOK` / `EFTypeOK` / `EffectGateTypeOK` / `RetentionTypeOK` / `SnapshotTypeOK` | All nine | State variables have correct types and bounds (Retention pins the history domain ⊆ `1..MaxVersion`, row count ≤ `MaxRetained`, and the marker-is-the-version abstraction; EpochFence bounds every token by the current coordinator epoch; Snapshot relaxes the row-count bound to `MaxRetained + |Sessions|` for the exemptions seam and types the session vars) |
+| I3 | `SweepExclusivity` | CrashRecovery, OCC, Fencing, ZombieRevoke, EpochFence, Retention, Snapshot | No (agent, artifact) reclaimed twice in one tick |
+| I4 | `TriggerExclusivity` | CrashRecovery, OCC, Fencing, ZombieRevoke, EpochFence, Retention, Snapshot | Each reclamation has exactly one trigger |
+| I5 | `TickMonotonicity` | CrashRecovery, OCC, Fencing, ZombieRevoke, EpochFence, Retention, Snapshot | `lastHeartbeat` never decreases |
+| I6 | `SlotPreservedThroughSHARED` | CrashRecovery, OCC, Fencing, ZombieRevoke, EpochFence, Retention, Snapshot | Reclamation slot persists across I→S, cleared only on I→M∪E |
 | — | `NoLostUpdate` | OCC | No successful `commit_cas` ever landed on a stale observed version — the concurrent lost-update is prevented |
-| — | `ReadGenBounded` | Fencing, EffectGate, Retention, Snapshot | A captured read-generation never exceeds the artifact's current ownership epoch |
-| — | `NoStaleApply` | Fencing, EffectGate, Retention, Snapshot | No commit ever applied a write whose captured read-generation was superseded by a reclamation — the reclaim-zombie write is prevented. Re-checked in Retention to prove retention preserves the fence |
-| — | `NoZombieRevoke` | ZombieRevoke | No invalidation ever revoked a write claim it was not authority over — a signal minted at one epoch and applied to a claim established later. The dual of `NoStaleApply`: that one says a superseded claim cannot WRITE, this one says a superseded signal cannot REVOKE. Neither subsumes the other (recipe 16 gives it teeth) |
-| — | `NoSilentRevoke` | Fencing, ZombieRevoke, EffectGate, Retention, Snapshot | A write claim is never revoked without the ownership epoch moving — by the sweep OR by a voluntary release, the operations that end a claim at an unchanged version. A release ends the claim whether it leaves the holder INVALID (`FencingInvalidateAction`; a handoff's move of its giver is this action under another trigger) or keeps it a reader (`FencingReleaseToReaderAction`), so both bump. `NoStaleApply` structurally cannot see this failure (it is defined *relative* to the epoch that fails to move), which is why it is stated separately (recipes 17 and 19 give it teeth) |
-| — | `NoUnearnedCapture` | Fencing, ZombieRevoke, EffectGate, Retention, Snapshot (action property, cfg `PROPERTY`) | `[][∀ ag, art : readGeneration'[ag][art] ≠ readGeneration[ag][art] ⇒ ClaimEstablishedOrRefreshed(ag, art)]_fenceVars` — an agent's captured read-generation changes only in that agent's own claim-establishing step: its read from INVALID, its non-M∪E→M∪E acquire, or its own `ObserveGenAction`. Nothing a peer does — the fetch that downgrades it M∪E→S or re-lists it S→S, a heartbeat, a tick — may refresh it, which is what makes a `stale_read_generation` refusal sticky. A state invariant cannot see an unearned capture (the refreshed slot is extensionally identical to a legitimate `ObserveGenAction`'s result and `NoStaleApply` then stays green), so it is an action property, like `ReadAtVersionIsProtocolNoOp` (recipe 18 gives it teeth) |
+| — | `ReadGenBounded` | Fencing, ZombieRevoke, EpochFence, EffectGate, Retention, Snapshot | A captured read-generation never exceeds the artifact's current ownership epoch |
+| — | `NoStaleApply` | Fencing, ZombieRevoke, EpochFence, EffectGate, Retention, Snapshot | No commit ever applied a write whose captured read-generation was superseded by a reclamation — the reclaim-zombie write is prevented. Re-checked in Retention to prove retention preserves the fence |
+| — | `NoZombieRevoke` | ZombieRevoke | No invalidation ever revoked a write claim it was not authority over — a signal minted at one epoch and applied to a claim established later, or issued under a superseded coordinator epoch (this second case is a design rule the package does not have). The dual of `NoStaleApply`: that one says a superseded claim cannot WRITE, this one says a superseded signal cannot REVOKE. Neither subsumes the other (recipes 16 and 30 give it teeth) |
+| — | `NoStaleEpochApply` | EpochFence | No commit was ever applied on a token older than the coordinator epoch, on either path. No other property here sees this failure: a depose moves no version and no `ownerGeneration` (recipe 28 gives it teeth) |
+| — | `NoAbsentRoutedAdmit` | EpochFence | No commit over the routed path was ever applied without a token. It is needed beside `NoStaleEpochApply`: a deposed writer that leaves its token out has nothing stale to compare (recipe 29 gives it teeth) |
+| — | `NoUnearnedToken` | EpochFence (action property, cfg `PROPERTY`) | An agent's token on an artifact changes only in that agent's own read of it or its own non-M∪E→M∪E acquire, and such a step changes no other token. A depose, a heartbeat or a peer that refreshed it would let a commit through on a view from before the depose, with both invariants above still green, so it is an action property, like `NoUnearnedCapture` (recipe 31 gives it teeth) |
+| — | `NoSilentRevoke` | Fencing, ZombieRevoke, EpochFence, EffectGate, Retention, Snapshot | A write claim is never revoked without the ownership epoch moving — by the sweep OR by a voluntary release, the operations that end a claim at an unchanged version. A release ends the claim whether it leaves the holder INVALID (`FencingInvalidateAction`; a handoff's move of its giver is this action under another trigger) or keeps it a reader (`FencingReleaseToReaderAction`), so both bump. `NoStaleApply` structurally cannot see this failure (it is defined *relative* to the epoch that fails to move), which is why it is stated separately (recipes 17 and 19 give it teeth) |
+| — | `NoUnearnedCapture` | Fencing, ZombieRevoke, EpochFence, EffectGate, Retention, Snapshot (action property, cfg `PROPERTY`) | `[][∀ ag, art : readGeneration'[ag][art] ≠ readGeneration[ag][art] ⇒ ClaimEstablishedOrRefreshed(ag, art)]_fenceVars` — an agent's captured read-generation changes only in that agent's own claim-establishing step: its read from INVALID, its non-M∪E→M∪E acquire, or its own `ObserveGenAction`. Nothing a peer does — the fetch that downgrades it M∪E→S or re-lists it S→S, a heartbeat, a tick — may refresh it, which is what makes a `stale_read_generation` refusal sticky. A state invariant cannot see an unearned capture (the refreshed slot is extensionally identical to a legitimate `ObserveGenAction`'s result and `NoStaleApply` then stays green), so it is an action property, like `ReadAtVersionIsProtocolNoOp` (recipe 18 gives it teeth) |
 | — | `NoStaleAdmit` | EffectGate | The effect gate never ADMITS an escaping effect whose captured `(version, ownerGeneration)` pair had moved as of the re-validate read — the reclaim-zombie *effect* (generation moved, version unchanged) is held. Scoped to the re-validate point; the admit→fire residual window is deliberately unguarded and model-visible (recipe 15 gives it teeth) |
 | — | `PairMovedScoped` | EffectGate | Canonicalization sanity: the moved-since-capture flag is FALSE outside the decided window, so the abstraction adds no spurious state |
 | — | `NoCollectedRead` | Retention, Snapshot | No versioned read ever observed a hole inside the promised K-window strictly below the current version — the GC never collects what the bounded-retention contract promises (current version included, by construction) |
@@ -156,8 +177,16 @@ Requires Java 17+. CI uses Temurin via `actions/setup-java`.
 | — | `NoMovedTargetCasLeg` | BasisGate | The target's compare-and-swap leg never runs on a target that moved or was removed since the classification; a move the registry's compare sees is a basis move, never a `version_mismatch` refusal (recipes 20–22 reach it). The compare-and-swap preconditions run before that transaction, so on the SQLite arm a target removed before them fails them with a missing-row error and writes nothing; the model covers that as a target refusal |
 | — | `HoldMeansNothingWritten` | BasisGate | No answer that says nothing was written (`rederive`, a target refusal, the nothing-ran `version_unconfirmed`) is sent for a commit that wrote its target (recipe 26) |
 | — | `OnlyTargetWritten` | BasisGate (action property, cfg `PROPERTY`) | `[][CallerStep ⇒ …]_bgVars` — a step of the call changes no row but the target's, and the target only by its one win, from the recorded version to the next. A state invariant cannot see it (recipe 27) |
+| — | `ERTypeOK` | EffectRecord | State types and bounds (recipe 51) |
+| — | `NoDoubleApply` | EffectRecord | The effect is applied at most once, whatever key it went under. Rests on the destination's fence, on a lookup after the raise that shows every applied write, on not sending after asking to settle, and on every worker using the same next key (recipes 37–47, 50, 52 and 53) |
+| — | `NoRejectedApply` | EffectRecord | A key settled `rejected` was not applied and never will be, also when the first worker's write arrives late (recipes 37–47, 52 and 53) |
+| — | `ConfirmedApplied` | EffectRecord | A key settled `confirmed` was applied (recipe 54) |
+| — | `NoLiveOwnerTaken` | EffectRecord | No takeover hits a worker that runs and renews. Assumes that its renewals reach the store in time while the store serves (recipes 33–36) |
+| — | `NoSettleOverLive` | EffectRecord | Nobody settles the key of another worker that runs and renews (recipes 47 and 48) |
+| — | `UnknownHasLease` | EffectRecord | No key is `unknown` without the lease fields a takeover needs (recipe 32) |
+| — | `NextKeyAfterReject` | EffectRecord | The keys of an effect are used in order, each only after the one before it was settled `rejected` (recipes 49 and 50) |
 
-"All seven" above = the MESI-chain specs (`MESI_Standalone` … `Snapshot`, plus `EffectGate` off the Fencing branch); `WorkspaceVersion` is a **standalone** module (see its base-choice header) with its own type/monotonicity analogs, listed separately. `BasisGate` is standalone too, and its rows are listed separately.
+"All nine" above = the MESI-chain specs (`MESI_Standalone` … `Snapshot`, plus `ZombieRevoke`, `EpochFence` and `EffectGate` off the Fencing branch); `WorkspaceVersion` is a **standalone** module (see its base-choice header) with its own type/monotonicity analogs, listed separately. `BasisGate` and `EffectRecord` are standalone too, and their rows are listed separately.
 
 I7 (FlagOffByteIdentity) is a code-level property and is not modelable in TLA+.
 
@@ -181,11 +210,15 @@ I7 (FlagOffByteIdentity) is a code-level property and is not modelable in TLA+.
 | `ObserveGenAction` | a non-INVALID holder's genuine re-read — the `read_generation` capture in `set_agent_state` on the requester's own `"fetch"` transition, behind the registries' INVALID guard (an INVALID agent's read is the fetch grant itself, modeled by `FetchAction`). The E∪M-acquire capture arm is `FencingWriteAction` |
 | `NoUnearnedCapture` | the sticky-refusal regressions in `tests/test_fetch_peer_leg_fence.py` (a peer's fetch — downgrade or SHARED→SHARED — never re-arms a refused reclaim-zombie on either registry; the requester's own re-read still captures) and the service-driven conformance-kit scenario a re-capturing backend fails |
 | `FencingSweepAction` | the `owner_generation` bump on reclaim triggers in `set_agent_state` |
-| `FencingCommitAction` | the generation guard in `commit_cas` + `set_artifact_and_content(fence_agent_id=…)` |
+| `FencingCommitAction` | the generation guard in `commit_cas` + `set_artifact_and_content(fence_agent_id=…)`; on Postgres a commit under a write grant is the one call `commit_held`, which applies the same guard |
 | `FencingInvalidateAction` | `service.invalidate` — the NoZombieRevoke pin (`_revoke_is_superseded`) plus the `owner_generation` bump the shared `EPOCH_BUMP_TRIGGERS` predicate now covers. Also the transfer verb's move of its giver to INVALID under the `handoff` trigger (`HANDOFF_TRIGGER`, in `EPOCH_BUMP_TRIGGERS` and not in `RECLAIM_TRIGGERS`): the action keys its bump on the M∪E→I transition, never on a trigger, so a handoff from EXCLUSIVE or MODIFIED is this action's bumping case and a handoff from SHARED is its S→I case, which leaves the generation alone. No new action models the handoff; the giver's fence while its record is live is a service-level refusal outside this model |
 | `FencingReleaseToReaderAction` | `release_to_reader`'s M∪E→SHARED move under the `"invalidate"` trigger: `set_agent_state` bumps `owner_generation` on leaving M∪E for any trigger in `EPOCH_BUMP_TRIGGERS`, whatever the target state, and captures no `read_generation`. Pinned by `tests/test_self_release_reader.py` (a write claim captured before the release cannot commit after it) |
 | `observedCurrent` | `agent_states.last_observed_version` (SB-10 R6/R7), abstracted to one bit per pair — see the spec header for why |
 | `NoStaleApply` | dual-registry parity + regression suite (`tests/test_fencing.py`) |
+| `coordinatorEpoch` and `DeposeAction` | the Postgres store's `advance_epoch` (`src/ccs/coordinator/postgres/_ddl_epoch.py`), which raises the tenant's number, records it and changes nothing else. The model's epoch rises by one, the store's by one or more. SQLite and memory keep a random label that nothing advances |
+| `tokenEpoch` | the number a `CoherentVolume` over https keeps with a read and sends as `epoch_token` (`src/ccs/adapters/_epoch_tokens.py`). The model lets every acquire capture it; the volume uses an acquire's only for a file it keeps no number for (never read or committed by it, or whose last read found no file, or was denied and gave bytes not known to be the recorded content), and the kept one otherwise |
+| the token compare in `EFCommitAction` | the epoch check in the Postgres store's four commit functions (`_epoch_check` in `src/ccs/coordinator/postgres/_vocab.py`), after a shared lock that `advance_epoch` takes alone. The service hands it the token as an `EpochClaim`, whose `required` is the model's `routed`: a coordinator on a non-loopback address sets it. `tests/conformance/test_pg_epoch_compare.py` forces both orders of a commit and an advance. A batch is judged against one read of the number |
+| `issuedNow` in `ZRInvalidateAction` | no code: a design rule. `_revoke_is_superseded` compares versions only |
 | `NoZombieRevoke` / `NoSilentRevoke` | `tests/test_zombie_revoke.py` (both defects, plus the guards that keep the pin from over-reaching) |
 | `EffectDecideAction` | `gate()`'s decision read — `CoherentVolume.read_with_version_generation()` → registry `get_artifact_and_generation()` (one pair-atomic snapshot on both registry arms) |
 | `EffectAdmitAction` / `EffectHoldAction` | `gate()`'s effect-boundary re-read + pair comparison; the HOLD is the raised `StaleView` carrying the version and generation drift |
@@ -217,6 +250,8 @@ I7 (FlagOffByteIdentity) is a code-level property and is not modelable in TLA+.
 | `HoldMeansNothingWritten` | `tests/test_basis_gate_http.py`: a commit abandoned before or inside its hold answers outcome-unknown |
 | `OnlyTargetWritten` | `test_a_win_moves_only_the_target_and_invalidates_peers_only_on_it` in `tests/test_basis_gate_service.py` |
 
+`EffectRecord` has no row above: the package has no lease, takeover or token to map it to.
+
 The model abstracts away transient states — the implementation's
 `enforce_transient_timeouts` and transient-skip rule in the sweep are not modeled.
 All M∪E holders are sweep-eligible in the model, which is an over-approximation
@@ -232,7 +267,7 @@ non-decreasing) holds regardless of the bound.
 
 ## CI time budget
 
-Target: **5 minutes** total across the specs run in CI (the original five measured 4min 32s sequential on the reference machine; Snapshot adds ~18s reference-equivalent on a tight 1-agent × 2-artifact config — see the Snapshot note below; WorkspaceVersion adds ~5s — its standalone base keeps the whole model two orders of magnitude below the chain specs, which is the point of the base choice; BasisGate adds ~10s — standalone like WorkspaceVersion, with a CI model of about 0.2M states). The budget stays snug; treat further spec additions as needing their own budget review. `AtomicPublish.tla` is deliberately **held out of this budget** — its write-set state space does not converge inside the 5-minute target on the reference machine, so `make tla-check` does not run it (convergence tuning is a tracked follow-up).
+Target: **5 minutes** total across the specs run in CI (the original five measured 4min 32s sequential on the reference machine; Snapshot adds ~18s reference-equivalent on a tight 1-agent × 2-artifact config — see the Snapshot note below; WorkspaceVersion adds ~5s — its standalone base keeps the whole model two orders of magnitude below the chain specs, which is the point of the base choice; BasisGate adds ~10s — standalone like WorkspaceVersion, with a CI model of about 0.2M states; EpochFence adds ~30s over its two configs; EffectRecord adds ~1min with three workers and three keys). The budget stays snug; treat further spec additions as needing their own budget review. `AtomicPublish.tla` is deliberately **held out of this budget** — its write-set state space does not converge inside the 5-minute target on the reference machine, so `make tla-check` does not run it (convergence tuning is a tracked follow-up).
 
 | Model | Config | Agents | Artifacts | MaxTicks | Distinct States | Wall Time |
 |-------|--------|--------|-----------|----------|----------------|-----------|
@@ -245,6 +280,9 @@ Target: **5 minutes** total across the specs run in CI (the original five measur
 | Fencing (local) | `Fencing.cfg` | 3 | 1 | 6 | — | minutes |
 | ZombieRevoke (CI) | `ZombieRevoke_CI.cfg` | 2 | 1 | 3 | 3,853,998 | ~81s |
 | ZombieRevoke (local) | `ZombieRevoke.cfg` | 3 | 1 | 6 | — | minutes |
+| EpochFence (CI) | `EpochFence_CI.cfg` | 2 | 1 | 2 | 1,090,156 | ~25s |
+| EpochFence (CI, two artifacts) | `EpochFence_TwoArtifacts_CI.cfg` | 1 | 2 | 1 | 89,716 | ~3s |
+| EpochFence (local) | `EpochFence.cfg` | 2 | 1 | 3 | 13,953,140 | ~6min |
 | EffectGate (CI) | `EffectGate_CI.cfg` | 2 | 1 | 3 | 10,036,000 | ~221s |
 | EffectGate (local) | `EffectGate.cfg` | 3 | 1 | 6 | — | overnight |
 | Retention (CI) | `Retention_CI.cfg` | 2 | 1 | 4 | 5,723,640 | ~161s |
@@ -255,9 +293,14 @@ Target: **5 minutes** total across the specs run in CI (the original five measur
 | WorkspaceVersion (local) | `WorkspaceVersion.cfg` | — | 2 members | MaxVersion=4 | 204,216 | ~6s |
 | BasisGate (CI) | `BasisGate_CI.cfg` | — | 2 paths | MaxVersion=3 | 222,332 | ~10s |
 | BasisGate (local) | `BasisGate.cfg` | — | 2 paths | MaxVersion=4 | 3,643,896 | ~51s |
+| EffectRecord (CI) | `EffectRecord_CI.cfg` | 3 workers | 3 keys | MaxTakeovers=2 | 2,517,739 | ~62s |
+| EffectRecord (local) | `EffectRecord.cfg` | 3 workers | 3 keys | MaxTakeovers=3 | 8,889,192 | ~10min |
 
 BasisGate's two rows were measured 2026-12-06 on an 8-core Intel Mac under load;
-re-measure them on the reference machine.
+re-measure them on the reference machine. EpochFence's three were measured 2026-12-30
+on a 4-core Intel Mac under load, with 6 TLC workers; ZombieRevoke took 96s and 119s
+beside them, not the ~81s of its row. EffectRecord's two were measured 2026-12-31 on
+a 4-core Intel Mac under load, the CI row with 8 TLC workers and the local row with 3.
 
 Fencing, ZombieRevoke, EffectGate, Retention and Snapshot were remeasured 2026-08-31
 (8 cores). Two changes compound here: the epoch bump on a voluntary release makes a new
@@ -305,6 +348,25 @@ so the slowest stays near the others; `make tla-check` stays the local, sequenti
 to run everything. `BasisGate` joined `tla-check-3` on 2026-12-06: by the table's
 times that bin goes from about 219s to about 229s, level with `tla-check-2` (about
 230s) and a little above `tla-check-1` (about 221s).
+
+`EpochFence` joined `tla-check-1` on 2026-12-30. That bin was the shortest one in two of
+the three CI runs before it (171s and 181s, against 186s to 283s for the other two bins;
+on a slow runner it took 309s), and the new spec takes between a quarter and a third
+of ZombieRevoke's time. Its main CI config keeps the horizon short (`MaxTicks=2`,
+`MaxEpoch=2`) and drops no property. The hazards stay reachable there: recipes 28, 29
+and 31 fail in at most five states, and so does recipe 4's mutation made in
+`EFCommitAction` (`NoStaleApply`, 251 distinct states). One hazard is not: with one
+artifact, a token kept per artifact and one token per agent are the same thing.
+`EpochFence_TwoArtifacts_CI.cfg` (1 agent, 2 artifacts) tells them apart in a few seconds.
+
+`EffectRecord` joined `tla-check-3` on 2026-12-31. In the four CI runs on `dev` before it that bin took
+201s to 351s, against 283s to 385s for `tla-check-1` and 215s to 372s for `tla-check-2`. The
+CI config has three keys because recipe 50 needs them, and three workers so that a taker
+can be replaced by a worker that is not the first one.
+
+On 2026-12-30 ZombieRevoke gained the choice of the coordinator epoch a signal was issued
+under. Its distinct-state count stays 3,853,998, since the choice is made when the signal
+lands and kept in no variable.
 
 Retention's distinct-state count **equals** Fencing's by design: the retained history is a
 deterministic function of the version window (content abstracted as the version number)
@@ -485,14 +547,16 @@ and confirm TLC finds a counterexample:
     distinct states.)
 
 16. **NoZombieRevoke mutation (apply a superseded signal)**: In
-    `ZombieRevoke.tla`, replace the `\/ ~observedCurrent[ag][art]` disjunct of
-    `ZRInvalidateAction`'s pin with `\/ TRUE` (so a peer-issued invalidation can
+    `ZombieRevoke.tla`, replace the `~observedCurrent[ag][art]` conjunct of
+    `ZRInvalidateAction`'s pin with `TRUE` (so a peer-issued invalidation can
     land on a target that has already observed a version at least as new as the
     one it announces). Run TLC on `ZombieRevoke_CI.cfg`. TLC should fail with a
     `NoZombieRevoke` violation, showing a trace where a signal minted at one
     epoch revokes a claim established later — the shipped defect this amendment
     closes. (Verified 2026-08-30; re-verified 2026-09-03 on the
-    `ObserveGenAction`-guarded spec: <1s, 54 distinct states.)
+    `ObserveGenAction`-guarded spec: <1s, 54 distinct states; re-verified
+    2026-12-30 with `-workers 1`, after the pin gained its coordinator-epoch
+    half: <1s, 13 distinct states.)
 
 17. **NoSilentRevoke mutation (revoke without moving the epoch)**: In
     `Fencing.tla`, replace `FencingInvalidateAction`'s `ownerGeneration' = …`
@@ -688,16 +752,136 @@ and confirm TLC finds a counterexample:
     registries. (Verified 2026-12-06: violation found in ~5s, 25,118 distinct
     states.)
 
+28. **NoStaleEpochApply mutation (drop the token compare)**: In
+    `EpochFence.tla`, remove the `/\ token = coordinatorEpoch` conjunct (marked
+    `MUTANT EF-1`) from `EFCommitAction`. Run TLC on `EpochFence_CI.cfg` with
+    `-workers 1`. TLC should fail with a `NoStaleEpochApply` violation on a
+    four-state trace: an agent acquires, the coordinator is deposed, and the
+    agent's commit is applied on the old token. With `NoStaleEpochApply` removed
+    from the config the same mutant runs to completion with no error (1,678,594
+    distinct states): a depose moves no version and no `ownerGeneration`, so no
+    other property sees the write. (Verified 2026-12-30: violation found in ~1s,
+    259 distinct states.)
+
+29. **NoAbsentRoutedAdmit mutation (admit a missing token everywhere)**: In
+    `EpochFence.tla`, remove the `/\ ~routed` conjunct (marked `MUTANT EF-2`)
+    from `EFCommitAction`. Run TLC on `EpochFence_CI.cfg` with `-workers 1`. TLC
+    should fail with a `NoAbsentRoutedAdmit` violation on a two-state trace: a
+    commit without a token is applied over the routed path. (Verified
+    2026-12-30: violation found in <1s, 10 distinct states.)
+
+30. **NoZombieRevoke mutation (apply a signal from a superseded coordinator
+    epoch)**: In `ZombieRevoke.tla`, remove the
+    `/\ (issuedNow \/ mesiState[art][ag] \notin MorE)` conjunct from
+    `ZRInvalidateAction`'s pin. Run TLC on `ZombieRevoke_CI.cfg` with
+    `-workers 1`. TLC should fail with a `NoZombieRevoke` violation on a
+    six-state trace: two agents read, a commit moves the version, one of them
+    acquires from SHARED while still behind, and a signal issued under a
+    superseded epoch ends that claim. The trace uses a behaviour wider than the
+    registries': the model does not count a write acquire from SHARED as an
+    observation, while a registry records the current version on every write
+    acquire, so there the version half of the pin already drops this signal.
+    With the acquire counted as an observation in `ObservedCurrentNext`, the same
+    mutant runs to completion with no error (3,542,278 distinct states). The
+    epoch half is for what this model does not have: a store whose versions went
+    backwards, or a claim with no recorded observation. (Verified 2026-12-30:
+    violation found in ~1s, 1,092 distinct states.)
+
+31. **NoUnearnedToken mutation (a depose refreshes the tokens)**: In
+    `EpochFence.tla`, replace `DeposeAction`'s last conjunct (marked `MUTANT
+    EF-3`) with `/\ tokenEpoch' = [ag \in Agents |-> [art \in Artifacts |-> IF
+    tokenEpoch[ag][art] = None THEN None ELSE coordinatorEpoch + 1]]` and
+    `/\ UNCHANGED <<fenceVars, epochFlags>>`. Run TLC on `EpochFence_CI.cfg` with
+    `-workers 1`. TLC should fail with an `Action property NoUnearnedToken is
+    violated` error on a three-state trace: an agent acquires, and the depose
+    moves its token along. With `NoUnearnedToken` removed from the config the
+    same mutant runs to completion with no error (583,536 distinct states): a
+    refreshed token equals one that a read captured, so the compare passes and
+    both invariants stay green. Three more breakages fail the property the same
+    way: a heartbeat that refreshes its agent's token (four-state trace, 257
+    distinct states; 1,148,116 with the property removed), a read that also
+    refreshes a peer's token (five-state trace, 969 distinct states), and, on
+    `EpochFence_TwoArtifacts_CI.cfg`, a read that refreshes the agent's tokens on
+    every artifact (five-state trace, 401 distinct states; 85,900 with the
+    property removed). `EpochFence_CI.cfg` cannot see that last one. (Verified
+    2026-12-30: violation found in ~1s, 51 distinct states.)
+
+Recipes 32–54 edit `EffectRecord.tla`, each on the line or lines that carry its
+`MUTANT ER-n` marker, and run on `EffectRecord_CI.cfg` with `-workers 1`. "Reported"
+is the first violation TLC prints with every invariant on. "Only `NoDoubleApply`" is the
+same run with every other invariant but `ERTypeOK` removed from the config: where it says
+"fails", the effect is applied twice, on a longer trace that the invariant under
+"Reported" hides. Both columns give the states in the trace and the distinct states
+searched. (Verified 2026-12-31.)
+
+| # | Marker | Mutation | Reported | Only `NoDoubleApply` |
+|---|--------|----------|----------|----------------------|
+| 32 | ER-1 | **The lease fields are not in the begin's commit**: `leased' = leased` | `UnknownHasLease` (2; 2) | — |
+| 33 | ER-2 | **A missing expiry counts as expired**: `lease[k] \in {"expired", "absent"}` | `NoLiveOwnerTaken` (6; 306) | — |
+| 34 | ER-3 | **A takeover gives no lease**: `lease' = lease` in `TakePublishAction`'s first branch | `NoLiveOwnerTaken` (8; 1,120) | — |
+| 35 | ER-4 | **A renewal is accepted while a takeover of the key is under way**: replace the conjunct with `TRUE` | `NoLiveOwnerTaken` (8; 652) | — |
+| 36 | ER-5 | **The full lease after a restart starts before the store serves**: replace `serving` in `GraceAction` with `TRUE` | `NoLiveOwnerTaken` (8; 1,274) | — |
+| 37 | ER-6 | **No fence**: `ApplyAction` always writes `"applied"` | `NoRejectedApply` (13; 8,454) | fails (17; 32,491) |
+| 38 | ER-7 | **A write without a token always passes**: `Passes(k) == sentToken[k] = None \/ sentToken[k] >= fence[k]` | `NoRejectedApply` (13; 8,463) | fails (17; 32,572) |
+| 39 | ER-8 | **The token is checked when the write is accepted, not when it is applied**: `AcceptAction` writes `IF Passes(k) THEN "accepted" ELSE "refused"`, and `ApplyAction` always writes `"applied"` | `NoRejectedApply` (13; 8,554) | fails (17; 34,331) |
+| 40 | ER-9 | **The fence is raised to the old token**: `fence' = [fence EXCEPT ![k] = token[w] - 1]` | `NoRejectedApply` (13; 8,454) | fails (17; 32,535) |
+| 41 | ER-10 | **The destination ignores a raise for a key it has not seen**: `fence' = [fence EXCEPT ![k] = IF write[k] \in {"none", "sent"} THEN @ ELSE token[w]]` | `NoRejectedApply` (13; 8,581) | fails (17; 35,128) |
+| 42 | ER-11 | **The lookup may run before the raise**: `pc[w] \in {"taker", "raised"}` in `LookupAction` | `NoRejectedApply` (13; 8,901) | fails (17; 37,186) |
+| 43 | ER-12 | **The lookup asks about the next key**: `LET k == (key[w] % MaxKey) + 1 IN` in `LookupAction` | `NoRejectedApply` (13; 8,486) | fails (17; 33,331) |
+| 44 | ER-13 | **The first worker looks up after it sent, instead of waiting for the answer**: `pc[w] \in {"sent", "raised"}` in `LookupAction` | `NoRejectedApply` (7; 445) | fails (11; 6,908) |
+| 45 | ER-14 | **The token is read again at the send**: `\E t \in {count[k]} :` | `NoRejectedApply` (14; 9,275) | fails (18; 35,167) |
+| 46 | ER-15 | **The destination forgets a fence**: add `\/ (fence' = [fence EXCEPT ![k] = 0] /\ UNCHANGED <<storeVars, workerVars, write, sentToken, flags>>)` to the last line of `ERNext` | `NoRejectedApply` (14; 13,162) | fails (18; 59,040) |
+| 47 | ER-16 | **A worker that took nothing over may settle**: in `MaySettle`, `(Holds(w, k) \/ (pc[w] = "peeked" /\ lease[k] = "live"))`, then the same with `"expired"` | `NoSettleOverLive` (4; 44), then `NoRejectedApply` (9; 1,395) | fails (11; 11,171), then (13; 13,168) |
+| 48 | ER-17 | **A worker whose key was taken over may still settle**: `(pc[w] \in Holding /\ key[w] = k)` for `Holds(w, k)` in `MaySettle` | `NoSettleOverLive` (9; 1,208) | holds (complete run, 11,266,620) |
+| 49 | ER-18 | **A worker goes on after a refused settle**: `ELSE IF saw[w] = "missing" THEN GoOn(w) ELSE Stop(w)` | `NextKeyAfterReject` (16; 28,902) | holds (complete run, 3,615,344) |
+| 50 | ER-19 | **Each worker invents its next key**: `NextKey(w) == \E j \in Keys : j > key[w] /\ key' = [key EXCEPT ![w] = j]` | `NextKeyAfterReject` (4; 37) | fails (12; 22,143) |
+| 51 | ER-20 | **A takeover past the bound**: replace the conjunct with `TRUE` | `ERTypeOK` (13; 11,104) | — |
+| 52 | ER-21 | **A worker sends after a settle that got no answer**: `pc[w] \in {"owner", "asked"}` in `SendAction` | `NoRejectedApply` (6; 260) | fails (11; 8,216) |
+| 53 | ER-22 | **The lookup may miss a write that was applied**: `\E x \in (IF write[k] = "applied" THEN {"applied", "missing"} ELSE {"missing"}) :` in `LookupAction` | `NoRejectedApply` (13; 8,495) | fails (17; 33,627) |
+| 54 | ER-23 | **The lookup counts an accepted write as applied**: `IF write[k] \in {"accepted", "applied"} THEN "applied" ELSE "missing"` in `LookupAction` | `ConfirmedApplied` (12; 5,689) | — |
+
+What the runs say beyond one row each:
+
+- **Recipes 48 and 49 do not make the effect apply twice, also not together** (complete
+  run, 14,016,400 distinct states). They break the record and the order of the keys, and
+  nothing else would show it. With recipe 50 added to both, the effect is applied twice
+  (12-state trace, 23,025 distinct states), as with recipe 50 alone.
+- **Recipe 50 needs three keys.** With `MaxKey = 2` the next key is the only one left, and
+  the run completes with no error (298,000 distinct states, as many as the correct spec
+  has there).
+- **Recipe 52 needs no takeover, pause or restart.** The first worker asks for `rejected`
+  before it has sent anything, the store commits it, and the answer is lost. The fence is
+  still 0, so the write it then sends passes.
+- **Recipe 53 is a destination, not a coding error.** The fence works in that trace: the
+  write was applied before the raise, and the lookup did not show it.
+- **In recipe 54 the taker's own fence refuses the write that it has just confirmed**, if
+  the run goes on past the reported state.
+- **Recipes 32 and 33 together** also break `NoLiveOwnerTaken`, on recipe 33's trace.
+- **The renewal assumption.** With `StoreMayStall = TRUE` and no edit, TLC reports
+  `NoLiveOwnerTaken` on a 5-state trace (144 distinct states): a begin, a lease that
+  ends under a running worker, a takeover. With that invariant removed the run completes
+  with no error (8,102,891 distinct states).
+- **Something happens.** Three predicates at the end of the module are false on purpose.
+  `NeverOwnerConfirms` as an added invariant fails on a 7-state trace (358 distinct
+  states): the first worker sends and settles `confirmed`. `NeverNextKeyApplied` fails on
+  a 17-state trace (32,662): the first worker sends and falls silent, its key is taken over
+  and rejected, its late write is refused, and the effect is applied under the next key.
+  `NeverTakenAgainAfterLostAnswer` as a `PROPERTY` fails on a 9-state trace (1,977): a
+  takeover's answer is lost, and the key is taken over again.
+
 These mutations are run manually during development to validate TLC's
 bug-detection capability. The mutated files are not committed. Recipes 5–10
 run TLC directly on their amendment's CI config (`Retention_CI.cfg` /
 `Snapshot_CI.cfg`); recipe 11 runs on `AtomicPublish.cfg`; recipes 12–14 run
-on `WorkspaceVersion_CI.cfg`; recipe 15 runs on `EffectGate_CI.cfg`; recipe 16
-runs on `ZombieRevoke_CI.cfg`; recipes 4, 17, 18 and 19 run on `Fencing_CI.cfg`;
+on `WorkspaceVersion_CI.cfg`; recipe 15 runs on `EffectGate_CI.cfg`; recipes
+16 and 30 run on `ZombieRevoke_CI.cfg`; recipes 4, 17, 18 and 19 run on
+`Fencing_CI.cfg`; recipes 28, 29 and 31 run on `EpochFence_CI.cfg`
+(one variant of 31 on `EpochFence_TwoArtifacts_CI.cfg`);
+recipes 32–54 run on `EffectRecord_CI.cfg` with `-workers 1`;
 recipes 20–27 run on `BasisGate_CI.cfg` with `-workers 1`, since with more
 workers TLC may report another violated property first (recipe 20 names one),
-and a `BasisGate.tla` mutant reaches no other spec, since the module is
-standalone.
+and a `BasisGate.tla` or `EffectRecord.tla` mutant reaches no other spec, since
+both modules are standalone.
 Mutating one amendment cannot affect the specs upstream of it, so the full
 `make tla-check` adds nothing (a `Fencing.tla` mutant does propagate to every
 downstream config, which is why `NoUnearnedCapture` is listed in each of them).

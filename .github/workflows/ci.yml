@@ -387,7 +387,7 @@ jobs:
         run: python tools/benchmark_drift_check.py
 
   # TLA+ runs as three bins in parallel (Makefile tla-check-1..3, which
-  # together are `make tla-check`'s ten specs with the same configs). Only a
+  # together are `make tla-check`'s twelve specs with the same configs). Only a
   # pull request that leaves every TLA+ input alone skips them: the condition
   # needs both the pull_request event and the plan's exact `false`, so an
   # empty or missing output runs them (tools/ci_plan.py).
@@ -573,8 +573,9 @@ jobs:
       # that folds names: the new fold suites, the hook client's link and
       # root tests, the CLI's root-spelling test, the volume's
       # other-spelling tests and its state-directory rule, whose link
-      # refusals macOS reports with another errno than Linux. Whole files,
-      # so no selection can go stale.
+      # refusals macOS reports with another errno than Linux. The last one
+      # loads a certificate through /dev/fd, where macOS shares the file's
+      # offset. Whole files, so no selection can go stale.
       - name: Run the folding tests on the runner's disk
         run: >-
           pytest -v -rs --tb=short
@@ -593,6 +594,7 @@ jobs:
           tests/adapters/test_coherent_volume_release.py
           tests/adapters/test_coherent_volume_state_rule.py
           tests/test_claude_code_workspace_files.py
+          tests/test_coordinator_server_tls.py
 
       # Runs after a folding failure too, so one run shows both.
       - name: Run protocol corpus
@@ -673,11 +675,20 @@ jobs:
           --junitxml=real-postgres/junit.xml
           tests/adapters/test_coherent_row.py
           tests/conformance/test_cross_process_coordinator.py
+          tests/conformance/test_pg_epoch.py
+          tests/conformance/test_pg_epoch_compare.py
+          tests/conformance/test_pg_fan_in.py
+          tests/conformance/test_pg_generation_bump_race.py
+          tests/conformance/test_pg_lost_commit.py
+          tests/conformance/test_pg_three_leg_negative_controls.py
+          tests/conformance/test_pg_tier1.py
           tests/conformance/test_tier_honesty.py
+          tests/coordinator/test_postgres_liveness.py
           tests/coordinator/test_postgres_provisioning.py
           tests/coordinator/test_postgres_registry.py
           tests/coordinator/test_registry_parity.py
           tests/test_registry_selection.py
+          tests/two_host/test_one_machine.py
 
       # Runs after a pytest failure too, so the log names every test that
       # did not do what the guard requires.

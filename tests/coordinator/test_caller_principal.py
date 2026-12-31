@@ -56,7 +56,7 @@ from ccs.adapters.claude_code.coordinator_server import (
     session_to_agent_id,
 )
 from ccs.coordinator.registry import ArtifactRegistry
-from ccs.coordinator.registry_protocol import SqliteExtended
+from ccs.coordinator.registry_protocol import LivenessThresholds, SqliteExtended
 from ccs.coordinator.service import (
     CallerPrincipalUncached,
     CoordinatorService,
@@ -505,8 +505,9 @@ def test_a_grant_reclaimed_by_the_sweep_leaves_the_principal_valid(
     artifact = svc.register_artifact(name="held.md", content="v1")
     svc.write(agent_id=holder, artifact_id=artifact.id, issued_at_tick=1)
 
-    reclaimed = svc.enforce_stable_grant_timeouts(
-        current_tick=100, heartbeat_timeout_ticks=10, max_hold_ticks=10_000
+    reclaimed = svc.enforce_liveness(
+        current_tick=100,
+        thresholds=LivenessThresholds(transient_timeout=10_000, heartbeat_timeout=10, max_hold=10_000),
     )
 
     # The reclamation really happened (a vacuous sweep would prove nothing).

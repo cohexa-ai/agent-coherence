@@ -962,6 +962,9 @@ class StatusResponse(TypedDict):
     sessions: list[dict]  # [{"agent_name": str|None, "agent_id": "...", "states": {path: state_name}}, ...]
     # The operator tier adds "grant_heartbeat_timeout_sec" and
     # "grant_max_hold_sec": int|None, the sweep's enforced thresholds (#187).
+    # Where the store keeps the time (Postgres), the operator tier adds
+    # "store_clock_unix_ts": int, the clock the grant, heartbeat and reclaim
+    # times are on; a degraded answer does not carry it.
     # AC-02: canonical name follows KTD-J convention (full-word _seconds
     # suffix). ``coordinator_uptime_s`` is emitted alongside as a
     # deprecated alias for one release; consumers should migrate to the

@@ -55,7 +55,7 @@ pytestmark = pytest.mark.protocol_corpus
 
 # Frozen counts, per directory: a misspelled or emptied directory loads as
 # nothing and a parametrize over nothing reports green.
-_EXPECTED_COUNTS = {"session": 13, "workspace": 24, "admin": 3}
+_EXPECTED_COUNTS = {"session": 13, "workspace": 25, "admin": 3}
 
 # Frozen duplicates of the code under test (tests/CLAUDE.md house rule): the
 # derived controller ids of the fixtures' session ids, uuid5(NAMESPACE_URL,

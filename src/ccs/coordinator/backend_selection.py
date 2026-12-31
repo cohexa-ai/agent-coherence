@@ -24,9 +24,10 @@ no argument or variable skips. Before construction the gate reads the class:
 every member of the registry contract (the effect-record verbs are not
 required), the server's two extra reads ``holds_writer_lock`` and
 ``fold_index_profile``, ``complete = True`` declared in the class hierarchy,
-and ``is_principal_store_shared`` declared as a bool; every backend must
-declare both. A class that fails is refused with :class:`BackendIncomplete`
-before any connection. After construction and bind, the registry must
+``is_principal_store_shared`` declared as a bool and ``liveness_record`` as a
+whole record of whose clock the registry's stamps are on; every backend must
+declare all three. A class that fails is refused with
+:class:`BackendIncomplete` before any connection. After construction and bind, the registry must
 satisfy the three registry protocols and, when it holds the single-writer
 lock, offer the fold members the server then calls; one that does not is
 closed and refused. A Postgres bind failure is refused with its cause, never
@@ -51,7 +52,7 @@ from pathlib import Path
 from typing import Any, NoReturn
 from uuid import UUID
 
-from ccs.coordinator.backend_contract import MEMBER_CLASSIFICATION
+from ccs.coordinator.backend_contract import MEMBER_CLASSIFICATION, is_liveness_record
 from ccs.coordinator.postgres._vocab import SCHEMA_VERSION as _POSTGRES_SCHEMA_VERSION
 from ccs.coordinator.postgres._vocab import _validate_schema
 from ccs.coordinator.registry_protocol import ForeignWriteDetection, RegistryBase, SqliteExtended
@@ -341,15 +342,22 @@ _FOLD_MEMBERS = ("file_rows_for_fold", "build_fold_index", "merge_fold_group")
 _ABSENT = object()
 
 
+def backend_compares_epoch(kind: str) -> bool:
+    """Whether the commits of backend ``kind`` compare the coordinator epoch
+    they name, as its class declares it. Nothing is built or reached."""
+    return _declared(_BACKENDS[kind](), "compares_coordinator_epoch") is True
+
+
 def open_selected_registry(
     selection: BackendSelection, arguments: RegistryArguments, tenant: str | None = None
 ) -> SqliteExtended:
     """The server's registry on the selected backend, bound under ``tenant``
     for Postgres, once it passed the gate; otherwise
     :class:`BackendBindRefused`, :class:`BackendIncomplete` for a backend the
-    gate refuses. Every backend must declare ``complete = True`` and
-    ``is_principal_store_shared``. Postgres is bound requiring the
-    coordinator's own role and is never asked to retain versions."""
+    gate refuses. Every backend must declare ``complete = True``,
+    ``is_principal_store_shared`` and ``liveness_record``. Postgres is bound
+    requiring the coordinator's own role and is never asked to retain
+    versions."""
     if selection.kind == POSTGRES_BACKEND and arguments.state_log is not None:
         raise BackendBindRefused(BIND_CAUSE_STATE_LOG, STATE_LOG_REFUSED)
     backend = _BACKENDS[selection.kind]()
@@ -378,6 +386,8 @@ def _class_gaps(backend: type) -> tuple[str, ...]:
         missing.append("complete")
     if not isinstance(_declared(backend, "is_principal_store_shared"), bool):
         missing.append("is_principal_store_shared")
+    if not is_liveness_record(_declared(backend, "liveness_record")):
+        missing.append("liveness_record")
     return tuple(missing)
 
 

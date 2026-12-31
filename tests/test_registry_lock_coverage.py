@@ -250,7 +250,7 @@ def test_concurrent_fetch_and_write_never_leave_two_write_holders(registry) -> N
 import inspect
 from types import SimpleNamespace
 
-from ccs.coordinator.registry_protocol import CheckpointRecord
+from ccs.coordinator.registry_protocol import CheckpointRecord, HeldCommitRequest, LivenessThresholds, WriteRequest
 from ccs.core.states import TransientState
 
 # The ONLY members allowed to skip the lock: accessors of fields assigned once
@@ -262,6 +262,7 @@ EXEMPT_MEMBERS = frozenset({
     "retention_meta",     # _retain_versions/_retention_policy: constructor-final
     "complete",                   # sqlite: a class constant, never assigned
     "is_principal_store_shared",  # sqlite: a class constant, never assigned
+    "liveness_record",            # a class constant, never assigned
 })
 
 # The Postgres registry's members that answer without reaching its store, so
@@ -270,7 +271,6 @@ POSTGRES_STORELESS_MEMBERS = frozenset({
     "get_content_at_version",  # hash-only store: refused before any statement
     "get_version_record",      # hash-only store: refused before any statement
     "fold_bucket_peers",       # names kept exact, no fold index: always no peers
-    "record_first_content",    # no store function can decide it: always False
 })
 
 # The full public surface, frozen (KTD4): discovery below compares against
@@ -293,7 +293,7 @@ INMEM_SURFACE = frozenset({
     "get_session_meta", "get_state_map", "get_transfer_record", "get_transient_map",
     "get_transient_tick", "get_version_record", "granted_at_tick",
     "has_artifact", "instance_id", "last_heartbeat_tick",
-    "last_observed_version_for", "list_checkpoints",
+    "last_observed_version_for", "list_checkpoints", "liveness_record",
     "record_detection_tick", "record_detection_uncoverable",
     "record_foreign_write", "record_heartbeat",
     "record_last_reclamation", "register_artifact", "release_session",
@@ -375,6 +375,11 @@ def _synth_value(param: inspect.Parameter):
         return [MESIState.SHARED]
     if name == "transient_state":
         return TransientState.ISG
+    if name == "request" and "WriteRequest" in ann:
+        return WriteRequest(artifact_id=uuid4(), agent_id=uuid4(), identity=uuid4())
+    if name == "request" and "HeldCommitRequest" in ann:
+        ids = {"artifact_id": uuid4(), "agent_id": uuid4(), "identity": uuid4()}
+        return HeldCommitRequest(**ids, expected_version=1, content_hash="h")
     if name == "checkpoint":
         # Real header: create_checkpoint fail-closed-validates owner and
         # duplicates BEFORE its lock, so a bogus value never reaches the hold.
@@ -399,7 +404,7 @@ def _synth_value(param: inspect.Parameter):
         return []
     if name == "writes":
         return {uuid4(): SimpleNamespace(
-            expected_version=1, content_hash="h", size_tokens=None, content=None
+            expected_version=1, content_hash="h", size_tokens=None, content=None, must_be_new=False
         )}
     if name == "read_set":
         return [uuid4()]
@@ -414,6 +419,9 @@ def _synth_value(param: inspect.Parameter):
         return ["synth.md"]
     if name == "abort":
         return None
+    if name == "thresholds":
+        # Checked before the lock, like `basis`.
+        return LivenessThresholds(transient_timeout=1, heartbeat_timeout=1, max_hold=1)
     if "UUID" in ann or name.endswith("agent_id") or name.endswith("artifact_id") or name == "owner":
         return uuid4()
     if "float" in ann:
@@ -479,6 +487,7 @@ def test_exemptions_are_only_the_immutable_accessors() -> None:
         "retention_meta",
         "complete",
         "is_principal_store_shared",
+        "liveness_record",
     }
 
 

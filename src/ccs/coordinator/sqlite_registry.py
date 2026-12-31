@@ -163,6 +163,7 @@ from ccs.core.types import (
     check_settled_as,
 )
 
+from .backend_contract import R18_LIVENESS_SOURCE
 from .fold_merge import (
     FOLD_MERGE_TRIGGER,
     FoldBucket,
@@ -1471,10 +1472,12 @@ class SqliteArtifactRegistry:
     """
 
     # Declarations the coordinator's bind gate reads before it builds a
-    # registry; every backend must make both. Plain class constants, never
+    # registry; every backend must make all three. Plain class constants, never
     # properties: Python 3.11's protocol ``isinstance`` reads properties.
     complete = True
     is_principal_store_shared = False
+    # Its stamps are its callers' ticks.
+    liveness_record = R18_LIVENESS_SOURCE
 
     def __init__(
         self,
@@ -5601,10 +5604,22 @@ class SqliteArtifactRegistry:
         if held is not None:
             raise forget_refusal(agent_id, UUID(hex=held[0]))
         removed = self._conn.execute(
-            "DELETE FROM agent_states WHERE agent_id = ? AND last_reclaim_trigger IS NULL",
+            """
+            DELETE FROM agent_states
+            WHERE agent_id = ? AND last_reclaim_trigger IS NULL
+              AND NOT EXISTS (SELECT 1 FROM artifacts AS a
+                              WHERE a.id = agent_states.artifact_id AND a.version = 1
+                                AND (a.content_hash IS NULL OR a.content_hash = '')
+                                AND a.owner_generation = agent_states.read_generation
+                                AND NOT EXISTS (SELECT 1 FROM agent_states AS other
+                                                WHERE other.artifact_id = a.id
+                                                  AND other.agent_id != agent_states.agent_id
+                                                  AND other.read_generation = a.owner_generation))
+            """,
             (agent_id.hex,),
         ).rowcount
-        # The rows left record a reclaim. One the identity read again is
+        # The rows left record a reclaim, or are the last sign of an edit that
+        # record_first_content refuses on. One the identity read again is
         # SHARED; an ended identity reads nothing, so it stays as the record only.
         self._conn.execute(
             "UPDATE agent_states SET state = ? WHERE agent_id = ? AND state != ?",
@@ -5673,7 +5688,8 @@ class SqliteArtifactRegistry:
         self, artifact_id: UUID, *, reader: UUID, content_hash: str
     ) -> bool:
         """See :meth:`SqliteExtended.record_first_content`. One UPDATE decides
-        and writes, so no commit or claim can land in between. ``updated_at``
+        and writes, so no commit or claim can land in between. A set
+        ``read_generation`` marks an agent that took a write claim. ``updated_at``
         and the last writer stay: nobody wrote the file."""
         self._guard_writable()
         with self._lock:
@@ -5687,7 +5703,8 @@ class SqliteArtifactRegistry:
                                 AND s.state = 'SHARED')
                   AND NOT EXISTS (SELECT 1 FROM agent_states AS s
                                   WHERE s.artifact_id = artifacts.id
-                                    AND s.state IN ('MODIFIED', 'EXCLUSIVE'))
+                                    AND (s.state IN ('MODIFIED', 'EXCLUSIVE')
+                                         OR s.read_generation IS NOT NULL))
                 """,
                 (content_hash, artifact_id.hex, reader.hex),
             )
@@ -6571,6 +6588,14 @@ class SqliteArtifactRegistry:
         ).fetchall()
         return {UUID(hex=row_id): generation for row_id, generation in rows}
 
+    def _has_recorded_content(self, artifact_id: UUID) -> bool:
+        """Whether the row is past its registration: a commit moved it, or a
+        first read recorded content at version 1. Caller holds the lock."""
+        version, content_hash = self._conn.execute(
+            "SELECT version, content_hash FROM artifacts WHERE id = ?", (artifact_id.hex,)
+        ).fetchone()
+        return version > 1 or bool(content_hash)
+
     def commit_all(
         self,
         agent_id: UUID,
@@ -6619,7 +6644,9 @@ class SqliteArtifactRegistry:
                     if entry.expected_version > current:
                         self._conn.execute("COMMIT")  # nothing mutated
                         return CasCorruption(current_version=current)
-                    if entry.expected_version < current:
+                    if entry.expected_version < current or (
+                        entry.must_be_new and self._has_recorded_content(art_id)
+                    ):
                         conflicts[art_id] = refusal_with_generation_pair("version_mismatch", current, generation_pair)
                         continue
                     other_holder = self._conn.execute(

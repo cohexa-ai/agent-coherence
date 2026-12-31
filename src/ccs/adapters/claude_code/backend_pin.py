@@ -63,6 +63,7 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from uuid import uuid4
 
+from ccs.adapters.claude_code.auth import is_loopback_host
 from ccs.adapters.claude_code.coordinator_pin import PID_FILE_NAME, lines_of, pid_is_alive, read_pid_file
 from ccs.adapters.claude_code.regular_file import ReadStatus, read_state_file
 from ccs.adapters.claude_code.state_dir import check_coherence_dir
@@ -71,10 +72,12 @@ from ccs.coordinator.backend_selection import (
     REGISTRY_SCHEMA_ENV,
     REGISTRY_URL_ENV,
     STATE_LOG_REFUSED,
+    backend_compares_epoch,
 )
 from ccs.core.disk_spelling import native_spelling
 from ccs.core.exceptions import (
     BIND_CAUSE_BACKEND_PINNED,
+    BIND_CAUSE_CONFIG,
     BIND_CAUSE_OTHER_RUNTIME,
     BIND_CAUSE_PIN_UNREADABLE,
     BIND_CAUSE_STATE_LOG,
@@ -364,6 +367,20 @@ def _sync_directory(directory: Path) -> None:
         os.close(fd)
 
 
+def refuse_uncompared_epoch(kind: str, bind_host: str) -> None:
+    """Refuse (cause ``config``) a start beyond loopback on a backend whose
+    commits do not compare the coordinator epoch they name. There every client
+    names one with each commit, and such a store would take an old one."""
+    if is_loopback_host(bind_host) or backend_compares_epoch(kind):
+        return
+    raise BackendBindRefused(
+        BIND_CAUSE_CONFIG,
+        "a coordinator beyond loopback needs a store that compares the coordinator epoch a commit names, and "
+        f"the selected one ({kind}) does not; set {REGISTRY_URL_ENV} and {REGISTRY_SCHEMA_ENV} to a Postgres store. "
+        "A workspace that is not pinned to Postgres can serve on 127.0.0.1 instead",
+    )
+
+
 def check_start(coordinator_root: Path, kind: str, feeds_state_log: bool) -> StartPlan:
     """Every check a start on backend ``kind`` runs before its registry is
     built, in order, or :class:`BackendBindRefused`. A start without Postgres
@@ -386,6 +403,18 @@ def check_start(coordinator_root: Path, kind: str, feeds_state_log: bool) -> Sta
         return StartPlan(tenant=pin.tenant, pinned_store=pin.store)
     minted = BackendPin(POSTGRES_BACKEND, mint_tenant(), native_spelling(coordinator_root), host_stamp(), store="")
     return StartPlan(tenant=minted.tenant, pin_to_write=minted)
+
+
+def pinned_plan(coordinator_root: Path) -> StartPlan | None:
+    """The tenant and the store a pinned workspace is served from, for a
+    command that starts nothing, or ``None`` without a pin. It refuses a pin
+    written elsewhere, as a start does. It mints no tenant, and a coordinator
+    of either runtime may be running."""
+    pin = read_pin(coordinator_root)
+    if pin is None:
+        return None
+    _refuse_moved_pin(coordinator_root, pin)
+    return StartPlan(tenant=pin.tenant, pinned_store=pin.store)
 
 
 def settle_store(coordinator_root: Path, plan: StartPlan, bound_store: object) -> BackendPin | None:

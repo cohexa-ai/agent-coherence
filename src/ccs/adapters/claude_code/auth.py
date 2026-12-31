@@ -28,6 +28,7 @@ Threat model:
 from __future__ import annotations
 
 import contextlib
+import functools
 import hmac
 import ipaddress
 import logging
@@ -35,6 +36,7 @@ import os
 import secrets
 import stat
 import time
+from collections.abc import Mapping
 from pathlib import Path
 
 from ccs.adapters.claude_code import file_sync
@@ -66,10 +68,10 @@ chance to make progress before we re-poll."""
 _BEARER_PREFIX = "Bearer "
 _HOST_ALLOWLIST: frozenset[str] = frozenset({"localhost", "127.0.0.1"})
 
-#: Truthy env values that opt into cross-host mode (mirrors the client flag).
-_REMOTE_TRUTHY_ENV_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
+#: Env values that mean yes, here and in the client.
+_YES_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
 
-#: Explicit private-range networks a cross-host coordinator may bind to. We
+#: Explicit private-range networks a remote coordinator may bind to. We
 #: range-check explicitly because ``ipaddress.is_private`` returns True for BOTH
 #: ``0.0.0.0`` and loopback aliases (e.g. 127.0.0.2) — admitting either would
 #: defeat the bind guard. Loopback, link-local (169.254/16) and CGNAT (100.64/10)
@@ -83,11 +85,8 @@ _PRIVATE_V6_NET = ipaddress.ip_network("fc00::/7")
 
 
 def _remote_flag_enabled() -> bool:
-    """True when CCS_REMOTE_COORDINATOR opts into cross-host mode (default OFF)."""
-    return (
-        os.environ.get("CCS_REMOTE_COORDINATOR", "").strip().lower()
-        in _REMOTE_TRUTHY_ENV_VALUES
-    )
+    """True when CCS_REMOTE_COORDINATOR opts into remote coordinator mode (default OFF)."""
+    return is_setting_on(os.environ, "CCS_REMOTE_COORDINATOR")
 
 
 def is_loopback_host(host: str) -> bool:
@@ -105,18 +104,18 @@ def validate_bind_host(host: str) -> None:
     """Validate a coordinator bind address (raise ``ValueError`` if disallowed).
 
     Loopback (localhost / 127.0.0.1) is always allowed. Any other address
-    requires the cross-host opt-in (``CCS_REMOTE_COORDINATOR``) AND must be an
-    explicit RFC-1918/4193 private-range IP. ``0.0.0.0`` / wildcard, loopback
-    aliases (127.0.0.2), link-local (169.254/16), CGNAT (100.64/10) and public
-    addresses are all rejected — binding to any of them would expose the
-    coordinator beyond the intended private network.
+    requires the opt-in to remote coordinator mode (``CCS_REMOTE_COORDINATOR``)
+    AND must be an explicit RFC-1918/4193 private-range IP. ``0.0.0.0`` /
+    wildcard, loopback aliases (127.0.0.2), link-local (169.254/16), CGNAT
+    (100.64/10) and public addresses are all rejected — binding to any of them
+    would expose the coordinator beyond the intended private network.
     """
     if is_loopback_host(host):
         return
     if not _remote_flag_enabled():
         raise ValueError(
             f"refusing to bind the coordinator to {host!r} beyond loopback; set "
-            "CCS_REMOTE_COORDINATOR to opt into cross-host mode"
+            "CCS_REMOTE_COORDINATOR to opt into remote coordinator mode"
         )
     try:
         ip = ipaddress.ip_address(host)
@@ -131,67 +130,44 @@ def validate_bind_host(host: str) -> None:
         )
 
 
-#: Server-side transport-posture env vars (Unit 3 / R5). ``CCS_TLS_TERMINATED``
-#: asserts a TLS-terminating front sits ahead of the coordinator (posture INFO);
-#: ``CCS_SERVE_INSECURE`` is the explicit plaintext-link acknowledgement (WARNING),
-#: the mirror of the client's ``CCS_REMOTE_INSECURE``. Both parse against the same
-#: truthy set as ``CCS_REMOTE_COORDINATOR`` (:data:`_REMOTE_TRUTHY_ENV_VALUES`).
-_TLS_TERMINATED_ENV = "CCS_TLS_TERMINATED"
-_SERVE_INSECURE_ENV = "CCS_SERVE_INSECURE"
+#: The settings that used to admit a bearer in the clear beyond loopback.
+_RETIRED_SERVE_SETTINGS = ("CCS_TLS_TERMINATED", "CCS_SERVE_INSECURE")
 
 
-def _serve_env_enabled(name: str) -> bool:
-    """True when the named transport-posture env var is set to a truthy value."""
-    return os.environ.get(name, "").strip().lower() in _REMOTE_TRUTHY_ENV_VALUES
+def is_setting_on(env: Mapping[str, str], name: str) -> bool:
+    """True when ``env`` sets ``name`` to one of the values that mean yes."""
+    return env.get(name, "").strip().lower() in _YES_VALUES
 
 
-def assert_serve_transport_acknowledged(bind_host: str) -> None:
-    """Fail-closed guard: refuse to serve on a routed bind without a transport ack.
+@functools.cache
+def warn_retired_setting(name: str) -> None:
+    """Say, once per process, that ``name`` is set and admits nothing: a start
+    that waits for its store builds its server many times over."""
+    logger.warning("%s is set, but it is retired and admits nothing; unset it", name)
 
-    Symmetry with the client's ``CCS_REMOTE_INSECURE`` plaintext-bearer guard
-    (#135): the coordinator authenticates hook requests with a bearer secret, so
-    serving them on a routed (non-loopback) bind over plaintext exposes the
-    bearer on the wire. This guard refuses to construct such a server unless the
-    operator either asserts a TLS-terminating front is present
-    (``CCS_TLS_TERMINATED``) or explicitly acknowledges the insecure link
-    (``CCS_SERVE_INSECURE``).
 
-    Loopback binds read NEITHER env and return immediately (byte-unchanged; no
-    log). The bind host must already have passed :func:`validate_bind_host`
-    (non-loopback ⇒ CCS_REMOTE_COORDINATOR-gated private-range IP); this guard
-    reuses that loopback classification rather than re-deriving one, so the
-    client and server never drift.
+def assert_serve_transport_acknowledged(bind_host: str, *, has_tls: bool = False) -> None:
+    """Refuse to serve the bearer in the clear beyond loopback.
 
-    Precedence: if BOTH envs are set the TLS assertion wins the log line (a
-    single INFO posture line, no double-warn). Raises :class:`ValueError` (the
-    established construction-time bind-rejection idiom of
-    :func:`build_host_allowlist`) naming both envs when neither is set.
+    A coordinator on a non-loopback ``bind_host`` is admitted only when it
+    serves https itself (``has_tls``); otherwise :class:`ValueError`, the type
+    a refused ``bind_host`` has, names the ways to give a certificate. The
+    address must already have passed :func:`validate_bind_host`. On loopback no
+    setting is read and nothing is logged.
     """
     if is_loopback_host(bind_host):
         return
-    if _serve_env_enabled(_TLS_TERMINATED_ENV):
-        # Assertion wins even when CCS_SERVE_INSECURE is also set (no double-warn).
-        # Names the bind host + posture only — there is no secret in scope here.
-        logger.info(
-            "serving the coordinator on routed bind %r; %s asserted "
-            "(a TLS-terminating front is expected ahead of the coordinator)",
-            bind_host,
-            _TLS_TERMINATED_ENV,
-        )
+    retired = [name for name in _RETIRED_SERVE_SETTINGS if is_setting_on(os.environ, name)]
+    if has_tls:
+        for name in retired:
+            warn_retired_setting(name)
         return
-    if _serve_env_enabled(_SERVE_INSECURE_ENV):
-        logger.warning(
-            "serving the coordinator bearer on routed bind %r over plaintext HTTP "
-            "(%s acknowledged — ensure the link is encrypted out-of-band)",
-            bind_host,
-            _SERVE_INSECURE_ENV,
-        )
-        return
+    note = f"; set here, but retired and without effect: {', '.join(retired)}" if retired else ""
     raise ValueError(
-        f"refusing to serve the coordinator bearer on routed bind {bind_host!r} "
-        f"over plaintext HTTP; set {_TLS_TERMINATED_ENV} to assert a "
-        f"TLS-terminating front, or {_SERVE_INSECURE_ENV} to acknowledge an "
-        "out-of-band-secured link"
+        f"refusing to serve the coordinator bearer on {bind_host!r} over plain HTTP; give the coordinator "
+        "a certificate and key with --tls-cert and --tls-key (or CCS_SERVE_TLS_CERT_FILE and "
+        "CCS_SERVE_TLS_KEY_FILE) of agent-coherence-coordinator, or with tls=TlsServerConfig(...) when "
+        f"Python code starts it{note}"
     )
 
 
@@ -201,12 +177,6 @@ def build_host_allowlist(bind_host: str) -> frozenset[str]:
     Always includes loopback; for a validated non-loopback bind it also admits
     that exact host. Validates ``bind_host`` (raises on a disallowed bind), so a
     coordinator constructed with a bad bind fails loud at construction.
-
-    This function stays a pure address→allowlist derivation (no env-driven
-    transport-posture side effects). The routed-bind transport acknowledgement is
-    a distinct concern enforced by :func:`assert_serve_transport_acknowledged` at
-    the coordinator construction path — keeping the two separable lets callers
-    that only need the allowlist derive it without a live transport-posture env.
     """
     validate_bind_host(bind_host)
     if is_loopback_host(bind_host):

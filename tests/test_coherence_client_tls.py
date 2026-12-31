@@ -31,11 +31,9 @@ from __future__ import annotations
 import http.server
 import json
 import os
-import shutil
 import signal
 import socket
 import ssl
-import subprocess
 import sys
 import threading
 import time
@@ -62,12 +60,7 @@ from ccs.core.exceptions import (
     TlsVerificationFailed,
 )
 from tests.coherence_link_helpers import call_beside_fifo
-
-_OPENSSL = shutil.which("openssl")
-requires_openssl = pytest.mark.skipif(
-    _OPENSSL is None, reason="openssl CLI not on PATH (socket TLS tests skipped)"
-)
-
+from tests.tls_cert_helpers import CA_EXTENSIONS, OPENSSL, Issued, issue, requires_openssl, server_extensions
 
 # ===========================================================================
 # Pure-function tests (no sockets) — always run.
@@ -300,17 +293,15 @@ class TestFromEnvTlsPlumbing:
             8443,
             "s3cr3t",
             scheme="https",
-            env={"CCS_REMOTE_INSECURE": "1"},
+            env={},
         )
         assert ep.scheme == "https"
         assert ep.base_url == "https://10.0.0.5:8443"
 
     def test_resolve_remote_endpoint_defaults_preserve_http(self) -> None:
-        ep = resolve_remote_endpoint(
-            "10.0.0.5", 8080, "s3cr3t", env={"CCS_REMOTE_INSECURE": "1"}
-        )
+        ep = resolve_remote_endpoint("127.0.0.1", 8080, "s3cr3t", env={})
         assert ep.scheme == "http"
-        assert ep.base_url == "http://10.0.0.5:8080"
+        assert ep.base_url == "http://127.0.0.1:8080"
 
 
 # ===========================================================================
@@ -318,40 +309,9 @@ class TestFromEnvTlsPlumbing:
 # ===========================================================================
 
 
-def _run_openssl(args: list[str], cwd: Path) -> None:
-    subprocess.run(
-        [_OPENSSL, *args],
-        cwd=cwd,
-        check=True,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-
-
 def _make_ca_pem(tmp_path: Path) -> Path | None:
     """Mint just a CA cert PEM (for the readable-CA-file acceptance test)."""
-    if _OPENSSL is None:
-        return None
-    tmp_path.mkdir(parents=True, exist_ok=True)
-    ca_cnf = tmp_path / "ca.cnf"
-    ca_cnf.write_text(
-        "[req]\ndistinguished_name=dn\nx509_extensions=v3_ca\nprompt=no\n"
-        "[dn]\nCN=coherence-test-ca\n"
-        "[v3_ca]\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid:always\n"
-        "basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\n",
-        encoding="utf-8",
-    )
-    ca_key = tmp_path / "ca.key"
-    ca_pem = tmp_path / "ca.pem"
-    _run_openssl(
-        [
-            "req", "-x509", "-newkey", "rsa:2048",
-            "-keyout", str(ca_key), "-out", str(ca_pem),
-            "-days", "1", "-nodes", "-config", str(ca_cnf),
-        ],
-        tmp_path,
-    )
-    return ca_pem
+    return None if OPENSSL is None else issue(tmp_path, "ca", CA_EXTENSIONS).cert
 
 
 @dataclass(frozen=True)
@@ -361,47 +321,10 @@ class _CertBundle:
     server_key: Path
 
 
-def _sign_leaf(
-    tmp_path: Path, ca_pem: Path, ca_key: Path, san_line: str, name: str
-) -> tuple[Path, Path]:
-    """Sign an RFC5280-strict leaf cert with the given subjectAltName line."""
-    leaf_cnf = tmp_path / f"{name}.cnf"
-    leaf_cnf.write_text(
-        "[req]\ndistinguished_name=dn\nprompt=no\n[dn]\nCN=coherence-test-server\n",
-        encoding="utf-8",
-    )
-    ext_cnf = tmp_path / f"{name}_ext.cnf"
-    ext_cnf.write_text(
-        "subjectKeyIdentifier=hash\n"
-        "authorityKeyIdentifier=keyid:always\n"
-        "basicConstraints=critical,CA:FALSE\n"
-        "keyUsage=critical,digitalSignature,keyEncipherment\n"
-        "extendedKeyUsage=serverAuth\n"
-        f"subjectAltName={san_line}\n",
-        encoding="utf-8",
-    )
-    key = tmp_path / f"{name}.key"
-    csr = tmp_path / f"{name}.csr"
-    cert = tmp_path / f"{name}.pem"
-    _run_openssl(
-        ["req", "-newkey", "rsa:2048", "-keyout", str(key), "-out", str(csr),
-         "-nodes", "-config", str(leaf_cnf)],
-        tmp_path,
-    )
-    _run_openssl(
-        ["x509", "-req", "-in", str(csr), "-CA", str(ca_pem), "-CAkey", str(ca_key),
-         "-CAcreateserial", "-out", str(cert), "-days", "1", "-extfile", str(ext_cnf)],
-        tmp_path,
-    )
-    return cert, key
-
-
 def _mint_bundle(tmp_path: Path, san_line: str = "IP:127.0.0.1") -> _CertBundle:
-    ca_pem = _make_ca_pem(tmp_path)
-    assert ca_pem is not None
-    ca_key = tmp_path / "ca.key"
-    cert, key = _sign_leaf(tmp_path, ca_pem, ca_key, san_line, "server")
-    return _CertBundle(ca_pem=ca_pem, server_cert=cert, server_key=key)
+    ca = issue(tmp_path, "ca", CA_EXTENSIONS)
+    server = issue(tmp_path, "server", server_extensions(san_line), issuer=ca)
+    return _CertBundle(ca_pem=ca.cert, server_cert=server.cert, server_key=server.key)
 
 
 class _RecordingHandler(http.server.BaseHTTPRequestHandler):
@@ -479,7 +402,7 @@ def _start_plain_server(handler_cls: type[_RecordingHandler]) -> _RunningServer:
 
 @pytest.fixture
 def tls_bundle(tmp_path: Path) -> _CertBundle:
-    if _OPENSSL is None:
+    if OPENSSL is None:
         pytest.skip("openssl CLI not on PATH")
     return _mint_bundle(tmp_path)
 
@@ -577,6 +500,96 @@ class TestHttpsRequestPath:
             srv.shutdown()
 
 
+def _own_authority(directory: Path) -> Issued:
+    """A server certificate that signs itself and may sign others: every check
+    the ``ssl`` module makes accepts it when it is also the trust anchor."""
+    return issue(
+        directory,
+        "own",
+        [
+            "subjectKeyIdentifier=hash",
+            "authorityKeyIdentifier=keyid:always",
+            "basicConstraints=critical,CA:TRUE",
+            "keyUsage=critical,digitalSignature,keyEncipherment,keyCertSign",
+            "subjectAltName=IP:127.0.0.1",
+        ],
+    )
+
+
+def _pem_file(path: Path, *certificates: Issued) -> str:
+    path.write_bytes(b"".join(certificate.cert.read_bytes() for certificate in certificates))
+    path.chmod(0o644)
+    return str(path)
+
+
+@requires_openssl
+class TestTheCaFileHoldsTheAuthorityOnly:
+    """The CA file may hold only certificate-authority certificates, and the
+    certificate the server presents must not be one of them."""
+
+    @staticmethod
+    def _get(served: Issued, ca_file: str, seen: list[str | None]) -> None:
+        """One request to a server presenting ``served``, which adds the
+        ``Authorization`` it sees to ``seen``."""
+        srv = _start_tls_server(
+            _CertBundle(ca_pem=Path(ca_file), server_cert=served.cert, server_key=served.key),
+            _make_handler_class(),
+        )
+        endpoint = CoordinatorEndpoint(
+            port=srv.port, bearer="s3cr3t", host="127.0.0.1", scheme="https", ca_file=ca_file
+        )
+        try:
+            cc.get(endpoint, "/status")
+        finally:
+            srv.shutdown()
+            seen.extend(srv.handler_cls.seen_authorizations)
+
+    @pytest.mark.parametrize("beside_a_ca", [False, True])
+    def test_a_server_certificate_in_the_ca_file_is_refused(self, tmp_path: Path, beside_a_ca: bool) -> None:
+        pinned = issue(tmp_path, "pinned", ["basicConstraints=critical,CA:FALSE", "subjectAltName=IP:127.0.0.1"])
+        authorities = [issue(tmp_path, "ca", CA_EXTENSIONS)] if beside_a_ca else []
+        ca_file = _pem_file(tmp_path / "bundle.pem", *authorities, pinned)
+        seen: list[str | None] = []
+        with pytest.raises(TlsConfigError) as refused:
+            self._get(pinned, ca_file, seen)
+        assert refused.value.path == ca_file
+        assert repr(ca_file) in str(refused.value)
+        assert seen == []
+
+    @pytest.mark.parametrize("beside_a_ca", [False, True])
+    def test_a_server_that_presents_its_own_authority_is_refused(self, tmp_path: Path, beside_a_ca: bool) -> None:
+        own = _own_authority(tmp_path)
+        authorities = [issue(tmp_path, "ca", CA_EXTENSIONS)] if beside_a_ca else []
+        seen: list[str | None] = []
+        with pytest.raises(TlsVerificationFailed) as refused:
+            self._get(own, _pem_file(tmp_path / "bundle.pem", *authorities, own), seen)
+        assert refused.value.host == "127.0.0.1"
+        assert seen == []
+
+    @pytest.mark.parametrize("extra", ["none", "another_ca", "the_ca_again", "an_unrelated_server_authority"])
+    def test_a_certificate_the_ca_signed_is_accepted(self, tmp_path: Path, extra: str) -> None:
+        ca = issue(tmp_path, "ca", CA_EXTENSIONS)
+        beside = {
+            "none": lambda: [],
+            "another_ca": lambda: [issue(tmp_path, "other", CA_EXTENSIONS)],
+            "the_ca_again": lambda: [ca],
+            "an_unrelated_server_authority": lambda: [_own_authority(tmp_path)],
+        }[extra]()
+        server = issue(tmp_path, "server", server_extensions(), issuer=ca)
+        seen: list[str | None] = []
+        self._get(server, _pem_file(tmp_path / "bundle.pem", *beside, ca), seen)
+        assert seen == ["Bearer s3cr3t"]
+
+    def test_a_server_that_sends_its_intermediate_is_accepted(self, tmp_path: Path) -> None:
+        ca = issue(tmp_path, "ca", CA_EXTENSIONS)
+        intermediate = issue(tmp_path, "intermediate", CA_EXTENSIONS, issuer=ca)
+        server = issue(tmp_path, "server", server_extensions(), issuer=intermediate)
+        chain = Issued(Path(_pem_file(tmp_path / "chain.pem", server, intermediate)), server.key)
+        seen: list[str | None] = []
+        self._get(chain, str(ca.cert), seen)
+        assert seen == ["Bearer s3cr3t"]
+
+
 @requires_openssl
 class TestRedirectRefusal:
     def test_any_3xx_refused_and_target_receives_no_request(
@@ -672,7 +685,7 @@ class TestFromEnvIntegration:
                 "s3cr3t",
                 scheme=cfg.scheme,
                 ca_file=cfg.ca_file,
-                env={"CCS_REMOTE_INSECURE": "1"},
+                env={},
             )
             assert ep.base_url == f"https://127.0.0.1:{srv.port}"
             assert cc.get(ep, "/status") == {"ok": True}
@@ -682,15 +695,15 @@ class TestFromEnvIntegration:
 
 
 # ===========================================================================
-# Regression: the cross-host demo's TLS resolution pattern (examples/cross_host/
-# main.py) must thread scheme/ca_file from from_env into resolve_remote_endpoint.
-# Pure-function (no socket) — pins the exact contract a review caught main.py
-# violating: an https routed host needs NO CCS_REMOTE_INSECURE ack.
+# Regression: the resolution pattern of examples/cross_host/main.py must thread
+# scheme/ca_file from from_env into resolve_remote_endpoint. Pure-function (no
+# socket) — pins the exact contract a review caught main.py violating: an https
+# routed host needs nothing else.
 # ===========================================================================
 
 
 class TestTlsSatisfiesGuardForRoutedHost:
-    def test_from_env_tls_routed_host_resolves_without_insecure_ack(self) -> None:
+    def test_from_env_tls_routed_host_resolves(self) -> None:
         cfg = RemoteCoordinatorConfig.from_env(
             env={
                 "CCS_REMOTE_COORDINATOR": "1",
@@ -701,7 +714,7 @@ class TestTlsSatisfiesGuardForRoutedHost:
         )
         assert cfg.scheme == "https"
         # Threaded (what main.py now does): the verified-TLS scheme satisfies the
-        # guard for a routed host with NO ack — resolves cleanly.
+        # guard for a routed host.
         ep = resolve_remote_endpoint(
             cfg.host, cfg.port, "s3cr3t", scheme=cfg.scheme, ca_file=cfg.ca_file, env={}
         )
@@ -710,7 +723,7 @@ class TestTlsSatisfiesGuardForRoutedHost:
 
     def test_dropping_the_scheme_thread_through_reproduces_the_bug(self) -> None:
         # The signature of the main.py bug: without scheme= the endpoint defaults
-        # to http, so a routed host without the ack is refused. This is exactly
+        # to http, so a routed host is refused. This is exactly
         # what a caller following the TLS docs would hit if the thread-through
         # were dropped — kept as a guard against regressing it.
         with pytest.raises(InsecureTransportRefused):
@@ -1097,10 +1110,10 @@ def test_a_routed_host_ignores_proxy_settings(
     # The no-proxy rule covers remote endpoints too, not only loopback: a proxy
     # that exempted loopback would still receive the bearer for a routed host.
     # 192.0.2.1 (TEST-NET-1) is never routed, so the direct attempt times out.
-    monkeypatch.setenv("http_proxy", f"http://127.0.0.1:{proxy_recorder.port}")
+    monkeypatch.setenv("https_proxy", f"http://127.0.0.1:{proxy_recorder.port}")
     monkeypatch.setattr(cc, "CLI_HTTP_TIMEOUT_SEC", 0.5)
-    _assert_a_stock_opener_uses_the_proxy(proxy_recorder, "http://192.0.2.1:8080/status")
-    ep = CoordinatorEndpoint(port=8080, bearer="s3cr3t", host="192.0.2.1")
+    _assert_a_stock_opener_uses_the_proxy(proxy_recorder, "https://192.0.2.1:8443/status")
+    ep = CoordinatorEndpoint(port=8443, bearer="s3cr3t", host="192.0.2.1", scheme="https")
     with pytest.raises(cc.CoordinatorUnavailable):
         cc.get(ep, "/status")
     assert proxy_recorder.connections == []

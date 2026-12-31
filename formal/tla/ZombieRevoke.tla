@@ -17,11 +17,33 @@
    a subsequent acquirer's permit".
 
    WHY A SEPARATE MODULE. The pin needs a per-(agent, artifact) observation
-   variable, and Fencing is EXTENDed by EffectGate, Retention and Snapshot --
-   all of which would pay that state-space cost (measured: EffectGate 1m40s ->
+   variable, and Fencing is EXTENDed by EpochFence, EffectGate, Retention and
+   Snapshot -- all of which would pay that state-space cost (measured: EffectGate 1m40s ->
    5m24s) for a property none of them is about. Fencing keeps the parts that
    add no variable (the epoch bump on a release, NoSilentRevoke); the pin lives
    here.
+
+   THE COORDINATOR EPOCH. A signal issued by a coordinator that has since been
+   deposed must not end a write claim either, whatever version it announces
+   (EpochFence.tla models the epoch and the depose). Unlike that module's check,
+   this half is a design model: the package's pin (service._revoke_is_superseded)
+   compares versions only. No variable is added for it. A depose changes nothing that
+   this module keeps, so in every state here a signal from before a depose may
+   be the next one to land: whether a signal was issued under the current
+   coordinator epoch is chosen freely when it lands (issuedNow). Three limits
+   belong to the rule:
+     - It protects a WRITE claim only. A superseded signal may still invalidate a
+       reader that is behind: dropping it would leave an outdated copy marked
+       valid, which is worse than one extra read.
+     - It leans on the commit's own check. A write claim taken before the depose
+       survives the signal, and on the routed path it is then refused at commit
+       by its own token (NoStaleEpochApply), unless the agent has read again
+       since. A claim taken after the depose
+       belongs to the new epoch, and the version compare arbitrates it.
+     - An agent's own release (iss = ag) is exempt, as it is from the version
+       pin, so an old release that arrives late can end the same agent's newer
+       claim. That loses a claim and never applies a write: the generation
+       moves, so a commit on the generation that claim captured is refused.
 
    Adds:
      - observedCurrent : one bit per (agent, artifact) -- TRUE iff the agent has
@@ -94,7 +116,7 @@ ZRInit ==
 --------------------------------------------------------------------
 
 ZRInvalidateAction ==
-    \E ag \in Agents, art \in Artifacts, iss \in Agents :
+    \E ag \in Agents, art \in Artifacts, iss \in Agents, issuedNow \in BOOLEAN :
         /\ mesiState[art][ag] /= "I"
         (* THE PIN. `iss` is the issuer; a signal is minted at some version <=
            the current one and applied here, arbitrarily later. A PEER-issued
@@ -106,15 +128,17 @@ ZRInvalidateAction ==
            cross-agent revoke and is never pinned. The holder's own release at
            the end of a turn, when a subagent stops, or on a failed edit keeps
            a read instead; that is FencingReleaseToReaderAction, also
-           self-issued and never pinned (ZRNext). Removing the
-           ~observedCurrent disjunct is the mutant (recipe 16): it re-enables
-           the zombie branch below and TLC reports NoZombieRevoke. *)
+           self-issued and never pinned (ZRNext). Dropping the
+           ~observedCurrent conjunct is one mutant (recipe 16) and dropping the
+           issuedNow disjunction is the other (recipe 30): each re-enables a
+           zombie branch below and TLC reports NoZombieRevoke. *)
         /\ \/ iss = ag
-           \/ ~observedCurrent[ag][art]
+           \/ /\ ~observedCurrent[ag][art]
+              /\ (issuedNow \/ mesiState[art][ag] \notin MorE)
         /\ zombieRevoke' = (zombieRevoke
                             \/ (iss /= ag
                                 /\ mesiState[art][ag] \in MorE
-                                /\ observedCurrent[ag][art]))
+                                /\ (observedCurrent[ag][art] \/ ~issuedNow)))
         /\ mesiState' = [mesiState EXCEPT ![art][ag] = "I"]
         /\ version' = version
         /\ \A a2 \in RevokedMorE : ownerGeneration[a2] < MaxGen   (* finite bound *)
@@ -171,11 +195,12 @@ ZRTypeOK ==
 
 (* The headline property. No invalidation ever revoked a write claim it was not
    authority over -- a signal minted at one epoch and applied to a claim
-   established later. Scoped to a PEER-issued revoke landing on an M/E holder
-   whose observation is current: a self-release is the holder's own choice, and
-   a target already behind the announcement is exactly who the invalidation is
-   FOR. The whole inherited invariant set is re-checked alongside, to validate
-   that pinning the revoke breaks nothing the fence proved. *)
+   established later, or issued under a superseded coordinator epoch. Scoped to a
+   PEER-issued revoke landing on an M/E holder: a self-release is the holder's
+   own choice, and under the current coordinator epoch a target already behind
+   the announcement is exactly who the invalidation is FOR. The whole inherited
+   invariant set is re-checked alongside, to validate that pinning the revoke
+   breaks nothing the fence proved. *)
 NoZombieRevoke == zombieRevoke = FALSE
 
 ==========================================================================

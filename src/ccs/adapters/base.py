@@ -87,6 +87,7 @@ class CoherenceAdapterCore:
         validate_crash_recovery_config(self._crash_recovery, self.strategy)
         self.event_bus = event_bus if event_bus is not None else InMemoryEventBus()
         self._agents_by_name: dict[str, AgentBinding] = {}
+        self._register_lock: threading.Lock = threading.Lock()
         # Rate-limited crash-recovery sweep state (v0.9.0, KD-4). The sweep is
         # invoked from read()/write() via _maybe_sweep; _sweep_lock serializes
         # the check-then-set so concurrent callers (e.g. LangGraph parallel
@@ -102,11 +103,26 @@ class CoherenceAdapterCore:
         self._sweep_lock: threading.Lock = threading.Lock()
 
     def register_agent(self, name: str, *, now_tick: int = 0) -> UUID:
-        """Register one agent runtime and subscribe it to bus events."""
+        """Register one agent runtime and subscribe it to bus events.
+
+        A name has one runtime, also when several threads register it at once.
+        """
         existing = self._agents_by_name.get(name)
         if existing is not None:
             return existing.agent_id
+        with self._register_lock:
+            existing = self._agents_by_name.get(name)
+            if existing is not None:
+                return existing.agent_id
+            agent_id = self._bind_runtime(name)
+        # After the lock: a log callback that registers an agent holds the
+        # registry, and the heartbeat waits for the registry.
+        if self._crash_recovery.enabled:
+            self.coordinator.record_heartbeat(agent_id=agent_id, now_tick=now_tick)
+        return agent_id
 
+    def _bind_runtime(self, name: str) -> UUID:
+        """Give a new name its runtime, subscribed before any thread can find it."""
         agent_id = uuid5(NAMESPACE_URL, f"ccs-agent:{name}")
         self._agent_names[agent_id] = name
         runtime = AgentRuntime(
@@ -130,8 +146,6 @@ class CoherenceAdapterCore:
             ),
         )
         self._agents_by_name[name] = AgentBinding(name=name, agent_id=agent_id, runtime=runtime)
-        if self._crash_recovery.enabled:
-            self.coordinator.record_heartbeat(agent_id=agent_id, now_tick=now_tick)
         return agent_id
 
     def register_artifact(
@@ -310,7 +324,8 @@ class CoherenceAdapterCore:
         copy = binding.runtime.cache.get(artifact_id)
         if artifact is None or copy is None or copy.local_version < artifact.version:
             return True
-        # An interrupt can land after a copy's version is stored and before its text.
+        # An interrupt can land in the registry's commit after it stored the new
+        # text and before the new version.
         return binding.runtime.content(artifact_id) != self.registry.get_content(artifact_id)
 
     def _holds_a_grant(self, binding: AgentBinding, artifact_id: UUID) -> bool:

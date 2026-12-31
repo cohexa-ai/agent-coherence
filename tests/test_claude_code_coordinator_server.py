@@ -10972,9 +10972,9 @@ _CONTRACT_STATEMENTS: tuple[tuple[str, str], ...] = (
         "that placeholder itself. It is no content's hash, and only a commit replaces it",
     ),
     (
-        "no read records a claim on the Postgres store",
-        "on a coordinator that [keeps its state in Postgres](#keeping-coordinator-state-in-postgres), "
-        "or one older than this release",
+        "no later read records a claim on an older coordinator",
+        "on a coordinator from before 0.18.0, or on one from 0.18.0 that "
+        "[keeps its state in Postgres](#keeping-coordinator-state-in-postgres)",
     ),
     (
         "the first touches that leave a file with no content claim",
@@ -11347,18 +11347,40 @@ def test_a_read_during_an_edit_records_nothing(coordinator, client: _Client, rea
     assert _recorded_content(coordinator) == _hash("v2")
 
 
-@pytest.mark.parametrize("ended_by", ["a-failed-edit", "the-end-of-the-turn", "crash-recovery"])
+@pytest.mark.parametrize("ended_by", [
+    "a-failed-edit", "the-end-of-the-turn", "crash-recovery", "a-take-over-cut-off", "a-take-over-cut-off-then-its-end",
+])
 def test_a_read_after_an_edit_that_ended_without_a_commit_records_nothing(
-    coordinator, client: _Client, ended_by: str,
+    coordinator, client: _Client, monkeypatch: pytest.MonkeyPatch, ended_by: str,
 ) -> None:
     """The version did not move and no claim stands, but the edit may have left
     a part of itself on disk. Only a commit records the content then."""
     editor, reader = str(uuid.uuid4()), str(uuid.uuid4())
-    assert client.post("/hooks/pre-edit", {"session_id": editor, "path": "plan.md"})[1].get("ok") is True
+    # Only a subagent can end; a stop without its id is the end of a turn.
+    who = {"session_id": editor, **({"agent_id": "a-subagent"} if ended_by.endswith("its-end") else {})}
+    edit = {**who, "path": "plan.md"}
+    assert client.post("/hooks/pre-edit", edit)[1].get("ok") is True
     if ended_by == "a-failed-edit":
-        client.post("/hooks/post-edit", {"session_id": editor, "path": "plan.md", "content_hash": None, "success": False})
+        client.post("/hooks/post-edit", {**edit, "content_hash": None, "success": False})
     elif ended_by == "the-end-of-the-turn":
-        client.post("/hooks/session-stop", {"session_id": editor})
+        client.post("/hooks/session-stop", who)
+    elif ended_by.startswith("a-take-over-cut-off"):
+        # Another session's edit ends this claim, and its own grant fails.
+        grant = coordinator.registry.set_agent_state
+
+        def no_new_claim(artifact_id: uuid.UUID, agent_id: uuid.UUID, state: MESIState, **kwargs: Any) -> Any:
+            if state is MESIState.EXCLUSIVE:
+                raise sqlite3.OperationalError("disk I/O error")
+            return grant(artifact_id, agent_id, state, **kwargs)
+
+        with monkeypatch.context() as cut_off:
+            cut_off.setattr(coordinator.registry, "set_agent_state", no_new_claim)
+            taken = client.post("/hooks/pre-edit", {"session_id": str(uuid.uuid4()), "path": "plan.md"})[1]
+        assert taken.get("ok") is not True, taken
+        states = coordinator.registry.get_state_map(coordinator.registry.lookup_artifact_id_by_name("plan.md"))
+        assert MESIState.EXCLUSIVE not in states.values(), states
+        if ended_by.endswith("its-end"):
+            assert client.post("/hooks/session-stop", {**who, "ended": True})[1]["ok"] is True
     else:
         # The editor died: the sweep, run an hour later, takes its claim back.
         assert coordinator.service.enforce_stable_grant_timeouts(
@@ -11531,6 +11553,39 @@ def test_a_first_read_overtaken_by_a_commit_answers_at_the_version_it_looked_at(
     })
     assert swapped["ok"] is False, swapped
     assert _recorded_content(coordinator) == _hash("v2")
+
+
+@pytest.mark.parametrize("has_read_it", [False, True], ids=["no-grant", "a-read-grant"])
+@pytest.mark.parametrize("fails_at", ["the-record", "the-look-after-it"])
+def test_a_first_read_whose_record_meets_a_store_fault_is_not_answered(
+    coordinator, client: _Client, monkeypatch: pytest.MonkeyPatch, fails_at: str, has_read_it: bool,
+) -> None:
+    """Another session's read of other bytes records them first, and the store
+    fails while this read finds that out. An answer would say that nothing is
+    recorded, so this one fails. Asked again, the session is told."""
+    from ccs.core.exceptions import CasRetryable
+
+    registry, reader = coordinator.registry, str(uuid.uuid4())
+    client.post("/hooks/pre-bash", {"session_id": str(uuid.uuid4()), "command": "cat plan.md"})
+    if has_read_it:
+        assert _hashed_read(client, reader, None)["registration"] is None
+
+    def no_store(*_: Any) -> Any:
+        raise CasRetryable(None, "08006")
+
+    with monkeypatch.context() as broken:
+        def another_read_then_the_fault() -> None:
+            _hashed_read(client, str(uuid.uuid4()), _hash("new"))
+            if fails_at == "the-record":
+                no_store()
+            broken.setattr(registry, "get_artifact_and_generation", no_store)
+
+        _just_before_the_record(broken, registry, another_read_then_the_fault)
+        failed = _hashed_read(client, reader, _hash("old"))
+    assert failed == {"ok": False, "reason": "internal: CasRetryable"}
+
+    assert _hashed_read(client, reader, _hash("old"))["hash_differs"] is True
+    assert _recorded_content(coordinator) == _hash("new")
 
 
 @pytest.mark.parametrize("grant", ["a-shell-read", "a-first-read", "a-later-read"])
@@ -22335,3 +22390,82 @@ def test_a_caller_naming_a_bound_peer_without_its_principal_can_heal_its_stale_v
         "did, and the second carries the hash of the recorded bytes, or any "
         "bytes when the record holds no content claim"
     ) in harm, harm
+
+
+# ----------------------------------------------------------------------
+# A restore that puts back recorded content still ends the reads of what it
+# replaced
+# ----------------------------------------------------------------------
+
+
+def _read_by_shell(desk: _PlanDesk, sid: str) -> None:
+    """A session reads the file with ``cat``. Strict mode denies the first one
+    of content that is not the recorded content and admits the next."""
+    for _ in range(2):
+        status, answer = desk.client.post(
+            "/hooks/pre-bash", {"session_id": sid, "command": "cat plan.md"})
+        assert status == 200, answer
+    assert not _denied(answer), answer
+
+
+def _restore_over_http(desk: _PlanDesk, sid: str, *, records_member: bool) -> dict:
+    """Damage ``plan.md`` outside the coordinator, have ``sid`` read that, and
+    put the captured bytes back the way a client that writes them itself does.
+    Returns the registration's answer."""
+    captured = desk.file.read_bytes()
+    restorer = str(uuid.uuid4())
+    status, checkpoint = desk.client.post("/workspace/checkpoint", {
+        "session_id": restorer, "name": "before", "window_min": 1.0, "window_max": 1.0,
+        "members": [{"member_path": "plan.md", "native_token": "v1",
+                     "fingerprint": _bytes_hash(captured), "captured_at": 1.0}],
+    })
+    assert status == 200 and checkpoint["ok"] is True, checkpoint
+    desk.file.write_bytes(b"damaged\n")
+    _read_by_shell(desk, sid)
+    desk.file.write_bytes(captured)
+    request = {"session_id": restorer, "checkpoint_id": checkpoint["checkpoint_id"]}
+    if records_member:
+        status, recorded = desk.client.post("/workspace/restore/member", {
+            **request, "member_path": "plan.md", "restore_outcome": "restored"})
+        assert status == 200 and recorded["ok"] is True, recorded
+    status, registered = desk.client.post("/workspace/restore/register", {
+        **request, "writes": [{"member_path": "plan.md", "fingerprint": _bytes_hash(captured)}]})
+    assert status == 200 and registered["ok"] is True, registered
+    return registered
+
+
+@pytest.mark.parametrize("records_member", [True, False], ids=["member_then_register", "register_only"])
+@pytest.mark.parametrize("met_by", ["read", "shell"])
+def test_an_edit_built_on_content_a_restore_replaced_is_refused_until_a_read(
+    plan_desk: _PlanDesk, met_by: str, records_member: bool
+) -> None:
+    first, reader = str(uuid.uuid4()), str(uuid.uuid4())
+    if met_by == "read":
+        plan_desk.read(first)
+    else:
+        _read_by_shell(plan_desk, first)
+
+    registered = _restore_over_http(plan_desk, reader, records_member=records_member)
+
+    # Read first: the content was recorded, so no version moves and the file is
+    # skipped. Shell first: none was, so the registration commits it.
+    assert registered["skipped"] == (["plan.md"] if met_by == "read" else [])
+    assert _denied(plan_desk.edit(reader)), "the edit was built on content that is gone"
+    assert plan_desk.read(reader)["status"] == "fresh"
+    assert plan_desk.edit(reader).get("ok") is True
+
+
+def test_a_warn_mode_reader_of_content_a_restore_replaced_is_told_at_its_next_read(
+    coordinator, client: _Client
+) -> None:
+    """As after a peer's commit: warn mode refuses nothing, and says at the
+    session's next read that its copy was out of date."""
+    desk = _PlanDesk(coordinator, client)
+    desk.file.write_bytes(b"v1\n")
+    desk.read(str(uuid.uuid4()))
+    reader = str(uuid.uuid4())
+    registered = _restore_over_http(desk, reader, records_member=True)
+    assert registered["skipped"] == ["plan.md"]
+    answer = desk.read(reader)
+    assert answer["status"] != "fresh", answer
+    assert desk.read(reader)["status"] == "fresh"

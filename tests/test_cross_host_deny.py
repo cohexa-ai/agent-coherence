@@ -9,10 +9,15 @@ examples/cross_host/ (Linux-only); that Host-check logic is unit-covered in
 tests/test_claude_code_bind_validation.py.
 """
 
+# ruff: noqa: F401, F811 - the coordinator that compares the epoch comes from the module that made it
+
 from __future__ import annotations
 
+import importlib.util
 import os
+import socket
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 
@@ -30,6 +35,8 @@ from ccs.cli._coherence_client import (
     resolve_remote_endpoint,
 )
 from ccs.core.exceptions import CasVersionConflict
+from tests.adapters.test_coherent_volume_epoch_token import _Desk, certificates, desk, desks
+from tests.tls_cert_helpers import requires_openssl
 
 
 @pytest.fixture
@@ -378,6 +385,47 @@ def test_slice2_baseline_stale_fire_without_effect_gate(
         stop_coordinator(coord_root)
 
 
+def _demo_main() -> ModuleType:
+    """The demo's module, loaded by path: the example is not on the import path."""
+    spec = importlib.util.spec_from_file_location(
+        "ccs_cross_host_demo_main",
+        Path(__file__).parent.parent / "examples" / "cross_host" / "main.py",
+    )
+    assert spec is not None and spec.loader is not None
+    demo_main = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(demo_main)
+    return demo_main
+
+
+def test_the_demo_reports_an_unreachable_coordinator_as_a_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    secret = tmp_path / "hook.secret"
+    secret.write_text("a" * 64 + "\n")
+    secret.chmod(0o600)
+    with socket.create_server(("127.0.0.1", 0)) as taken:
+        closed_port = taken.getsockname()[1]
+    settings = {
+        "COORDINATOR": "1", "HOST": "127.0.0.1", "PORT": str(closed_port), "SECRET_FILE": str(secret), "TLS": "",
+        "CA_FILE": "",
+    }
+    for name, value in settings.items():
+        monkeypatch.setenv(f"CCS_REMOTE_{name}", value)
+    assert _demo_main().main([]) == 1
+    assert "RESULT: FAIL" in capsys.readouterr().out
+
+
+@requires_openssl
+def test_the_demo_runs_on_a_coordinator_that_needs_a_number_with_every_commit(desk: _Desk) -> None:
+    """The container example serves from such a coordinator, and no job runs it."""
+    desk.compare()
+    demo = _demo_main()
+    demo._track(desk.endpoint)  # noqa: SLF001
+    assert demo._run_slices(lambda: desk.endpoint, baseline=True) is True  # noqa: SLF001
+    named = desk.named()
+    assert named and set(named) == {"5"}
+
+
 def test_main_baseline_flag_runs_negative_control_then_with_ccs(
     tmp_path: Path, fast_cfg: LifecycleConfig, monkeypatch: pytest.MonkeyPatch, capsys
 ) -> None:
@@ -397,19 +445,7 @@ def test_main_baseline_flag_runs_negative_control_then_with_ccs(
     monkeypatch.setenv("CCS_REMOTE_COORDINATOR", "0")
     monkeypatch.delenv("CCS_REMOTE_COORDINATOR")
 
-    # Import lazily so the test file does not depend on the example being on
-    # the import path at collection time.
-    import importlib.util
-
-    spec = importlib.util.spec_from_file_location(
-        "ccs_cross_host_demo_main",
-        Path(__file__).parent.parent / "examples" / "cross_host" / "main.py",
-    )
-    assert spec is not None and spec.loader is not None
-    demo_main = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(demo_main)
-
-    rc = demo_main.main(["--baseline"])
+    rc = _demo_main().main(["--baseline"])
     out = capsys.readouterr().out
     assert rc == 0, f"--baseline should exit 0 on a green run, got {rc}; output:\n{out}"
     assert "Negative control" in out, "baseline phase must be labeled in output"

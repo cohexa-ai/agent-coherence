@@ -66,6 +66,23 @@ transient state, miscounts the rows it removed, deletes a peer's row, or
 refuses on a peer's write grant. The scenario MUST FAIL each, naming the
 obligation dropped.
 
+Six stubs give the liveness-source scenario its teeth: one keeps its callers'
+ticks and declares the store's clock, one does the reverse, one declares
+nothing, one declares half a record, and two stamp every heartbeat anew when
+the store is opened. The scenario MUST FAIL each, and pass the stub that keeps
+its own clock and says so.
+
+The scenario that judges holders from a process whose clock is an hour out has
+stubs of its own, on a SQLite file a second process can open. Two store the
+ticks they are sent, one of them on a store an hour ahead of this machine. Two
+sweep by the caller's clock, each wrong at one end only, and a third judges
+only transient states by it. One records a reclaim at the caller's time, one
+answers for the store's clock with the caller's, and one never sweeps.
+
+The scenario that counts the commits a store decides has a stub for each call
+that commits: one sends a refused commit a second time, one a commit that won.
+The scenario MUST FAIL each, and pass the stub that sends each commit once.
+
 The compare-outside-the-transaction stub (:class:`_CompareOutsideTxnRegistry`)
 gives the basis window scenario its teeth. It is a real SQLite registry whose
 commit under a basis runs the same named compare step and the same
@@ -73,31 +90,45 @@ compare-and-swap, but the compare in its own read and the commit in a later
 transaction. A writer on a second handle lands in between, and the scenario
 MUST FAIL it; the sequential basis scenarios still pass it, so the failure is
 the window's, not a broken stub's.
+
+The read-then-write stub (:class:`_ReadsThenWritesRegistry`) gives the
+two-writer race its teeth: it compares the version in one transaction and
+writes in the next, its own lock held throughout, so two writers on one handle
+never meet. Its factory reports no ``db_path``, as a database server's would,
+and says ``opens_one_store``: the race MUST open a second handle and FAIL it.
 """
 
 from __future__ import annotations
 
+import sqlite3
 import threading
 import time
+from collections.abc import Callable, Iterator
+from contextlib import closing, contextmanager
+from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import UUID
 
 import pytest
 
+from ccs.coordinator.backend_contract import BACKEND_SOURCED_LIVENESS, R18_LIVENESS_SOURCE, LivenessSource
 from ccs.coordinator.registry import ArtifactRegistry
 from ccs.coordinator.registry_protocol import (
     CLAIM_CAPTURE_TRIGGERS,
     BasisCasResult,
     BasisMoved,
     CasResult,
+    LivenessThresholds,
     basis_comparands,
     forget_refusal,
 )
 from ccs.coordinator.sqlite_registry import SqliteArtifactRegistry
-from ccs.core.exceptions import STALE_READ_GENERATION_REASON, ForgetRefused, StaleReadGeneration
+from ccs.core.exceptions import STALE_READ_GENERATION_REASON, CasRetryable, ForgetRefused, StaleReadGeneration
 from ccs.core.states import MESIState
-from ccs.core.types import CasCorruption, ConflictDetail, MultiCommitConflict
+from ccs.core.types import CasCorruption, CommitAllEntry, ConflictDetail, MultiCommitConflict
 from ccs.testing.backend_conformance import kit
 from ccs.testing.backend_conformance.kit import RegistryFactory
 
@@ -373,6 +404,380 @@ def test_causeless_reclaim_stub_fails_reclaim_cause_scenario() -> None:
     )
 
 
+class _OwnClockRegistry(ArtifactRegistry):
+    """An in-memory registry that stamps its own clock and says so, as one
+    whose store keeps the time does."""
+
+    liveness_record = BACKEND_SOURCED_LIVENESS
+
+    def store_clock(self) -> int:
+        return int(time.time())
+
+    def record_heartbeat(self, agent_id: UUID, now_tick: int) -> None:
+        super().record_heartbeat(agent_id, self.store_clock())
+
+    def set_agent_state(self, *args: object, tick: int = 0, **kwargs: object) -> None:
+        super().set_agent_state(*args, tick=self.store_clock(), **kwargs)  # type: ignore[arg-type]
+
+    def set_agent_transient(self, *args: object, entered_tick: int, **kwargs: object) -> None:
+        super().set_agent_transient(*args, entered_tick=self.store_clock(), **kwargs)  # type: ignore[arg-type]
+
+
+class _ClaimsTheStoresClock(ArtifactRegistry):
+    """Keeps its callers' ticks and declares that its store keeps the time."""
+
+    liveness_record = BACKEND_SOURCED_LIVENESS
+    store_clock = _OwnClockRegistry.store_clock
+
+
+class _HidesItsOwnClock(_OwnClockRegistry):
+    """Stamps its own clock and declares its callers' ticks."""
+
+    liveness_record = R18_LIVENESS_SOURCE
+
+
+class _DeclaresNoClock(ArtifactRegistry):
+    """A registry class written before the record was asked for."""
+
+    liveness_record = None
+
+
+class _HalfDeclaredClock(ArtifactRegistry):
+    """Names its source and leaves out what the record must also state."""
+
+    liveness_record = SimpleNamespace(source=LivenessSource.CALLER_TICKS)
+
+
+@dataclass
+class _OneRegistryFactory:
+    """Mints ``registry_class``, once per call, with no way to reopen it."""
+
+    registry_class: type[ArtifactRegistry]
+
+    def __call__(self) -> ArtifactRegistry:
+        return self.registry_class()
+
+    def close_all(self) -> None:
+        return None
+
+    @property
+    def db_path(self) -> Path | None:
+        return None
+
+
+class _RestampingFactory(_OneRegistryFactory):
+    """Its store sets every heartbeat to the present as it is opened, so a
+    holder that fell silent before a restart is alive again after it."""
+
+    def reopen(self, registry: ArtifactRegistry) -> ArtifactRegistry:
+        beats = registry._heartbeat_by_agent  # noqa: SLF001 - test stub reaches in
+        beats.update(dict.fromkeys(beats, int(time.time())))
+        return registry
+
+
+def test_a_registry_that_keeps_its_own_clock_and_says_so_passes_the_liveness_scenario() -> None:
+    """The stub is not broken everywhere: only a wrong declaration fails it.
+    With no way to reopen it, the kit says that check does not apply."""
+    reopened = kit.assert_declared_liveness_source_matches_contract(_OneRegistryFactory(_OwnClockRegistry))
+    assert reopened is kit.ReopenCheck.NOT_APPLICABLE
+    kit.assert_sweep_reclaim_records_its_cause(_OneRegistryFactory(_OwnClockRegistry))
+
+
+@pytest.mark.parametrize("stub", [_ClaimsTheStoresClock, _HidesItsOwnClock])
+def test_a_registry_that_declares_the_wrong_clock_fails_the_kit(stub: type[ArtifactRegistry]) -> None:
+    """THE TEETH for the liveness-source scenario: a sweep trusts the record,
+    so a wrong one ends live holders or keeps dead ones. The reclaim's own
+    stamp is held to it too."""
+    factory = _OneRegistryFactory(stub)
+    with pytest.raises(AssertionError, match="the grant stamp reads .* declares LivenessSource"):
+        kit.assert_declared_liveness_source_matches_contract(factory)
+    with pytest.raises(AssertionError, match="reclamation slot"):
+        kit.assert_sweep_reclaim_records_its_cause(factory)
+
+
+@pytest.mark.parametrize("stub", [_DeclaresNoClock, _HalfDeclaredClock])
+def test_a_registry_with_no_whole_liveness_record_is_told_what_to_declare(stub: type[ArtifactRegistry]) -> None:
+    """An outside backend that passed before the record was asked for fails
+    here, so the message must be enough to fix it. The explicit override is
+    held to the same shape."""
+    with pytest.raises(AssertionError) as undeclared:
+        kit.assert_declared_liveness_source_matches_contract(_OneRegistryFactory(stub))
+    with pytest.raises(AssertionError) as overridden:
+        kit.assert_declared_liveness_source_matches_contract(
+            _OneRegistryFactory(ArtifactRegistry), contract_record=_HalfDeclaredClock.liveness_record
+        )
+    for message in (str(undeclared.value), str(overridden.value)):
+        for needed in (
+            "liveness_record", "LivenessSource.CALLER_TICKS", "LivenessSource.BACKEND_SOURCED",
+            "survives_authority_failover",
+        ):
+            assert needed in message, message
+
+
+def test_an_explicit_record_stands_in_for_the_classs_own() -> None:
+    for record in (R18_LIVENESS_SOURCE, None):
+        kit.assert_declared_liveness_source_matches_contract(_OneRegistryFactory(ArtifactRegistry), contract_record=record)
+    with pytest.raises(AssertionError, match="the grant stamp reads"):
+        kit.assert_declared_liveness_source_matches_contract(
+            _OneRegistryFactory(_ClaimsTheStoresClock), contract_record=BACKEND_SOURCED_LIVENESS
+        )
+
+
+@pytest.mark.parametrize("stub", [ArtifactRegistry, _OwnClockRegistry])
+def test_a_store_that_stamps_anew_when_opened_fails_the_kit(stub: type[ArtifactRegistry]) -> None:
+    """Under either clock. For a store that keeps its own, the kit lets a
+    second pass first, or the new stamp would equal the one it replaced."""
+    with pytest.raises(AssertionError, match="changed when the store was opened again"):
+        kit.assert_declared_liveness_source_matches_contract(_RestampingFactory(stub))
+
+
+def _machine_seconds() -> int:
+    """The machine's clock, read past ``time.time``, so a process whose
+    ``time.time`` is wrong still gets the right answer from this store."""
+    return int(datetime.now(timezone.utc).timestamp())
+
+
+class _FileKeepsTheTime(SqliteArtifactRegistry):
+    """A SQLite registry that stands in for a store with a clock of its own:
+    it stamps that clock whatever tick it is sent, and sweeps by it."""
+
+    liveness_record = BACKEND_SOURCED_LIVENESS
+
+    def store_clock(self) -> int:
+        return _machine_seconds()
+
+    def stamp(self, sent: int) -> int:
+        return self.store_clock()
+
+    def sweep_now(self) -> int:
+        return self.store_clock()
+
+    def record_heartbeat(self, agent_id: UUID, now_tick: int) -> None:
+        super().record_heartbeat(agent_id, self.stamp(now_tick))
+
+    def set_agent_state(self, *args: object, tick: int = 0, **kwargs: object) -> None:
+        super().set_agent_state(*args, tick=self.stamp(tick), **kwargs)  # type: ignore[arg-type]
+
+    def set_agent_transient(self, *args: object, entered_tick: int, **kwargs: object) -> None:
+        super().set_agent_transient(*args, entered_tick=self.stamp(entered_tick), **kwargs)  # type: ignore[arg-type]
+
+    def sweep_candidates(self, thresholds: LivenessThresholds) -> list[tuple[UUID, UUID]]:
+        pairs = [(artifact, agent) for artifact in self.artifact_ids() for agent in self.get_state_map(artifact)]
+        return [pair for pair in pairs if self._due(*pair, thresholds)]
+
+    def sweep_pair(self, artifact_id: UUID, agent_id: UUID, thresholds: LivenessThresholds) -> str | None:
+        if not self._due(artifact_id, agent_id, thresholds):
+            return None
+        self.set_agent_state(artifact_id, agent_id, MESIState.INVALID, trigger="reclaim_heartbeat")
+        return "reclaim_heartbeat"
+
+    def _due(self, artifact_id: UUID, agent_id: UUID, thresholds: LivenessThresholds) -> bool:
+        if self.get_agent_state(artifact_id, agent_id) not in _M_OR_E:
+            return False
+        return self.sweep_now() - (self.last_heartbeat_tick(agent_id) or 0) > thresholds.heartbeat_timeout
+
+
+class _FileKeepsTheTicksItIsSent(_FileKeepsTheTime):
+    def stamp(self, sent: int) -> int:
+        return sent
+
+
+class _FileAnHourAheadKeepsTheTicksItIsSent(_FileKeepsTheTicksItIsSent):
+    """A caller an hour ahead of this machine would agree with this store."""
+
+    def store_clock(self) -> int:
+        return _machine_seconds() + 3_600
+
+
+class _FileSweepsByAFastCaller(_FileKeepsTheTime):
+    """Wrong only for a caller whose clock runs ahead."""
+
+    def sweep_now(self) -> int:
+        return max(int(time.time()), self.store_clock())
+
+
+class _FileSweepsByASlowCaller(_FileKeepsTheTime):
+    """Wrong only for a caller whose clock runs behind."""
+
+    def sweep_now(self) -> int:
+        return min(int(time.time()), self.store_clock())
+
+
+class _FileEndsATransientByTheCallersClock(_FileKeepsTheTime):
+    """The end of a transient takes the grant with it and is no reclaim, so
+    nothing is reported."""
+
+    def sweep_candidates(self, thresholds: LivenessThresholds) -> list[tuple[UUID, UUID]]:
+        for artifact, agent in [(artifact, agent) for artifact in self.artifact_ids() for agent in self.get_state_map(artifact)]:
+            entered = self.get_transient_tick(artifact, agent)
+            if entered is not None and int(time.time()) - entered > thresholds.transient_timeout:
+                self.set_agent_state(artifact, agent, MESIState.INVALID, trigger="timeout")
+        return super().sweep_candidates(thresholds)
+
+
+class _FileRecordsAReclaimAtTheCallersTime(_FileKeepsTheTime):
+    def set_agent_state(self, *args: object, trigger: str = "unknown", **kwargs: object) -> None:
+        if trigger != "reclaim_heartbeat":
+            return super().set_agent_state(*args, trigger=trigger, **kwargs)
+        kwargs["tick"] = int(time.time())
+        return SqliteArtifactRegistry.set_agent_state(self, *args, trigger=trigger, **kwargs)  # type: ignore[arg-type]
+
+
+class _FileAnswersWithTheCallersClock(_FileKeepsTheTime):
+    def store_clock(self) -> int:
+        return int(time.time())
+
+
+class _FileNeverSweeps(_FileKeepsTheTime):
+    def sweep_candidates(self, thresholds: LivenessThresholds) -> list[tuple[UUID, UUID]]:
+        return []
+
+
+def _open_file_store(registry_class: type[_FileKeepsTheTime], path: Path) -> _FileKeepsTheTime:
+    """A handle on the file from any process, beside the test's own."""
+    with kit._without_the_single_writer_lock():  # noqa: SLF001 - two handles on one file
+        return registry_class(path)
+
+
+def _set_heartbeat_back(path: Path, agent_id: UUID, seconds: int) -> None:
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute("UPDATE heartbeats SET last_tick = last_tick - ? WHERE agent_id = ?", (seconds, agent_id.hex))
+
+
+@dataclass
+class _OneFileStore:
+    """The factory and the arm of one stub class, over one file."""
+
+    registry_class: type[_FileKeepsTheTime]
+    path: Path
+
+    def check(self) -> None:
+        registry = _open_file_store(self.registry_class, self.path)
+        try:
+            kit.assert_liveness_is_backend_sourced(lambda: registry, self.arm())
+        finally:
+            registry.close()
+
+    def arm(self) -> kit.StoreClockArm:
+        return kit.StoreClockArm(
+            open_registry=partial(_open_file_store, self.registry_class, self.path),
+            set_heartbeat_back=partial(_set_heartbeat_back, self.path),
+        )
+
+
+def test_a_store_that_keeps_the_time_passes_under_callers_an_hour_out(tmp_path: Path) -> None:
+    """The stub is not broken everywhere, so what fails below is the clock."""
+    _OneFileStore(_FileKeepsTheTime, tmp_path / "store.db").check()
+
+
+@pytest.mark.parametrize(
+    ("stub", "found"),
+    [
+        (_FileKeepsTheTicksItIsSent, "3600 seconds ahead.*the grant stamp reads"),
+        (_FileAnHourAheadKeepsTheTicksItIsSent, "3600 seconds ahead.*the grant stamp reads"),
+        (_FileSweepsByAFastCaller, "3600 seconds ahead.*ended the grant of the holder that had just sent"),
+        (_FileEndsATransientByTheCallersClock, "3600 seconds ahead.*ended the grant of the holder that had just sent"),
+        (_FileSweepsByASlowCaller, "3600 seconds behind.*left the holder that had stopped sending"),
+        (_FileRecordsAReclaimAtTheCallersTime, "3600 seconds ahead.*the reclaim is recorded as"),
+        (_FileAnswersWithTheCallersClock, "3600 seconds ahead.*store_clock.. answered"),
+        (_FileNeverSweeps, "3600 seconds ahead.*left the holder that had stopped sending"),
+    ],
+)
+def test_a_store_that_lets_a_callers_clock_in_fails_the_kit(
+    stub: type[_FileKeepsTheTime], found: str, tmp_path: Path
+) -> None:
+    """THE TEETH: each lets a caller's clock decide in one place, and the
+    failure says which way the caller's clock was out and what it did."""
+    with pytest.raises(AssertionError, match=f"(?s){found}"):
+        _OneFileStore(stub, tmp_path / "store.db").check()
+
+
+def test_a_registry_that_keeps_its_callers_ticks_is_sent_to_the_scenario_for_it() -> None:
+    """Judging it by a store's clock would fail it for being what it says it is."""
+    arm = kit.StoreClockArm(open_registry=ArtifactRegistry, set_heartbeat_back=lambda *_args: None)
+    with pytest.raises(AssertionError, match="assert_declared_liveness_source_matches_contract"):
+        kit.assert_liveness_is_backend_sourced(_OneRegistryFactory(ArtifactRegistry), arm)
+
+
+def test_a_run_too_slow_to_judge_is_reported_as_one_and_not_as_a_wrong_clock(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(kit, "_LONGEST_RUN_SEC", -1)
+    with pytest.raises(AssertionError, match="cannot tell"):
+        _OneFileStore(_FileKeepsTheTime, tmp_path / "store.db").check()
+
+
+class _CountingStore:
+    """A store that counts the commits it decides, behind a registry that sends
+    each commit once."""
+
+    def __init__(self) -> None:
+        self._store = ArtifactRegistry()
+        self.decided = 0
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._store, name)
+
+    def commit_cas(self, artifact_id: UUID, agent_id: UUID, **given: object) -> object:
+        return self.send(partial(self._store.commit_cas, artifact_id, agent_id, **given))
+
+    def commit_cas_if_basis(self, basis: dict[UUID, int], artifact_id: UUID, agent_id: UUID, **given: object) -> object:
+        return self.send(partial(self._store.commit_cas_if_basis, basis, artifact_id, agent_id, **given))
+
+    def commit_all(self, agent_id: UUID, entries: dict[UUID, CommitAllEntry]) -> object:
+        return self.send(partial(self._store.commit_all, agent_id, entries))
+
+    def send(self, commit: partial) -> object:
+        self.decided += 1
+        return commit()
+
+
+@dataclass
+class _SendsSomeAgain(_CountingStore):
+    """Sends a commit made through ``call`` a second time when it won, or when
+    it was refused."""
+
+    call: str
+    when_refused: bool
+
+    def __post_init__(self) -> None:
+        super().__init__()
+
+    def send(self, commit: partial) -> object:
+        answer = super().send(commit)
+        refused = isinstance(answer, (ConflictDetail, MultiCommitConflict, BasisMoved))
+        if commit.func.__name__ == self.call and refused is self.when_refused:
+            super().send(commit)
+        return answer
+
+
+class _CountsLate(_CountingStore):
+    """Counts a commit after its basis was found unmoved."""
+
+    def send(self, commit: partial) -> object:
+        answer = commit()
+        self.decided += not isinstance(answer, BasisMoved)
+        return answer
+
+
+def _check_commits_are_decided_once(registry: _CountingStore) -> None:
+    kit.assert_arbitration_path_has_zero_retries(lambda: registry, lambda: registry.decided)
+
+
+def test_a_registry_that_sends_each_commit_once_passes() -> None:
+    _check_commits_are_decided_once(_CountingStore())
+
+
+@pytest.mark.parametrize("when_refused", [True, False], ids=["refused", "won"])
+@pytest.mark.parametrize("call", ["commit_cas", "commit_cas_if_basis", "commit_all"])
+def test_a_registry_that_sends_a_commit_again_by_itself_fails_the_kit(call: str, when_refused: bool) -> None:
+    with pytest.raises(AssertionError, match=f"the store decided 2 commits for one {call} "):
+        _check_commits_are_decided_once(_SendsSomeAgain(call, when_refused))
+
+
+def test_a_count_that_leaves_a_commit_out_is_not_taken_for_a_commit_sent_again() -> None:
+    with pytest.raises(AssertionError, match=r"commits_decided\(\) did not count one commit_cas_if_basis "):
+        _check_commits_are_decided_once(_CountsLate())
+
+
 def test_torn_pair_stub_fails_pair_atomicity_scenario() -> None:
     """THE TEETH for the pair-atomicity scenario. A backend serving
     ``get_artifact_and_generation`` as two independent reads MUST FAIL the kit —
@@ -495,6 +900,21 @@ class _OneStoreFactory:
     @property
     def db_path(self) -> Path | None:
         return None
+
+
+class _IgnoresMustBeNew(ArtifactRegistry):
+    """Decides a batch by its versions alone, as a backend does that does not
+    know the mark."""
+
+    def commit_all(self, agent_id, writes, **kwargs):  # type: ignore[no-untyped-def]
+        unmarked = {artifact_id: replace(entry, must_be_new=False) for artifact_id, entry in writes.items()}
+        return super().commit_all(agent_id, unmarked, **kwargs)
+
+
+def test_a_store_that_ignores_must_be_new_fails_the_scenario_for_it() -> None:
+    """It would land a new file over what a peer's first read recorded."""
+    with pytest.raises(AssertionError, match="a member that must be new landed over recorded content"):
+        kit.assert_commit_all_refuses_a_recorded_member_that_must_be_new(_OneStoreFactory(_IgnoresMustBeNew))
 
 
 def test_pairless_cas_stub_fails_commit_cas_pair_scenario() -> None:
@@ -1025,6 +1445,43 @@ def test_degraded_stub_fence_reject_leg_still_holds() -> None:
     kit.assert_fence_rejects_superseded_read_generation(_DegradedFactory())
 
 
+@pytest.mark.parametrize(
+    ("damage", "failure"),
+    [
+        ("DELETE FROM session_pins", "did NOT survive a re-open"),
+        ("UPDATE artifacts SET content_hash = 'other'", "not the pinned version and its hash"),
+    ],
+    ids=["the sessions end", "the hash changes"],
+)
+def test_a_store_damaged_as_its_handle_closes_fails_the_restart_scenario(
+    tmp_path: Path, damage: str, failure: str
+) -> None:
+    """The restart closes the handle that opened the session: a second handle
+    opened beside it would still find what that close loses."""
+    factory = kit.SqliteFactory(tmp_path, retain_versions=False)
+    reopen = factory.reopen
+
+    def damage_and_reopen(registry: SqliteArtifactRegistry) -> SqliteArtifactRegistry:
+        registry._conn.execute(damage)  # noqa: SLF001 - the degradation
+        return reopen(registry)
+
+    factory.reopen = damage_and_reopen  # type: ignore[method-assign]
+    try:
+        with pytest.raises(AssertionError, match=failure):
+            kit.assert_declared_restart_survival(factory, kit.RestartDeclaration.SURVIVES_HASH_ONLY)
+    finally:
+        factory.close_all()
+
+
+def test_a_store_that_keeps_bodies_cannot_declare_hash_only(tmp_path: Path) -> None:
+    factory = kit.SqliteFactory(tmp_path)
+    try:
+        with pytest.raises(AssertionError, match="declared SURVIVES_HASH_ONLY but"):
+            kit.assert_declared_restart_survival(factory, kit.RestartDeclaration.SURVIVES_HASH_ONLY)
+    finally:
+        factory.close_all()
+
+
 class _CompareOutsideTxnRegistry(SqliteArtifactRegistry):
     """A degraded SQLite backend: the basis is compared in its own read and the
     target committed in a later transaction. Same compare step, same
@@ -1052,16 +1509,38 @@ class _CompareOutsideTxnRegistry(SqliteArtifactRegistry):
             )
 
 
-class _CompareOutsideTxnFactory:
-    """Mints :class:`_CompareOutsideTxnRegistry` handles over one store, as the
-    kit's SQLite factory does, and closes them all."""
+class _ReadsThenWritesRegistry(SqliteArtifactRegistry):
+    """A degraded SQLite backend: a commit compares the version it reads, then
+    writes in a later transaction that compares nothing. The handle's lock is
+    held throughout, so only a writer on a SECOND handle can meet it."""
 
-    def __init__(self, tmp_path: Path) -> None:
-        self._path = tmp_path / "compare-outside-txn.db"
-        self._handles: list[_CompareOutsideTxnRegistry] = []
+    def commit_cas(  # type: ignore[override]
+        self, artifact_id: UUID, agent_id: UUID, *, expected_version: int, content_hash: str, **_: object
+    ) -> CasResult:
+        with self._lock:
+            current = self.get_artifact(artifact_id)
+            if current.version != expected_version:
+                return ConflictDetail("version_mismatch", current.version)
+            time.sleep(0.05)  # the other writer reads in here
+            landed = replace(current, version=expected_version + 1, content_hash=content_hash)
+            self.set_artifact_and_content(artifact_id, landed, "", last_writer=agent_id)
+            return landed, []
 
-    def __call__(self) -> _CompareOutsideTxnRegistry:
-        reg = _CompareOutsideTxnRegistry(self._path)
+
+class _ServerStoreFactory:
+    """Mints ``stub`` handles over one store and closes them all. It names no
+    file, as the factory of a database server cannot, and says instead that
+    every call opens the same store."""
+
+    opens_one_store = True
+    db_path = None
+
+    def __init__(self, stub: Callable[[Path], SqliteArtifactRegistry], tmp_path: Path) -> None:
+        self._stub, self._path = stub, tmp_path / "stub.db"
+        self._handles: list[SqliteArtifactRegistry] = []
+
+    def __call__(self) -> SqliteArtifactRegistry:
+        reg = self._stub(self._path)
         self._handles.append(reg)
         return reg
 
@@ -1070,9 +1549,17 @@ class _CompareOutsideTxnFactory:
             reg.close()
         self._handles.clear()
 
-    @property
-    def db_path(self) -> Path | None:
-        return self._path
+
+@pytest.mark.usefixtures("two_writer_store")
+def test_reads_then_writes_stub_fails_the_two_writer_race(tmp_path: Path) -> None:
+    """THE TEETH for the two-writer race, and for ``opens_one_store``: on one
+    handle the stub's own lock would order the writers, and it would pass."""
+    factory = _ServerStoreFactory(_ReadsThenWritesRegistry, tmp_path)
+    try:
+        with pytest.raises(AssertionError, match="must elect exactly one winner"):
+            kit.assert_cas_arbitration_one_winner(factory)
+    finally:
+        factory.close_all()
 
 
 @pytest.mark.usefixtures("two_writer_store")
@@ -1080,13 +1567,120 @@ def test_compare_outside_txn_stub_fails_the_basis_window_scenario(tmp_path: Path
     """THE TEETH for the basis window: a commit whose compare runs outside its
     own transaction lets a second handle's writer land between the compare and
     the compare-and-swap, and the kit MUST FAIL it, naming that window."""
-    factory = _CompareOutsideTxnFactory(tmp_path)
+    factory = _ServerStoreFactory(_CompareOutsideTxnRegistry, tmp_path)
     try:
         with pytest.raises(AssertionError) as excinfo:
             kit.assert_peer_cannot_land_between_basis_compare_and_commit(factory)
     finally:
         factory.close_all()
     assert "landed between the basis compare and the commit" in str(excinfo.value)
+
+
+@pytest.mark.usefixtures("two_writer_store")
+def test_a_hold_that_keeps_every_writer_off_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Such a hold keeps the peer out of the window by itself, so the same
+    broken stub would pass."""
+    factory = _ServerStoreFactory(_CompareOutsideTxnRegistry, tmp_path)
+
+    @contextmanager
+    def the_whole_store(_target: UUID) -> Iterator[Callable[[], bool]]:
+        with closing(sqlite3.connect(tmp_path / "stub.db", isolation_level=None)) as holder:
+            holder.execute("BEGIN IMMEDIATE")
+            yield lambda: True
+
+    factory.hold_basis_write = the_whole_store  # type: ignore[attr-defined]
+    monkeypatch.setattr(kit, "_BASIS_WAIT_BOUND", 1.0, raising=False)
+    try:
+        with pytest.raises(AssertionError, match="cannot tell: the hold keeps every writer off"):
+            kit.assert_peer_cannot_land_between_basis_compare_and_commit(factory)
+    finally:
+        factory.close_all()
+
+
+class _SlowToCommitRegistry(SqliteArtifactRegistry):
+    def commit_cas_if_basis(self, *args: object, **cas: object) -> BasisCasResult:
+        time.sleep(0.2)
+        return super().commit_cas_if_basis(*args, **cas)  # type: ignore[arg-type]
+
+
+@pytest.mark.usefixtures("two_writer_store")
+def test_no_writer_outlives_a_window_scenario_that_breaks(tmp_path: Path) -> None:
+    """The factory closes its handles next, so a commit still running would
+    meet a closed one."""
+    factory = _ServerStoreFactory(_SlowToCommitRegistry, tmp_path)
+
+    @contextmanager
+    def nobody_answers(_target: UUID) -> Iterator[Callable[[], bool]]:
+        def is_stopped() -> bool:
+            raise ConnectionError("the monitor is gone")
+
+        yield is_stopped
+
+    factory.hold_basis_write = nobody_answers  # type: ignore[attr-defined]
+    before = set(threading.enumerate())
+    try:
+        with pytest.raises(ConnectionError, match="the monitor is gone"):
+            kit.assert_peer_cannot_land_between_basis_compare_and_commit(factory)
+        assert set(threading.enumerate()) <= before
+    finally:
+        factory.close_all()
+
+
+class _RefusesOnceRegistry(SqliteArtifactRegistry):
+    """Correct, but its first commit is refused before it changes anything, as
+    a server refuses one that it could not order or that waited too long."""
+
+    refused = False
+
+    def commit_cas(self, artifact_id: UUID, *args: object, **cas: object) -> CasResult:
+        if not self.refused:
+            self.refused = True
+            raise CasRetryable(artifact_id, "40001")
+        return super().commit_cas(artifact_id, *args, **cas)  # type: ignore[arg-type]
+
+
+@pytest.mark.usefixtures("two_writer_store")
+def test_a_commit_the_store_asks_to_send_again_is_sent_again_in_the_two_writer_race(tmp_path: Path) -> None:
+    factory = _ServerStoreFactory(_RefusesOnceRegistry, tmp_path)
+    try:
+        kit.assert_cas_arbitration_one_winner(factory)
+    finally:
+        factory.close_all()
+
+
+@pytest.mark.usefixtures("two_writer_store")
+def test_hash_only_survival_needs_a_factory_that_can_close_the_first_handle(tmp_path: Path) -> None:
+    """A second handle beside the first would find whatever a close loses."""
+    factory = _ServerStoreFactory(partial(SqliteArtifactRegistry, retain_versions=False), tmp_path)
+    try:
+        with pytest.raises(AssertionError, match=r"cannot tell: .* needs reopen\(registry\)"):
+            kit.assert_declared_restart_survival(factory, kit.RestartDeclaration.SURVIVES_HASH_ONLY)
+    finally:
+        factory.close_all()
+
+
+class _AFilePerCallFactory(_ServerStoreFactory):
+    """It has a file to name, and still opens a new store at every call."""
+
+    opens_one_store = False
+
+    @property
+    def db_path(self) -> Path:  # type: ignore[override]
+        return self._path
+
+    def __call__(self) -> SqliteArtifactRegistry:
+        self._path = self._path.with_name(f"{len(self._handles)}.db")
+        return super().__call__()
+
+
+def test_a_factory_that_opens_a_new_store_at_every_call_can_declare_its_sessions_lost(tmp_path: Path) -> None:
+    factory = _AFilePerCallFactory(SqliteArtifactRegistry, tmp_path)
+    try:
+        with pytest.raises(AssertionError, match="can only declare LOST"):
+            kit.assert_declared_restart_survival(factory, kit.RestartDeclaration.SURVIVES)
+        kit.assert_declared_restart_survival(factory, kit.RestartDeclaration.LOST)
+    finally:
+        factory.close_all()
 
 
 @pytest.mark.usefixtures("two_writer_store")
@@ -1102,7 +1696,7 @@ def test_compare_outside_txn_stub_still_passes_the_sequential_basis_scenarios(
     ):
         store_dir = tmp_path / scenario.__name__
         store_dir.mkdir()
-        factory = _CompareOutsideTxnFactory(store_dir)
+        factory = _ServerStoreFactory(_CompareOutsideTxnRegistry, store_dir)
         try:
             scenario(factory)
         finally:

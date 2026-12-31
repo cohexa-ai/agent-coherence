@@ -38,6 +38,13 @@ from ccs.testing.backend_conformance.kit import (
     SqliteFactory,
 )
 
+# What the kit can say about each arm's stamps across a reopen: an in-memory
+# store has nothing to open again.
+_REOPEN = {
+    "in_memory": kit.ReopenCheck.NOT_APPLICABLE,
+    "sqlite": kit.ReopenCheck.STAMPS_KEPT,
+}
+
 # Arm id → (factory builder, declared restart disposition). The declaration is
 # the arm's HONEST tier statement: sqlite re-homes session_meta/pins durably
 # (SURVIVES); in-memory is process-scoped (LOST — NOT a Tier-1/HA claim).
@@ -120,6 +127,10 @@ def test_commit_all_refusals_carry_each_members_generation_pair(factory: Registr
     kit.assert_commit_all_refusals_carry_each_members_generation_pair(factory)
 
 
+def test_commit_all_refuses_a_recorded_member_that_must_be_new(factory: RegistryFactory) -> None:
+    kit.assert_commit_all_refuses_a_recorded_member_that_must_be_new(factory)
+
+
 def test_fenced_persist_raise_carries_the_generation_pair(factory: RegistryFactory) -> None:
     kit.assert_fenced_persist_raise_carries_the_generation_pair(factory)
 
@@ -157,12 +168,13 @@ def test_capture_never_mixes_a_batch(factory: RegistryFactory) -> None:
 
 
 # ---------------------------------------------------------------------------
-# R18 — declared liveness source matches the Unit-4 contract + observed behavior.
+# R18 — declared liveness source matches the contract + observed behavior.
 # ---------------------------------------------------------------------------
 
 
-def test_declared_liveness_source_matches_contract(factory: RegistryFactory) -> None:
-    kit.assert_declared_liveness_source_matches_contract(factory)
+def test_declared_liveness_source_matches_contract(factory: RegistryFactory, request: pytest.FixtureRequest) -> None:
+    reopened = kit.assert_declared_liveness_source_matches_contract(factory)
+    assert reopened is _REOPEN[request.node.callspec.params["factory"]]
 
 
 # ---------------------------------------------------------------------------
@@ -175,3 +187,13 @@ def test_declared_restart_survival(
     factory: RegistryFactory, declared_restart: RestartDeclaration
 ) -> None:
     kit.assert_declared_restart_survival(factory, declared_restart)
+
+
+def test_these_registries_are_exempt_from_the_epoch_scenarios(factory: RegistryFactory) -> None:
+    """Neither compares the coordinator epoch a commit names: it labels each
+    store with a value that nothing advances, and has one coordinator, which no
+    other can outlive. What would let one in by accident is a declaration, so
+    this fails with it, and the three scenarios are owed from then on."""
+    registry = factory()
+    assert not getattr(registry, "compares_coordinator_epoch", False)
+    assert not hasattr(registry, "advance_epoch")

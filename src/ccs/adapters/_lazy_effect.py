@@ -505,12 +505,17 @@ _LAZY_RETURNED = (
     "gate() with idempotency_key= drops what effect= returns, so effect= must "
     "do its work when called; it returned {kind!r}, "
 )
-_REJECTED_ONLY_IF = "rejected only if the target shows it did not happen and cannot still happen"
+_SETTLE_ONLY_AS = (
+    "confirmed only if it was applied, rejected only if the target shows it did "
+    "not happen and cannot still happen (a search or a list that can lag behind "
+    "is no proof); when you cannot tell, leave the key unknown, do not run the "
+    "effect under any key, and report the key"
+)
 _LAZY_CLOSED = (
     "which gate() closed. effect= may have done work before it returned or "
     "while gate() closed it, and work it handed to a task, a thread or an "
     "executor may still be running, so the key's record stays unknown: settle "
-    f"it by what the effect's target shows once that work can have finished, {_REJECTED_ONLY_IF}"
+    f"it by what the effect's target shows once that work can have finished, {_SETTLE_ONLY_AS}"
 )
 # A generator that ignores GeneratorExit runs the rest when it is collected,
 # which can be when the caller drops this error: so the settle waits until
@@ -523,8 +528,8 @@ _LAZY_MAY_STILL_RUN = (
     "handler that caught this error, drop every reference to it, to what it "
     "awaited and to this error, then several times over call gc.collect() and "
     "let a running event loop end what it took over), "
-    f"then settle it by what the effect's target shows, {_REJECTED_ONLY_IF}, "
-    "while the volume that began the key is open or through the named reconciler"
+    "then, while the volume that began the key is open or through the named "
+    f"reconciler, settle it by what the effect's target shows, {_SETTLE_ONLY_AS}"
 )
 
 

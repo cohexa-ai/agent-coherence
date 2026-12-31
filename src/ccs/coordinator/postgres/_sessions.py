@@ -62,6 +62,16 @@ def _reap_handle(key: str) -> str:
     return hashlib.sha256(bytes.fromhex(key)).hexdigest()
 
 
+def _unknown_artifact_rejection(missing: str, epoch: str) -> VersionedReadRejection:
+    return VersionedReadRejection(
+        reason=UNKNOWN_ARTIFACT_REASON,
+        artifact_id=UUID(hex=missing),
+        requested_version=0,
+        current_version=None,
+        coordinator_epoch=epoch,
+    )
+
+
 class _SessionMixin(_ConnectionMixin):
     """The session members. The composing class's constructor starts
     ``_captured`` empty."""
@@ -87,29 +97,25 @@ class _SessionMixin(_ConnectionMixin):
         given an ``owner``, bind the session to it, in one call: the cut is one
         read, so it never mixes a batch's members from before and after it. A
         missing artifact returns ``VersionedReadRejection`` naming the lowest
-        missing id, and nothing is written."""
+        missing id, and nothing is written.
+
+        The coordinator epoch is read first, in the same hold, so
+        ``coordinator_epoch`` then answers a number no later than the cut: an
+        advance between the two leaves the cut with the number before it."""
         session_key = _session_key(session_token)
         keys = sorted({_key(artifact_id) for artifact_id in read_set})
         tick = None if created_at_tick is None else _require_int("created_at_tick", created_at_tick)
         params = (session_key, keys, _hex(owner), tick)
         with self._lock:
+            epoch = self._refresh_epoch()
             ((missing, ids, versions),) = self._mutate(_CALL_CAPTURE, [UUID(hex=key) for key in keys], params)
             # Only a session with an owner row is ever listed, so only its
             # token is worth keeping.
             if missing is None and owner is not None:
                 self._captured[_reap_handle(session_key)] = session_token
         if missing is not None:
-            return self._unknown_artifact_rejection(missing)
+            return _unknown_artifact_rejection(missing, epoch)
         return {UUID(hex=member): version for member, version in zip(ids or (), versions or ())}
-
-    def _unknown_artifact_rejection(self, missing: str) -> VersionedReadRejection:
-        return VersionedReadRejection(
-            reason=UNKNOWN_ARTIFACT_REASON,
-            artifact_id=UUID(hex=missing),
-            requested_version=0,
-            current_version=None,
-            coordinator_epoch=self.coordinator_epoch,
-        )
 
     def get_session_cut(self, session_token: str) -> dict[UUID, int] | None:
         """The session's pinned versions, or None when it has no pins."""

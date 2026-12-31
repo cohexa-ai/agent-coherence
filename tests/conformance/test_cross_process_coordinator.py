@@ -37,6 +37,7 @@ import time
 import urllib.error
 import uuid
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -173,6 +174,51 @@ def _child_read_then_race_commit(ctx, workspace_str: str, session_id: str, paylo
     )
     result["_pre_read_version"] = version
     return result
+
+
+def _read_with_epoch(endpoint: CoordinatorEndpoint, session_id: str) -> tuple[int, str]:
+    """The file's version, and the coordinator epoch to name with a commit of it."""
+    body = {"session_id": session_id, "path": _PATH, "want_coordinator_epoch": True}
+    answer = post(endpoint, "/hooks/pre-read", body)
+    return _version_of(answer), answer["coordinator_epoch"]
+
+
+def _commit_naming(endpoint: CoordinatorEndpoint, session_id: str, read: tuple[int, str], payload: str) -> dict:
+    version, epoch = read
+    commit = {"content_hash": sha256_hex(payload.encode()), "expected_version": version, "epoch_token": epoch}
+    return post(endpoint, "/hooks/post-edit-cas", {"session_id": session_id, "path": _PATH, **commit})
+
+
+@dataclass(frozen=True)
+class _Drill:
+    """What the clients and the operator beside them tell each other, as files."""
+
+    root: Path
+
+    @property
+    def met(self) -> Path:
+        """A client was refused over the operator's advance."""
+        return self.root / "a-client-met-an-advance"
+
+    @property
+    def over(self) -> Path:
+        """The operator advances no more."""
+        return self.root / "the-operator-is-done"
+
+
+def _child_commits_beside_an_operator(ctx, drill: _Drill, session_id: str, times: int) -> list[dict]:
+    """Read, commit at that version and under that number, and after a refusal
+    read again: every answer, until ``times`` commits have landed and the
+    operator is done."""
+    endpoint = resolve_endpoint(drill.root)
+    ctx.barrier_wait()
+    answers: list[dict] = []
+    while sum(answer.get("ok", False) for answer in answers) < times or not drill.over.exists():
+        read = _read_with_epoch(endpoint, session_id)
+        answers.append(_commit_naming(endpoint, session_id, read, f"{session_id}:{len(answers)}"))
+        if answers[-1].get("reason") == "epoch_stale":
+            drill.met.touch()
+    return answers
 
 
 def _child_commit_expect_unavailable(ctx, workspace_str: str, session_id: str) -> str:
@@ -579,9 +625,11 @@ def postgres_workspace(tmp_path: Path, postgres_store: AppRoleStore) -> Iterator
 
 
 @pytest.fixture
-def postgres_workspace_no_sweep(tmp_path: Path, postgres_store: AppRoleStore) -> Iterator[_OnPostgres]:
-    """``coordinator_workspace_no_sweep`` on the store."""
-    yield _OnPostgres(_spawn(tmp_path, sweep_interval_sec=0, heartbeat_timeout_sec=600), postgres_store)
+def postgres_workspace_quiet_sweep(tmp_path: Path, postgres_store: AppRoleStore) -> Iterator[_OnPostgres]:
+    """``coordinator_workspace_no_sweep`` on the store. A Postgres start with
+    the sweep off is refused, so this one sweeps and finds nothing due: its
+    shortest threshold is far past any run."""
+    yield _OnPostgres(_spawn(tmp_path, sweep_interval_sec=0.2, heartbeat_timeout_sec=600), postgres_store)
     stop_coordinator(tmp_path)
 
 
@@ -613,16 +661,16 @@ def _run_on_postgres(on_postgres: _OnPostgres, scenario: Callable[[Path], None])
 
 @pytest.mark.real_substrate
 def test_two_client_processes_racing_commits_exactly_one_wins_on_postgres(
-    postgres_workspace_no_sweep: _OnPostgres,
+    postgres_workspace_quiet_sweep: _OnPostgres,
 ) -> None:
-    _run_on_postgres(postgres_workspace_no_sweep, _racing_commits_exactly_one_wins)
+    _run_on_postgres(postgres_workspace_quiet_sweep, _racing_commits_exactly_one_wins)
 
 
 @pytest.mark.real_substrate
 def test_pessimistic_holder_blocks_occ_committer_with_other_holder_on_postgres(
-    postgres_workspace_no_sweep: _OnPostgres,
+    postgres_workspace_quiet_sweep: _OnPostgres,
 ) -> None:
-    _run_on_postgres(postgres_workspace_no_sweep, _holder_blocks_occ_committer)
+    _run_on_postgres(postgres_workspace_quiet_sweep, _holder_blocks_occ_committer)
 
 
 @pytest.mark.real_substrate
@@ -639,9 +687,138 @@ def test_zombie_after_peer_commit_sees_version_mismatch_on_postgres(postgres_wor
 
 @pytest.mark.real_substrate
 def test_coordinator_killed_mid_run_yields_typed_unavailable_on_postgres(
-    postgres_workspace_no_sweep: _OnPostgres,
+    postgres_workspace_quiet_sweep: _OnPostgres,
 ) -> None:
-    _run_on_postgres(postgres_workspace_no_sweep, _killed_coordinator_answers_typed_unavailable)
+    _run_on_postgres(postgres_workspace_quiet_sweep, _killed_coordinator_answers_typed_unavailable)
+
+
+# --- the coordinator epoch, through the coordinator and its store -----------------
+
+_CLIENTS, _COMMITS_EACH, _ADVANCES_AT_MOST = 3, 8, 10
+
+
+def _advance_as_operator(root: Path) -> None:
+    """The shipped command, beside the coordinator that serves this workspace."""
+    command = ["--root", str(root), "--advance-epoch", "--reason", "a drill"]
+    done = subprocess.run(
+        [sys.executable, "-m", "ccs.cli.coherence_coordinator", *command], capture_output=True, text=True, timeout=60
+    )
+    assert done.returncode == 0, done.stderr
+
+
+def _advance_until_a_client_met_it(drill: _Drill) -> None:
+    try:
+        for _ in range(_ADVANCES_AT_MOST):
+            _advance_as_operator(drill.root)
+            if drill.met.exists():
+                return
+        pytest.fail("cannot tell: no commit met an advance")
+    finally:
+        drill.over.touch()
+
+
+def _reasons_clients_were_refused_for(root: Path, *, operator: Callable[[_Drill], None]) -> set[str]:
+    """Clients commit the same file at once beside ``operator``. The file ends
+    at one version for each commit that landed."""
+    drill = _Drill(root)
+    clients = [ContenderSpec(_child_commits_beside_an_operator, (drill, _sid(), _COMMITS_EACH)) for _ in range(_CLIENTS)]
+    with ThreadPoolExecutor(1) as beside:
+        done = beside.submit(operator, drill)
+        outcomes = ProcessRaceHarness(timeout_sec=60.0).race(clients).outcomes
+        done.result()
+    assert not [one.error for one in outcomes if one.error]
+    answers = [answer for one in outcomes for answer in one.value]
+    version, _epoch = _read_with_epoch(resolve_endpoint(root), _sid())
+    assert version == 1 + sum(answer.get("ok", False) for answer in answers)
+    return {answer["reason"] for answer in answers if not answer.get("ok")}
+
+
+def _no_epoch_refusal_without_an_advance(root: Path) -> None:
+    refused = _reasons_clients_were_refused_for(root, operator=lambda drill: drill.over.touch())
+    assert refused == {"version_mismatch"}, "every refusal is a peer's commit, and some client met one"
+
+
+def _refused_after_an_advance_until_read_again(root: Path) -> None:
+    endpoint, session_id = resolve_endpoint(root), _sid()
+    read = _read_with_epoch(endpoint, session_id)
+    _advance_as_operator(root)
+    refused = [_commit_naming(endpoint, session_id, read, "mine") for _ in range(2)]
+    again = _read_with_epoch(endpoint, session_id)
+    assert int(read[1]) < int(again[1]) and read[0] == again[0]
+    for answer in refused:
+        assert (answer["ok"], answer["reason"]) == (False, "epoch_stale")
+        assert answer["epochs"] == {"named": read[1], "store": again[1]}
+    landed = _commit_naming(endpoint, session_id, again, "mine")
+    assert (landed["ok"], landed["version"]) == (True, read[0] + 1)
+
+
+def _a_batch_names_the_number_its_session_began_under(root: Path) -> None:
+    """A session begun after the advance answers a newer number, and the batch
+    of the first one still rests on the cut that one began with."""
+    endpoint, session_id = resolve_endpoint(root), _sid()
+
+    def ask(route: str, token: str | None = None, **fields: object) -> dict:
+        session = {"session_id": session_id, **({"session_token": token} if token else {})}
+        return post(endpoint, route, {**session, **fields})
+
+    _read_with_epoch(endpoint, session_id)
+    begun = ask("/session/begin", read_set=[_PATH])
+    _advance_as_operator(root)
+    other = ask("/session/begin", read_set=[_PATH])
+    write = {"path": _PATH, "content": "mine\n"}
+    refused = ask("/session/commit_all", begun["session_token"], writes=[write], epoch_token=begun["coordinator_epoch"])
+    epochs = {"named": begun["coordinator_epoch"], "store": other["coordinator_epoch"]}
+    member = refused["per_artifact"][_PATH]
+    assert (member["reason"], member["current_version"], member["epochs"]) == ("epoch_stale", 1, epochs), refused
+    landed = ask("/session/commit_all", other["session_token"], writes=[write], epoch_token=other["coordinator_epoch"])
+    assert landed["versions"] == {_PATH: 2}
+
+
+def _a_denied_read_carries_what_the_next_commit_needs(root: Path) -> None:
+    endpoint, reader, peer = resolve_endpoint(root), _sid(), _sid()
+    held = _read_with_epoch(endpoint, reader)
+    assert _commit_naming(endpoint, peer, _read_with_epoch(endpoint, peer), "the peer's")["ok"]
+    body = {"session_id": reader, "path": _PATH, "content_hash": sha256_hex(b"the peer's"), "want_coordinator_epoch": True}
+    denied = post(endpoint, "/hooks/pre-read", body)
+    assert denied["hookSpecificOutput"]["permissionDecision"] == "deny", denied
+    assert _commit_naming(endpoint, reader, held, "mine")["reason"] == "version_mismatch"
+    landed = _commit_naming(endpoint, reader, (_version_of(denied), denied["coordinator_epoch"]), "mine")
+    assert (landed["ok"], landed["version"]) == (True, 3)
+
+
+@pytest.mark.real_substrate
+@pytest.mark.parametrize("scenario", [
+    _no_epoch_refusal_without_an_advance,
+    _refused_after_an_advance_until_read_again,
+    _a_batch_names_the_number_its_session_began_under,
+], ids=lambda scenario: scenario.__name__.strip("_"))
+def test_clients_that_name_the_number_they_were_answered_with_on_postgres(
+    scenario: Callable[[Path], None], postgres_workspace_quiet_sweep: _OnPostgres
+) -> None:
+    _run_on_postgres(postgres_workspace_quiet_sweep, scenario)
+
+
+@pytest.mark.real_substrate
+def test_clients_land_every_commit_while_an_operator_advances_on_postgres(
+    postgres_workspace_quiet_sweep: _OnPostgres,
+) -> None:
+    def scenario(root: Path) -> None:
+        refused = _reasons_clients_were_refused_for(root, operator=_advance_until_a_client_met_it)
+        assert "epoch_stale" in refused and refused <= {"version_mismatch", "epoch_stale"}
+
+    _run_on_postgres(postgres_workspace_quiet_sweep, scenario)
+
+
+@pytest.mark.real_substrate
+def test_a_denied_read_carries_what_the_next_commit_needs_on_postgres(
+    tmp_path: Path, postgres_store: AppRoleStore
+) -> None:
+    write_start_policy(tmp_path, (_PATH,))
+    root = _spawn(tmp_path, sweep_interval_sec=0.2, heartbeat_timeout_sec=600)
+    try:
+        _run_on_postgres(_OnPostgres(root, postgres_store), _a_denied_read_carries_what_the_next_commit_needs)
+    finally:
+        stop_coordinator(root)
 
 
 # ---------------------------------------------------------------------------

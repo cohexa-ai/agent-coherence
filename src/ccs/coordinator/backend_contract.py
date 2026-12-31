@@ -18,7 +18,8 @@ this module names the CONTRACT that surface must satisfy for a
 backend to host the atomic boundary: which members participate in the
 single-writer atomic step (:data:`MEMBER_CLASSIFICATION`, with the effect verbs
 classified apart in :data:`EFFECT_CLASSIFICATION`), what that atomic step
-IS (:data:`R9_ATOMIC_BOUNDARY`), the conformance tiers (:class:`Tier`), the
+IS (:data:`R9_ATOMIC_BOUNDARY`), the conformance tiers (:class:`Tier`) and what
+one backend declares at its tier (:class:`BackendTierRecord`), the
 statelessness re-home inventory (:data:`STATELESSNESS_INVENTORY`), and the
 liveness / epoch / content / credential / identity obligations (R18, R12, R13,
 R14, R15).
@@ -48,8 +49,11 @@ boundary), R10 (tiers), R11 (state inventory), R12 (epoch monotonicity), R13
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
+from typing import NamedTuple
+
+from ccs.core.substrate import DurabilityRegime
 
 # ---------------------------------------------------------------------------
 # R8 — member classification enum + map
@@ -111,8 +115,8 @@ class MemberContract:
 # (+15 methods) and ForeignWriteDetection (+9 methods), classified against the CoordinatorService call sites. The
 # ATOMIC_CLASS members are the ones the service touches INSIDE its atomic
 # mutation paths (``write`` / ``commit`` / ``commit_cas`` under ``abort_guard``;
-# ``invalidate``; ``release_to_reader``; the same-lock
-# ``enforce_stable_grant_timeouts`` sweep; the
+# ``invalidate``; ``release_to_reader``; the sweep of stale write grants, the
+# same-lock ``enforce_stable_grant_timeouts`` or the backend's own; the
 # session capture). INDEPENDENT members are individually-durable mutations that
 # do not compose into the R9 RMW. READ_ONLY members never mutate.
 #
@@ -167,7 +171,10 @@ _MEMBER_CONTRACTS: tuple[MemberContract, ...] = (
         "(version-CAS + other_holder + fence per member) then applies EVERY member "
         "or NONE, in one serialized step (sqlite: one BEGIN IMMEDIATE; in-memory: "
         "one _lock hold with snapshot-restore). All-or-nothing -- a partial "
-        "batch is never observable (NoPartialPublish). Returns a MultiCasResult; "
+        "batch is never observable (NoPartialPublish). A member marked "
+        "must_be_new whose row has recorded content is refused as a version "
+        "mismatch in that step, because a first read records content without "
+        "moving the version. Returns a MultiCasResult; "
         "the aggregated invalidation broadcasts only after the commit. A genuinely "
         "new atomic op, never a loop of commit_cas. Each refused member's "
         "ConflictDetail carries that member's own captured_generation and "
@@ -190,7 +197,9 @@ _MEMBER_CONTRACTS: tuple[MemberContract, ...] = (
         "message unchanged; the conformance kit certifies the pair on the raise, "
         "and a race in the kit, which alternates a concurrent reclaim with the "
         "committer's own re-capture, fails a raise whose pair was read after "
-        "the fence decided.",
+        "the fence decided. A service on a registry that names commit_held in "
+        "one_step_operations (HeldCommitStore), as the Postgres registry does, "
+        "sends that one call instead, and the fence is one of its checks.",
     ),
     MemberContract(
         "set_agent_state",
@@ -255,8 +264,12 @@ _MEMBER_CONTRACTS: tuple[MemberContract, ...] = (
         "commit_cas / invalidate / release_to_reader). It is the boundary's "
         "serialization + fail-shut "
         "seam: a watchdog-aborted mutation fails closed at the write lock instead "
-        "of landing as a phantom write. A backend re-homing the boundary must "
-        "provide the equivalent atomic-or-abort envelope. Its keyword-only "
+        "of landing as a phantom write. It orders the callers of one registry "
+        "and no others: on the Postgres registry it holds that registry's own "
+        "lock, and each call made inside it is a transaction of its own. So a "
+        "backend must provide the same envelope for its own callers, and must "
+        "decide inside one atomic step whatever has to hold against a writer "
+        "that uses another registry on the store. Its keyword-only "
         "deadline bounds the wait for that envelope (#238): past it the guard "
         "raises RegistryLockTimeout having run nothing, so a request-thread "
         "read answers without the registry instead of blocking on a peer's "
@@ -267,8 +280,8 @@ _MEMBER_CONTRACTS: tuple[MemberContract, ...] = (
         MemberClass.INDEPENDENT,
         "base",
         "Writes a (trigger, tick) reclamation slot for one pair, in its OWN "
-        "transaction. NOT the sweep's write: enforce_stable_grant_timeouts does "
-        "not call it, because set_agent_state records a sweep reclaim's slot in "
+        "transaction. NOT the sweep's write: neither the coordinator's sweep nor "
+        "a backend's own calls it, because set_agent_state records a sweep reclaim's slot in "
         "the same write as the M/E->INVALID transition — a separate write that "
         "failed or was cut short after the reclaim would leave an INVALID pair "
         "/status reads as a plain release, and the next sweep skips an INVALID "
@@ -288,12 +301,23 @@ _MEMBER_CONTRACTS: tuple[MemberContract, ...] = (
         "atomic mutation loop of write/commit (to invalidate peers) and by the "
         "same-lock sweep to enumerate M/E holders and re-check single-writer. Its "
         "consistency with the concurrent grant transitions is what the boundary "
-        "serializes; a backend must serve it inside the same atomic step. "
+        "serializes: on the in-memory and SQLite registries the caller's "
+        "abort_guard hold does it. The Postgres registry answers this call in a "
+        "statement of its own and decides again under the artifact's anchor: "
+        "commit_cas reads the holders there, and a grant that would make a second "
+        "writer is refused by a unique index. A backend must decide inside its "
+        "atomic step, whatever this call answered. "
         "An opted-in write's holder check (write(..., if_unheld=True)) also "
         "reads it before the first state write: a service-layer precondition "
-        "whose atomicity with the grant comes from reading it inside the write "
-        "path's abort_guard hold, so a cross-host backend must re-home that read "
-        "into the same critical section as the grant it decides.",
+        "whose atomicity with the grant comes from the write path's abort_guard "
+        "hold, so it holds among the writers of one service. A backend that is "
+        "to serve several coordinators must check and grant in one call. A "
+        "registry whose store does names acquire_write in one_step_operations "
+        "(WriteAcquireStore), as the Postgres registry does: a write there is "
+        "that one call and does not read this member, so of two coordinators "
+        "asked for a free file one is refused, naming the other's writer. A "
+        "fetch still reads it and grants in a later call. More than one "
+        "coordinator on a tenant is not supported all the same.",
     ),
     # ---- INDEPENDENT (base) -----------------------------------------------
     MemberContract(
@@ -331,8 +355,10 @@ _MEMBER_CONTRACTS: tuple[MemberContract, ...] = (
         "record_heartbeat",
         MemberClass.INDEPENDENT,
         "base",
-        "Records a grant-holder's liveness tick (max(prev, incoming)). A liveness "
-        "INPUT the same-lock sweep reads, but written on its own outside any "
+        "Records that an agent is alive: the caller's tick, as max(prev, incoming), "
+        "where liveness_record says the registry keeps its callers' ticks, or the "
+        "backend's own time where it says the backend keeps the time. A liveness "
+        "INPUT the sweep reads, but written on its own outside any "
         "atomic mutation — individually durable, not part of the boundary. Its "
         "authoritative-source obligation is R18, not atomicity.",
     ),
@@ -462,7 +488,10 @@ _MEMBER_CONTRACTS: tuple[MemberContract, ...] = (
         "refuses with ForgetRefused (a ValueError), deleting nothing, while "
         "the identity holds an EXCLUSIVE or MODIFIED row; the coordinator "
         "treats any other error from it as a fault. A row that records a "
-        "sweep reclaim stays, left INVALID. Not part of the boundary: it "
+        "sweep reclaim stays, left INVALID. So does, on a backend whose "
+        "record_first_content records, the last row whose read_generation is "
+        "still the owner generation, on an artifact at version 1 with no "
+        "content recorded. Not part of the boundary: it "
         "never removes a write grant, the only row other_holder arbitrates "
         "on, and the fence row it removes belongs to an identity that sends "
         "nothing more. That is also its obligation on the caller: a deleted "
@@ -477,8 +506,11 @@ _MEMBER_CONTRACTS: tuple[MemberContract, ...] = (
         "base",
         "PROPERTY (not a method) — included explicitly per the #133 "
         "property-omission lesson. Read (never written by the service) on the "
-        "read-fence and session paths to stamp results with the coordinator "
-        "incarnation. READ_ONLY as a registry SURFACE; its re-home disposition is "
+        "read-fence and session paths to stamp results with the epoch they were "
+        "read under. It does no I/O: a store that keeps the epoch answers the "
+        "number it last read, and moves it only through its own capability "
+        "(CoordinatorEpochStore), never through a member of this surface. "
+        "READ_ONLY as a registry SURFACE; its re-home disposition is "
         "the strongest MUST_REHOME (R12) — the classification and the "
         "statelessness disposition are orthogonal axes.",
     ),
@@ -531,7 +563,8 @@ _MEMBER_CONTRACTS: tuple[MemberContract, ...] = (
         "get_transient_map",
         MemberClass.READ_ONLY,
         "base",
-        "Reads all transients for an artifact (enforce_transient_timeouts scan). "
+        "Reads all transients for an artifact (the scan of enforce_transient_timeouts, "
+        "the pass over a registry that keeps its callers' ticks). "
         "Non-mutating.",
     ),
     MemberContract(
@@ -707,9 +740,15 @@ _MEMBER_CONTRACTS: tuple[MemberContract, ...] = (
         "Non-mutating; a lock-only select that serves a read-only open. "
         "The giver fence built on it is a service-layer precondition, not a "
         "registry leg: its atomicity with the write comes from the service "
-        "reading it inside the write path's abort_guard hold, so a cross-host "
-        "backend must re-home that read into the same critical section as the "
-        "write it fences.",
+        "reading it inside the write path's abort_guard hold, so it holds among "
+        "the writers of one service. A backend that is to serve several "
+        "coordinators must read the record in the call that writes. The "
+        "Postgres registry does so for a write grant and for the commit under "
+        "it, in the calls acquire_write (WriteAcquireStore) and commit_held "
+        "(HeldCommitStore) name, so a giver whose handoff landed through "
+        "another coordinator is refused. A compare-and-swap commit still reads "
+        "the record first and lands in a later call. More than one coordinator "
+        "on a tenant is not supported all the same.",
     ),
     # ---- INDEPENDENT / READ_ONLY (sqlite_extended) ------------------------
     MemberContract(
@@ -766,10 +805,10 @@ _MEMBER_CONTRACTS: tuple[MemberContract, ...] = (
         "sqlite_extended",
         "Closes the durable connection. Lifecycle, not a registry mutation; a "
         "networked backend's equivalent is disconnect, outside the boundary. "
-        "The SQLite registry's close is terminal. The Postgres registry's "
-        "drops its connection and its next call reconnects, so a call made "
-        "after close, such as one from a handler that outlived a shutdown "
-        "drain, still reaches the store.",
+        "It is terminal on both registries that have it. A later call that needs "
+        "the store raises, such as one from a handler that outlived a shutdown "
+        "drain: the Postgres registry opens no new connection for it, so it "
+        "cannot write to the store.",
     ),
     MemberContract(
         "peek_preemption_notice",
@@ -927,7 +966,8 @@ The coordinator's bind gate
 (:func:`ccs.coordinator.backend_selection.open_selected_registry`) reads this
 map's names. Before it builds a backend, the backend's class hierarchy must
 declare every name here plus ``holds_writer_lock`` and ``fold_index_profile``,
-``complete = True``, and ``is_principal_store_shared`` as a bool. The two
+``complete = True``, ``is_principal_store_shared`` as a bool, and
+``liveness_record`` as a whole :class:`LivenessSourceObligation`. The three
 declarations must be plain class attributes: a property or a value set only on
 an instance is no declaration. The effect verbs are not required."""
 
@@ -1023,6 +1063,9 @@ class AtomicBoundary:
     liveness_eviction_note: str
     """Precision on where liveness eviction sits relative to the atomic RMW."""
 
+    anti_patterns: tuple[str, ...]
+    """Constructions that look like the one atomic step and are not."""
+
 
 R9_ATOMIC_BOUNDARY = AtomicBoundary(
     tuple_elements=(
@@ -1071,17 +1114,42 @@ R9_ATOMIC_BOUNDARY = AtomicBoundary(
         "compare."
     ),
     liveness_eviction_note=(
-        "Liveness EVICTION is a SEPARATE same-lock sweep "
-        "(enforce_stable_grant_timeouts), NOT read inside commit_cas's "
-        "transaction. It reclaims stale M/E grants (heartbeat / max-hold) and "
+        "Liveness EVICTION is a SEPARATE sweep, NOT read inside commit_cas's "
+        "transaction: a commit compares no stamp with a clock, so a holder past "
+        "every threshold commits until a sweep has moved its pair. The sweep "
+        "reclaims stale M/E grants (heartbeat / max-hold) and "
         "bumps owner_generation atomically with the M/E->INVALID transition — as "
         "does the voluntary invalidate release, to INVALID or to SHARED, so a "
         "release can never SUPPRESS "
-        "the epoch move by getting there before the sweep — both "
-        "serialized under the SAME registry lock as the atomic mutations. Per "
+        "the epoch move by getting there before the sweep. Where the stamps are "
+        "callers' ticks, the coordinator sweeps (enforce_stable_grant_timeouts) "
+        "under the SAME registry lock as the atomic mutations; where the backend "
+        "keeps the time, the backend judges and moves each pair in one atomic "
+        "step, serialized with the other writes of the pair's artifact. Per "
         "tier, a backend states whether liveness folds into the atomic RMW "
         "(Tier-1 may) or preserves the separate-sweep semantics WITH an equivalent "
         "serialization guarantee."
+    ),
+    anti_patterns=(
+        "A single UPDATE guarded by the version (UPDATE ... WHERE version = ?), "
+        "with the other checks added to the same statement. Its version check is "
+        "atomic: an UPDATE that waited for the row checks its conditions again on "
+        "the row as it now is. A check that reads another row, or this one again "
+        "in a subquery, is not atomic. At READ COMMITTED it reads the snapshot the "
+        "statement started with (PostgreSQL 18 manual, 13.2.1), and moving it into "
+        "a WITH part changes nothing, since all parts share that snapshot (7.8.4). "
+        "So the holder check misses a grant that landed while the statement "
+        "waited, and the check for a reclaimed claim misses a reclaim wherever it "
+        "reads a generation that way. The write then lands over a live grant, as "
+        "test_a_single_update_commits_over_a_live_grant shows in "
+        "tests/conformance/test_pg_three_leg_negative_controls.py. Instead, have "
+        "every such call write one shared row first, and decide in the statements "
+        "after it.",
+        "A merge in place of the decision: a CRDT, or last writer wins per field, "
+        "for the version, the grant state or the owner generation. Each of the "
+        "three would get a winner of its own, and those can be different writers, "
+        "so the result can be a state that no writer proposed. Merging content is "
+        "another matter, and this contract does not speak of it.",
     ),
 )
 
@@ -1139,7 +1207,8 @@ TIER_DECLARATIONS: dict[Tier, TierDeclaration] = {
             "The R9 boundary as ONE atomic RMW (multi-key transaction / atomic "
             "script): version-CAS + grant arbitration + read-generation fence "
             "arbitrated together, plus the same-lock liveness sweep semantics and "
-            "the durable snapshot-session surface."
+            "the durable snapshot-session surface. A version CAS is decided per "
+            "artifact, never per workspace, and a refused one moves nothing."
         ),
         guarantee_parity=(
             "Full SingleWriter + NoStaleApply parity with the shipped registry, "
@@ -1171,6 +1240,144 @@ TIER_DECLARATIONS: dict[Tier, TierDeclaration] = {
         ),
     ),
 }
+
+
+class Exemption(NamedTuple):
+    """Something a backend's record does not cover, and why."""
+
+    clause: str
+    reason: str
+
+
+@dataclass(frozen=True)
+class SessionBounds:
+    """How long one statement sent to a backend behind a connection may take. A
+    registry call can send more than one."""
+
+    lock_timeout_ms: int
+    """The longest one wait for a lock may take: it bounds the caller that waits."""
+
+    statement_timeout_ms: int
+    """The longest one statement may run, its waits included: it bounds the
+    caller that holds the lock."""
+
+    connect_timeout_s: int
+
+    tcp: tuple[tuple[str, int], ...]
+    """The keepalive and unanswered-send settings, as the driver is given them."""
+
+    needs_direct_connection: bool
+    """Whether the two timeouts hold only on a server connection the registry
+    keeps to itself, so not through a pooler that shares it."""
+
+
+@dataclass(frozen=True)
+class ThroughputBudget:
+    """How often one artifact was written in one measurement, and the setup it
+    came from. The figures are neither a limit nor a promise, and nothing fails
+    when a run is slower. A cycle is one read and one commit off it, and a win
+    is a cycle whose commit landed."""
+
+    non_goal: str
+    writers: int
+    offered_cycles_per_s: tuple[int, int]
+    """The lowest and the highest rate offered, by all writers together."""
+    cycle_p50_ms: float
+    cycle_p99_ms: tuple[float, float]
+    """The lowest and the highest p99 over those rates."""
+    full_speed_writers: tuple[int, ...]
+    full_speed_cycles_per_s: tuple[int, int]
+    """The range one artifact reached with no pause between cycles, at each
+    count in ``full_speed_writers``."""
+    full_speed_wins_per_s: tuple[tuple[int, float], ...]
+    """Wins with no pause between cycles, as (writers, wins)."""
+    neighbour_p99_ms: tuple[float, float]
+    """The p99 on another artifact: alone, and beside one written at full speed."""
+    provisional: bool
+    conditions: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class BackendTierRecord:
+    """What one backend declares at its tier: how it decides a commit, the setup
+    that was checked, and what was not.
+
+    A commit here is one that names the version it read: ``commit_cas``,
+    ``commit_cas_if_basis`` and each member of ``commit_all``.
+
+    A registry class carries its own as the class attribute ``tier_record``, so
+    it is read without a store. The bind gate requires none. :class:`Tier` says
+    what a tier may claim. A record claims only what it states, and
+    ``exemptions`` names what the tier asks for and this backend lacks, or what
+    nobody checked. ``None`` means that nobody measured the value, except where
+    a field says otherwise. Code may read any field; the longer strings are for
+    people."""
+
+    tier: Tier
+
+    engine: str
+    engine_version: str
+    """The version the registry's tests run on. A value measured on another
+    setup names that setup beside it, as ``throughput.conditions`` does."""
+
+    isolation_level: str
+    """The isolation level every call runs at."""
+
+    locking_discipline: str
+    """How commits and changes of an agent's state on one artifact are put in
+    order. It has to name what each of them writes, or locks for writing, in
+    the store before it decides: a row, or the whole store. An advisory lock
+    alone is not such an anchor."""
+
+    granularity: str
+    """What one decision covers."""
+
+    leg_order: tuple[str, ...]
+    """The refusals of ``commit_cas``, in the order they are checked; each member
+    of ``commit_all`` is checked in the same order. ``commit_cas_if_basis`` first
+    answers that its basis moved, and a commit under a write grant has refusals
+    of its own."""
+
+    holder_check: str
+    """How another agent's write grant is found. ``predicate``: one query finds
+    any other holder, whatever the number of agents. ``bounded_enumeration``:
+    each possible holder is named in the call, up to ``holder_check_limit``.
+    Neither word names a lock: ``locking_discipline`` says what keeps a new
+    holder out."""
+
+    holder_check_limit: int | None
+    """The most holders one check can name. ``None``: no limit."""
+
+    holder_key: str
+    """What the holder check reads."""
+
+    time_regime: str | None
+    """``clock_authoritative`` when the backend's own clock decides that a grant
+    ended, ``counter_authoritative`` when it has none and a counter decides.
+    ``None``: its callers' clock does. A commit compares no time under any."""
+
+    caller_timed: tuple[str, ...]
+    """What still carries the caller's time, stored as sent."""
+
+    server_nodes_tested: int
+    """How many database servers had to hold a commit before it was
+    acknowledged, in the setup that was tested."""
+
+    durability_regime: DurabilityRegime
+    """What an acknowledged commit survives while ``durability_facts`` hold."""
+
+    durability_facts: tuple[str, ...]
+    """The server settings ``durability_regime`` rests on."""
+
+    post_state_visible_before_durable: tuple[tuple[str, bool | None], ...]
+    """For each way a commit can be cut off, whether another connection can read
+    its result before the result is durable."""
+
+    session: SessionBounds | None
+    """``None``: the backend is behind no connection."""
+
+    throughput: ThroughputBudget | None
+    exemptions: tuple[Exemption, ...]
 
 
 # ---------------------------------------------------------------------------
@@ -1280,12 +1487,13 @@ STATELESSNESS_INVENTORY: tuple[StateItem, ...] = (
         "coordinator_epoch",
         Disposition.MUST_REHOME,
         "durable_registry",
-        "The fence token identifying the coordinator incarnation. NEVER eligible "
-        "for SAFELY_LOST (R12): losing it invalidates ALL client-carried tokens "
-        "(session tokens, versioned reads) at once. Always MUST_REHOME. NOTE: the "
+        "The number or label the coordinator's answers are stamped with; it "
+        "outlives a coordinator's restart. NEVER eligible for SAFELY_LOST (R12): "
+        "losing it invalidates every epoch a client holds at once. Always "
+        "MUST_REHOME. NOTE: the "
         "shipped LOCAL epoch is an opaque uuid4 string; the backend epoch must be "
-        "a monotonic-increasing integer (R12) — that str->int migration is "
-        "deferred to a re-home, out of this contract's scope.",
+        "a monotonic-increasing integer (R12), which PostgresArtifactRegistry "
+        "keeps in its store, one for each tenant.",
     ),
     StateItem(
         "caller-principal bindings (identity -> principal + mint nonce)",
@@ -1362,41 +1570,99 @@ each item's ``location`` / ``consequence``."""
 # ---------------------------------------------------------------------------
 
 
+class LivenessSource(Enum):
+    """Whose clock a registry's heartbeat, grant and transient stamps are on."""
+
+    CALLER_TICKS = "caller_ticks"
+    """The caller sends each instant and the registry stores it as sent. The
+    coordinator sweeps by comparing those stamps with a tick of its own."""
+
+    BACKEND_SOURCED = "backend_sourced"
+    """The backend stamps each instant with its own clock and ignores the one a
+    caller sends. The backend decides each reclaim
+    (:class:`~ccs.coordinator.registry_protocol.LivenessSweepStore`); a sweep
+    that compares its stamps with a caller's tick is refused."""
+
+
 @dataclass(frozen=True)
 class LivenessSourceObligation:
     """R18 — a conforming backend (or the coordinator above it) MUST supply an
-    authoritative time/lease source. Frozen documentation record."""
+    authoritative time/lease source. Each registry class declares its own
+    record as the class attribute ``liveness_record``, which the bind gate
+    requires. Only ``source`` and ``survives_authority_failover`` are read by
+    code; the rest is prose.
+
+    ``survives_authority_failover`` states whether the declared source stays
+    authoritative when the node that keeps it is replaced by another. A backend
+    declares ``True`` only when it can show that no stamp written before the
+    change is judged against an earlier clock after it."""
 
     requirement: str
     conforming_sources: tuple[str, ...]
     non_conforming: str
     shipped_source: str
+    source: LivenessSource
+    survives_authority_failover: bool
 
 
 R18_LIVENESS_SOURCE = LivenessSourceObligation(
     requirement=(
-        "Heartbeat and lease timing must ride an AUTHORITATIVE time/lease source. "
-        "N stateless coordinators have no shared tick base, so this is a "
-        "backend-selection criterion alongside the atomic CAS."
+        "A registry states whose clock its heartbeat, grant, reclaim and "
+        "transient stamps are on, and each of them is judged by that clock and no "
+        "other. A stamp reads back after a close and a reopen as it was: liveness "
+        "is never recomputed from a clock when a store is opened. The wire rule, "
+        "for a backend that keeps the time: a caller sends durations, never "
+        "instants. An instant a caller does send is not stored and not compared "
+        "in the predicate that ends a grant."
     ),
     conforming_sources=(
-        "a backend-authoritative monotonic clock or sequence",
-        "a backend-native lease/TTL primitive (exactly what a Tier-2 lease "
-        "primitive provides; Tier-1 must state its source explicitly)",
+        "the ticks of the one coordinator that both stamps and sweeps, stored as "
+        "sent",
+        "the backend's own clock, read inside the atomic step that stamps or "
+        "judges",
+        "a lease or TTL of the backend's own, only where its record can state "
+        "survives_authority_failover = True and the end of a lease moves "
+        "owner_generation in the same atomic step",
     ),
     non_conforming=(
-        "Storing tick VALUES without an authoritative source does NOT conform — "
-        "that is the silent mis-evict / never-reclaim failure this requirement "
-        "names (the plan's second P0)."
+        "Stamps of one clock judged by another: ticks from callers whose clocks "
+        "differ, or a backend that keeps the time swept by a caller's tick, which "
+        "the coordinator refuses with LivenessSourceMismatch. Either ends a live "
+        "holder's grant early, or never ends a dead one's."
     ),
     shipped_source=(
-        "The shipped registries' source is CALLER-SUPPLIED LOGICAL TICKS under a "
-        "SINGLE coordinator. Fine single-host (one process is the authority); it "
-        "does NOT survive N coordinators — there is no shared tick base, so it "
-        "does not conform for the HA claim until a re-home supplies an "
-        "authoritative source."
+        "CALLER-SUPPLIED LOGICAL TICKS under a SINGLE coordinator: one process "
+        "stamps and sweeps, so its clock is the only one. More than one "
+        "coordinator on a store is not supported in this release."
     ),
+    source=LivenessSource.CALLER_TICKS,
+    survives_authority_failover=False,
 )
+"""The record of the registries that keep their callers' ticks: in memory and
+SQLite."""
+
+BACKEND_SOURCED_LIVENESS = replace(
+    R18_LIVENESS_SOURCE,
+    shipped_source=(
+        "The store's own clock, read inside the store's functions. The store also "
+        "decides each reclaim, in the transaction that moves the owner generation. "
+        "One node keeps that clock. One coordinator per tenant; more than one is "
+        "not supported in this release."
+    ),
+    source=LivenessSource.BACKEND_SOURCED,
+)
+"""The record of a registry whose store keeps the time."""
+
+
+def is_liveness_record(value: object) -> bool:
+    """Whether ``value`` is a whole ``liveness_record``: the record type, with
+    the two fields code reads typed as declared. Anything less is no
+    declaration, whatever else it says."""
+    return (
+        isinstance(value, LivenessSourceObligation)
+        and isinstance(value.source, LivenessSource)
+        and isinstance(value.survives_authority_failover, bool)
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1406,30 +1672,87 @@ R18_LIVENESS_SOURCE = LivenessSourceObligation(
 
 @dataclass(frozen=True)
 class EpochObligation:
-    """R12 — the backend coordinator_epoch contract. Frozen documentation."""
+    """R12 — the backend coordinator_epoch contract. Frozen documentation.
+
+    ``advancing_events`` pairs each event that has to raise the epoch, beside a
+    restore (``restore_rule``), with who raises it; ``advance_cost`` is what any
+    of them costs the clients."""
 
     backend_contract: str
+    advancing_events: tuple[tuple[str, str], ...]
+    advance_cost: str
+    restore_rule: str
     shipped_local: str
-    migration_scope: str
+    unissued_token: str
 
 
 R12_EPOCH = EpochObligation(
     backend_contract=(
-        "When promoted to the shared backend, coordinator_epoch is a "
-        "MONOTONICALLY-INCREASING INTEGER across restarts and failovers — NEVER a "
-        "fresh random id (that would invalidate all client-carried session tokens "
-        "and versioned reads at once). A deposed coordinator is provably stale by "
-        "comparison."
+        "On a shared backend, coordinator_epoch is a MONOTONICALLY-INCREASING "
+        "INTEGER kept in the store — NEVER a fresh random id (that would invalidate "
+        "every epoch a client holds at once). A token "
+        "from before an advance is provably older by comparison. A coordinator's "
+        "restart over an intact store and a registry's reconnect leave it as it "
+        "is, and the first bind of a tenant starts it, which is no advance. "
+        "PostgresArtifactRegistry keeps one for each tenant. It is written at the "
+        "store's clock in whole seconds, and an advance sets one above the last or "
+        "the clock, whichever is higher, in one step that also records the reason, "
+        "the login and the time. The registry answers it in decimal, so two "
+        "compare as integers."
+    ),
+    advancing_events=(
+        (
+            "an explicit advance",
+            "An operator runs agent-coherence-coordinator --advance-epoch in a "
+            "workspace, which advances that workspace's tenant, or a program acting "
+            "for one calls advance_epoch(reason) on a PostgresArtifactRegistry.",
+        ),
+        (
+            "a second coordinator taking over a tenant",
+            "The one that takes over has to advance the tenant's epoch before it "
+            "serves. No shipped registry does this by itself.",
+        ),
+        (
+            "another server taking over the store",
+            "Every tenant's epoch has to be advanced on that server before it takes a "
+            "commit. No shipped registry does this by itself.",
+        ),
+    ),
+    advance_cost=(
+        "Every token the tenant's clients hold is from before the advance, so each "
+        "client that names one has to read again before a commit of its lands. An "
+        "advance ends no grant, session or record, and a coordinator that was "
+        "serving goes on serving. A commit names the epoch its view was read under "
+        "(epoch_token). PostgresArtifactRegistry compares it in the step that "
+        "commits, after every other check, and such a commit and an advance take "
+        "turns, so the later of the two sees the earlier. A commit that rests on a session's cut names the epoch the "
+        "session began under. A client on the coordinator's own machine names none, "
+        "and an advance does not stop it."
+    ),
+    restore_rule=(
+        "A store restored from an earlier copy holds that copy's number, so advance "
+        "every tenant's epoch once before a coordinator serves from it. The number "
+        "is then above every number given out since the copy was taken, once the "
+        "server's clock is past the last of them. It is not if the clock was set "
+        "back, if it runs behind the clock of the server that gave them out, or if "
+        "the epoch had been advanced more often than one a second. Until that "
+        "advance, a registry that already read a higher number refuses the store; "
+        "one that starts on it cannot tell."
     ),
     shipped_local=(
         "The shipped LOCAL epoch is an opaque uuid4().hex string, seeded in "
         "registry_meta. It stays as-is (an incarnation label, not a monotonic "
-        "counter) until a re-home."
+        "counter): nothing advances it, and a store made again gets another."
     ),
-    migration_scope=(
-        "The str->monotonic-int migration (and its client-carried-token "
-        "compatibility across the cutover) is a Gate-B re-home concern, OUT of "
-        "this contract's scope / deferred."
+    unissued_token=(
+        "A token can also be one the store cannot place: the uuid4 label of a "
+        "SQLite or in-memory registry, which clients still hold when their "
+        "workspace moves to a store that keeps a number; the store's own id, which "
+        "releases up to 0.18.0 answered on Postgres; any other text that is no "
+        "decimal number; or a number above the store's own, which another store "
+        "gave out, or this one after the copy it was restored from. It is neither stale nor "
+        "absent: the store cannot say what its holder read, so a check must refuse "
+        "it under a name of its own."
     ),
 )
 

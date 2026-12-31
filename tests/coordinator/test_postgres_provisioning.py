@@ -15,6 +15,7 @@ roles, dropped before and after each test, so run them one at a time
 from __future__ import annotations
 
 import hashlib
+import importlib
 import itertools
 import json
 import os
@@ -24,8 +25,11 @@ from pathlib import Path
 
 import pytest
 
-from ccs.coordinator.postgres import provisioning
+from ccs.coordinator.postgres import _upgrade_steps, provisioning
 from ccs.core.exceptions import (
+    CAS_UNISSUABLE_REASON,
+    EPOCH_REQUIRED_REASON,
+    EPOCH_STALE_REASON,
     OTHER_HOLDER_REASON,
     STALE_READ_GENERATION_REASON,
     VERSION_MISMATCH_REASON,
@@ -136,16 +140,20 @@ _FROZEN_COLUMNS = {
         "tenant_id", "key", "key_sha256", "payload_digest", "state", "owner", "basis", "basis_digest", "begun_at",
         "settled_at", "settled_by", "evidence_digest",
     },
+    "forgotten_agents": {"tenant_id", "agent", "forgotten_at"},
+    "coordinator_epochs": {"tenant_id", "epoch"},
+    "epoch_advances": {"tenant_id", "epoch", "reason", "advanced_by", "advanced_at"},
 }
 # What the role may read: every table but the anchor, the removed names, the
-# retired ids, the caller principals and the effect records, written out here
-# rather than taken from src.
+# retired ids, the caller principals, the effect records, the marks of
+# forgotten agents and the coordinator epoch's two, written out here rather
+# than taken from src.
 _READABLE = (
     "agent_states", "artifacts", "commit_tokens", "conflict_counters", "foreign_write_counters",
     "foreign_write_observations", "foreign_write_uncoverable", "heartbeats", "pending_notices", "transfer_records",
     "workspace_checkpoint_members", "workspace_checkpoints",
 )
-_PRIVATE_CODES = {"CC001", "CC002", "CC003", "CC004", "CC005", "CC006", "CC007", "CC008"}
+_PRIVATE_CODES = {"CC001", "CC002", "CC003", "CC004", "CC005", "CC006", "CC007", "CC008", "CC010", "CC011"}
 _TENANT_A = "tenant_a"
 _TENANT_B = "tenant_b"
 # A session key as the binding sends it: a SHA-256 digest, never a token.
@@ -176,6 +184,9 @@ _SENTINEL_REFUSED_ROWS = {
     "foreign_write_observations": "(tenant_id, run_id, first_tick_unix, last_tick_unix) SELECT %s, %s, 1, 1",
     "foreign_write_uncoverable": "(tenant_id, run_id, reason, observed_at_unix) SELECT %s, %s, 'r', 1",
     "conflict_counters": "(tenant_id, artifact_id, agent, reason) SELECT %s, %s, 'a', 'other_holder'",
+    "forgotten_agents": "(tenant_id, agent, forgotten_at) SELECT %s, %s, 0",
+    "coordinator_epochs": "(tenant_id, epoch) SELECT %s, length(%s)",
+    "epoch_advances": "(tenant_id, epoch, reason, advanced_by, advanced_at) SELECT %s, 1, 'r', %s, 1",
 }
 _CHECKPOINT_HEADER = (
     '{"checkpoint_id": "c1", "name": "n", "owner": "w", "created_at": 1.5, "created_at_tick": 1, '
@@ -238,12 +249,13 @@ def _header(script: str) -> str:
 def _signatures(schema: str) -> tuple[str, ...]:
     """Every function's signature, as the script's privilege statements name them."""
     return (
-        f"{schema}.decide_commit_cas(text, text, text, bigint, text, text, bigint)",
-        f"{schema}.commit_cas(text, text, text, bigint, text, text, bigint)",
-        f"{schema}.commit_cas_if_basis(text, text, text, bigint, text, text, bigint, text[], bigint[])",
-        f"{schema}.commit_all(text, text, text[], bigint[], text[], bigint[], text[])",
+        f"{schema}.decide_commit_cas(text, text, text, bigint, text, text, bigint, text, boolean)",
+        f"{schema}.commit_cas(text, text, text, bigint, text, text, bigint, text, boolean)",
+        f"{schema}.commit_cas_if_basis(text, text, text, bigint, text, text, bigint, text[], bigint[], text, boolean)",
+        f"{schema}.commit_all(text, text, text[], bigint[], text[], bigint[], text[], boolean[], text, boolean)",
         f"{schema}.set_agent_state(text, text, text, text, text, bigint, boolean, boolean, boolean, boolean, boolean)",
-        f"{schema}.set_artifact_and_content(text, text, text, text, bigint, text, bigint, text, text)",
+        f"{schema}.persist_artifact(text, text, text, text, bigint, text, bigint, text, text)",
+        f"{schema}.cancel_commit(text, text, text)",
         f"{schema}.capture_version_vector(text, text, text[], text, bigint)",
         f"{schema}.session_cut(text, text)",
         f"{schema}.session_owner(text, text)",
@@ -265,11 +277,14 @@ def _signatures(schema: str) -> tuple[str, ...]:
         f"{schema}.register_artifact(text, text, text, bigint, text, bigint)",
         f"{schema}.remove_artifact(text, text)",
         f"{schema}.resolve_or_register(text, text, text, text)",
+        f"{schema}.record_first_content(text, text, text, text)",
         f"{schema}.bind_caller_principal(text, text, text, text)",
         f"{schema}.get_caller_principal(text, text)",
         f"{schema}.record_heartbeat(text, text, bigint)",
         f"{schema}.record_last_reclamation(text, text, text, text, bigint)",
         f"{schema}.forget_agent(text, text)",
+        f"{schema}.sweep_candidates(text, double precision, double precision, double precision)",
+        f"{schema}.sweep_pair(text, text, text, double precision, double precision, double precision)",
         f"{schema}.record_preemption_notice(text, text, text, text, double precision)",
         f"{schema}.pop_preemption_notice(text, text, text)",
         f"{schema}.pop_pending_notices(text, text, bigint)",
@@ -282,6 +297,11 @@ def _signatures(schema: str) -> tuple[str, ...]:
         f"{schema}.effect_basis_view(text, text[], text[])",
         f"{schema}.effect_begin_apply(text, text, text, text, text, text, text, double precision, text[], text[], jsonb)",
         f"{schema}.effect_settle_apply(text, text, text, double precision, text, text)",
+        f"{schema}.start_epoch(text)",
+        f"{schema}.current_epoch(text)",
+        f"{schema}.advance_epoch(text, text)",
+        f"{schema}.acquire_write(text, text, text, text, boolean, double precision)",
+        f"{schema}.commit_held(text, text, text, text, bigint, text, bigint, text, text, boolean)",
         f"{schema}.schema_version()",
     )
 
@@ -289,10 +309,17 @@ def _signatures(schema: str) -> tuple[str, ...]:
 def _owner_only(schema: str) -> frozenset[str]:
     """The functions only the schema's owner may call: the commit decision,
     which ``commit_cas`` calls and counts the refusals of."""
-    return frozenset({f"{schema}.decide_commit_cas(text, text, text, bigint, text, text, bigint)"})
+    return frozenset({f"{schema}.decide_commit_cas(text, text, text, bigint, text, text, bigint, text, boolean)"})
+
+
+def _signature_of(function: str, schema: str) -> str:
+    """The signature of the one function named ``function``."""
+    (signature,) = (sig for sig in _signatures(schema) if sig.startswith(f"{schema}.{function}("))
+    return signature
 
 
 _EFFECT_FUNCTIONS = ("effect_read", "effect_basis_view", "effect_begin_apply", "effect_settle_apply")
+_EPOCH_FUNCTIONS = ("start_epoch", "current_epoch", "advance_epoch")
 
 
 def _unqualified_references(statements: list[str], schema: str) -> list[str]:
@@ -304,7 +331,8 @@ def _unqualified_references(statements: list[str], schema: str) -> list[str]:
         "decide_commit_cas",
         "commit_cas_if_basis",
         "commit_all",
-        "set_artifact_and_content",
+        "persist_artifact",
+        "cancel_commit",
         "capture_version_vector",
         "session_cut",
         "session_owner",
@@ -326,11 +354,14 @@ def _unqualified_references(statements: list[str], schema: str) -> list[str]:
         "register_artifact",
         "remove_artifact",
         "resolve_or_register",
+        "record_first_content",
         "bind_caller_principal",
         "get_caller_principal",
         "record_heartbeat",
         "record_last_reclamation",
         "forget_agent",
+        "sweep_candidates",
+        "sweep_pair",
         "record_preemption_notice",
         "pop_preemption_notice",
         "pop_pending_notices",
@@ -340,6 +371,9 @@ def _unqualified_references(statements: list[str], schema: str) -> list[str]:
         "record_foreign_write",
         "clear_detection_edges",
         *_EFFECT_FUNCTIONS,
+        *_EPOCH_FUNCTIONS,
+        "acquire_write",
+        "commit_held",
         provisioning.SCHEMA_VERSION_FUNCTION,
     )
     pattern = re.compile(rf"(?:(\w+)\.)?\b({'|'.join(names)})\b")
@@ -365,6 +399,10 @@ def test_outcome_vocabulary_aliases_the_shipped_reasons() -> None:
     assert provisioning.OUTCOME_OTHER_HOLDER == OTHER_HOLDER_REASON
     assert provisioning.OUTCOME_STALE_READ_GENERATION == STALE_READ_GENERATION_REASON
 
+    assert provisioning.OUTCOME_EPOCH_STALE == EPOCH_STALE_REASON
+    assert provisioning.OUTCOME_EPOCH_REQUIRED == EPOCH_REQUIRED_REASON
+    assert provisioning.OUTCOME_CAS_UNISSUABLE == CAS_UNISSUABLE_REASON
+
     rendered = provisioning.render_provisioning_sql(_IT_SCHEMA, _IT_APP)
     words = (
         provisioning.OUTCOME_WIN,
@@ -389,6 +427,27 @@ def test_mutant_differs_from_the_real_function_only_by_the_grant_leg() -> None:
         f".{provisioning.DECIDE_FUNCTION}(", f".{pg_spike_sql.MUTANT_FN_NAME}(", 1
     )
     assert mutant == expected
+
+
+def test_the_out_of_anchor_sweep_differs_from_the_real_one_only_in_its_order() -> None:
+    """The mutant holds every line of the production sweep, with the wait for
+    the anchor moved below the judgement, and adds only its own bump."""
+    rendered = provisioning.render_provisioning_sql(pg_spike_sql.SPIKE_SCHEMA, provisioning._PROVISIONING_ROLE)
+    real = _function_ddl(rendered, "sweep_pair")
+    mutant = _function_ddl(
+        pg_spike_sql.build_out_of_anchor_sweep_ddl(pg_spike_sql.SPIKE_SCHEMA), pg_spike_sql.OUT_OF_ANCHOR_SWEEP_FN
+    )
+    bump = pg_spike_sql._SWEEP_BUMP
+    wait = pg_spike_sql._SWEEP_ANCHOR_WAIT
+
+    assert mutant.index("INTO v_verdict") < mutant.index(bump) < mutant.index(wait)
+    assert real.index(wait) < real.index("INTO v_verdict")
+    restored = (
+        mutant.replace(bump, "").replace(f".{pg_spike_sql.OUT_OF_ANCHOR_SWEEP_FN}(", ".sweep_pair(")
+        .replace("('reclaim_heartbeat', false, ", "('reclaim_heartbeat', true, ")
+        .replace("('reclaim_max_hold', false, ", "('reclaim_max_hold', true, ")
+    )
+    assert sorted(restored.splitlines()) == sorted(real.splitlines())
 
 
 def test_rendered_sql_is_ascii_and_free_of_internal_labels() -> None:
@@ -511,10 +570,12 @@ def test_rendered_refusals_carry_private_codes_and_the_version() -> None:
         provisioning.REGISTRATION_REFUSED_SQLSTATE,
         provisioning.FORGET_REFUSED_SQLSTATE,
         provisioning.EFFECT_INPUT_SQLSTATE,
+        provisioning.MISSING_EPOCH_SQLSTATE,
+        provisioning.CANCELLED_COMMIT_SQLSTATE,
     }
     assert all(code.startswith("CC") for code in codes)
     body = re.search(r"CREATE FUNCTION \w+\.schema_version\(\).*?\$ccs\$ SELECT (\d+) \$ccs\$;", script, re.DOTALL)
-    assert body is not None and int(body.group(1)) == provisioning.SCHEMA_VERSION == 2
+    assert body is not None and int(body.group(1)) == provisioning.SCHEMA_VERSION == 5
 
 
 def test_rendered_sentinel_insert_sits_inside_the_script() -> None:
@@ -544,7 +605,8 @@ def test_rendered_functions_lead_with_tenant_id() -> None:
         "decide_commit_cas",
         "commit_cas_if_basis",
         "commit_all",
-        "set_artifact_and_content",
+        "persist_artifact",
+        "cancel_commit",
         "capture_version_vector",
         "session_cut",
         "session_owner",
@@ -566,11 +628,14 @@ def test_rendered_functions_lead_with_tenant_id() -> None:
         "register_artifact",
         "remove_artifact",
         "resolve_or_register",
+        "record_first_content",
         "bind_caller_principal",
         "get_caller_principal",
         "record_heartbeat",
         "record_last_reclamation",
         "forget_agent",
+        "sweep_candidates",
+        "sweep_pair",
         "record_preemption_notice",
         "pop_preemption_notice",
         "pop_pending_notices",
@@ -580,6 +645,7 @@ def test_rendered_functions_lead_with_tenant_id() -> None:
         "record_foreign_write",
         "clear_detection_edges",
         *_EFFECT_FUNCTIONS,
+        *_EPOCH_FUNCTIONS,
     ):
         assert _leading_parameter(rendered, name) == "p_tenant_id text", name
 
@@ -593,6 +659,359 @@ def test_rendered_tables_declare_tenant_id_not_null() -> None:
     cannot quietly make the tenant optional."""
     for name, body in _CREATE_TABLE_RE.findall(provisioning.render_provisioning_sql(_IT_SCHEMA, _IT_APP)):
         assert re.search(r"^\s*tenant_id\s+text NOT NULL,$", body, re.MULTILINE), name
+
+
+# --- the upgrade from an earlier version, as rendered text ----------------------
+
+# Provisioning scripts kept byte for byte, each for the ``ccs_spike`` schema and
+# the provisioning user. v0.17.0 and v0.17.1 render the first version 2 script;
+# the one after it also sets the search_path. The upgrade serves a store that
+# any of them made.
+_V1_GOLDEN = _GOLDEN.with_name("ccs_spike_v1.sql")
+_V2_FIRST_GOLDEN = _GOLDEN.with_name("ccs_spike_v2_first.sql")
+_V2_GOLDEN = _GOLDEN.with_name("ccs_spike_v2.sql")
+_V3_GOLDEN = _GOLDEN.with_name("ccs_spike_v3.sql")
+_V4_GOLDEN = _GOLDEN.with_name("ccs_spike_v4.sql")
+_KEPT_SHA256 = {
+    _V2_FIRST_GOLDEN: "7336dde3edf9de717eccc1221a5adc1d9c3c0fbb0b15969a38f34a4323565848",
+    _V2_GOLDEN: "ebd50ef02e058f7d6d4d9a9fa97ac8c615558f5b3dd7ed1b387a336b60d490a2",
+    _V3_GOLDEN: "35b29303ba10eeb4974bca02d99634974e4b08a391fd3a494c3bc2227574708c",
+    _V4_GOLDEN: "4df783414a255ad4853b9387fecb8e09011ebd8b468af7cd89c9ffbe8f97c4a2",
+}
+_PINNED_PATH = "SET LOCAL search_path = pg_catalog, pg_temp"
+_KEPT_SCRIPTS = {
+    1: _V1_GOLDEN, 2: _V2_GOLDEN, 3: _V3_GOLDEN, 4: _V4_GOLDEN, provisioning.SCHEMA_VERSION: _GOLDEN,
+}
+# The versions a release carries, each with the script its newest release renders.
+_RELEASED_SCRIPTS = {2: _V2_GOLDEN}
+# The earlier versions an upgrade starts from.
+_STARTS = tuple(version for version in sorted(_KEPT_SCRIPTS) if version < provisioning.SCHEMA_VERSION)
+_from_each_start = pytest.mark.parametrize("start", _STARTS, ids=lambda version: f"from-version-{version}")
+
+
+def _kept_script(version: int, schema: str, role: str = provisioning._PROVISIONING_ROLE) -> str:
+    """The script kept for ``version``, for ``schema`` and granted to ``role``."""
+    return _script_kept_at(_KEPT_SCRIPTS[version], schema, role)
+
+
+def _script_kept_at(golden: Path, schema: str, role: str = provisioning._PROVISIONING_ROLE) -> str:
+    script = re.sub(r"\bccs_spike\b", schema, golden.read_text(encoding="utf-8"))
+    return script.replace(provisioning._PROVISIONING_ROLE, _grantee(role))
+
+
+def _grantee(role: str) -> str:
+    return role if role == provisioning._PROVISIONING_ROLE else f'"{role}"'
+
+
+def _upgrade_script(schema: str = _IT_SCHEMA, role: str = provisioning._PROVISIONING_ROLE) -> str:
+    return provisioning.render_upgrade_sql(schema, role)
+
+
+def _with_an_extra_step(monkeypatch, step: _upgrade_steps.UpgradeStep) -> None:
+    monkeypatch.setattr(provisioning, "UPGRADE_STEPS", (*_upgrade_steps.UPGRADE_STEPS, step))
+
+
+def test_the_kept_scripts_never_change() -> None:
+    """Version 1's is held by the test that derives it from version 2's."""
+    assert {golden: hashlib.sha256(golden.read_bytes()).hexdigest() for golden in _KEPT_SHA256} == _KEPT_SHA256
+
+
+def test_the_two_version_2_scripts_differ_only_by_the_search_path_setting() -> None:
+    """The setting ends with the script's transaction, so a store made by
+    either script holds the same objects under the same version."""
+    later, setting = _V2_GOLDEN.read_text(encoding="utf-8"), f"{_PINNED_PATH};\n\n"
+    before, _, after = later.partition(setting)
+    before, _, comment = before.rpartition("\n\n")
+    assert all(line.startswith("-- ") for line in comment.splitlines())
+    assert f"{before}\n\n{after}" == _V2_FIRST_GOLDEN.read_text(encoding="utf-8")
+
+
+def test_a_released_version_still_renders_the_script_it_was_released_with() -> None:
+    """A change to the rendered script under a version a release carries would
+    leave that release's stores without it, still reporting the version: it
+    takes the next version instead."""
+    assert provisioning.SCHEMA_VERSION >= max(_RELEASED_SCRIPTS)
+    released = _RELEASED_SCRIPTS.get(provisioning.SCHEMA_VERSION)
+    if released is not None:
+        rendered = provisioning.render_provisioning_sql("ccs_spike", provisioning._PROVISIONING_ROLE)
+        assert f"{rendered}\n" == released.read_text(encoding="utf-8")
+
+
+def test_a_kept_script_granted_to_a_role_reads_as_the_module_renders_it() -> None:
+    """The role the live tests put in a kept script lands where the module
+    puts it, so a store they make is granted as a real one is."""
+    kept = _kept_script(provisioning.SCHEMA_VERSION, _IT_SCHEMA, _IT_APP)
+    assert kept == f"{provisioning.render_provisioning_sql(_IT_SCHEMA, _IT_APP)}\n"
+
+
+def _version_2_effect_family() -> tuple[str, str, list[str]]:
+    """The effect records' table, functions and privilege lines as version 2's
+    kept script holds them."""
+    script = _V2_FIRST_GOLDEN.read_text(encoding="utf-8")
+    table = script[script.index("-- Effect records: ") : script.index("\n);", script.index("effect_records (")) + 3]
+    last = _function_ddl(script, "effect_settle_apply")
+    functions = script[script.index("-- The record for one key") : script.index(last) + len(last)]
+    lines = [line for line in script.splitlines() if re.match(r"(REVOKE|GRANT) .* ON FUNCTION ccs_spike\.effect_", line)]
+    assert len(lines) == 2 * len(_EFFECT_FUNCTIONS)
+    return table, functions, lines
+
+
+def test_the_upgrade_adds_exactly_what_version_2_adds_to_version_1() -> None:
+    """The first version 2 script is version 1's with the effect family added
+    and the version moved, nothing else, and the step to version 2 adds that family's
+    table word for word."""
+    table, functions, lines = _version_2_effect_family()
+    version_1 = _V2_FIRST_GOLDEN.read_text(encoding="utf-8").replace(f"{table}\n\n", "").replace(f"{functions}\n\n", "")
+    for line in lines:
+        assert version_1.count(f"{line}\n") == 1, line
+        version_1 = version_1.replace(f"{line}\n", "")
+    version_1 = version_1.replace("AS $ccs$ SELECT 2 $ccs$;", "AS $ccs$ SELECT 1 $ccs$;")
+    assert version_1 == _V1_GOLDEN.read_text(encoding="utf-8")
+
+    (step,) = (step for step in _upgrade_steps.UPGRADE_STEPS if step.version == 2)
+    assert (step.render("ccs_spike"), step.tables, step.dropped) == (table, ("effect_records",), ())
+
+
+@pytest.mark.parametrize(
+    ("version", "comment", "tables"),
+    [
+        (3, "-- Forgotten agents: ", ("forgotten_agents",)),
+        (4, "-- The coordinator epoch: ", ("coordinator_epochs", "epoch_advances")),
+    ],
+    ids=["version-3", "version-4"],
+)
+def test_a_step_adds_the_tables_a_fresh_store_gets(version: int, comment: str, tables: tuple[str, ...]) -> None:
+    fresh = _GOLDEN.read_text(encoding="utf-8")
+    ddl = fresh[fresh.index(comment) : fresh.index("\n);", fresh.index(f"{tables[-1]} (")) + 3]
+    (step,) = (step for step in _upgrade_steps.UPGRADE_STEPS if step.version == version)
+    assert (step.render("ccs_spike"), step.tables, step.dropped) == (ddl, tables, ())
+
+
+@pytest.mark.parametrize(
+    ("family", "constant", "column"),
+    [
+        ("_ddl_effects", "_EFFECT_TABLES_DDL", "    evidence_digest text,\n"),
+        ("_ddl_liveness", "_LIVENESS_TABLES_DDL", "    forgotten_at bigint NOT NULL,\n"),
+        ("_ddl_epoch", "_EPOCH_TABLES_DDL", "    epoch     bigint NOT NULL,\n"),
+    ],
+    ids=["effect-records", "forgotten-agents", "coordinator-epoch"],
+)
+def test_a_step_keeps_the_table_it_shipped_when_the_tables_renderer_changes(
+    monkeypatch, family: str, constant: str, column: str
+) -> None:
+    """A column a later version adds to a table is that version's step to
+    make. A step that rendered today's table would create it early."""
+    module = importlib.import_module(f"ccs.coordinator.postgres.{family}")
+    upgrade = _upgrade_script("ccs_spike")
+    assert getattr(module, constant).count(column) == 1
+    monkeypatch.setattr(module, constant, getattr(module, constant).replace(column, f"{column}    added_later text,\n"))
+
+    assert "added_later" in provisioning.render_provisioning_sql("ccs_spike", _IT_APP)
+    assert _upgrade_script("ccs_spike") == upgrade
+
+
+def test_the_upgrade_recreates_every_function_and_its_privileges_but_the_version() -> None:
+    """Every function but ``schema_version`` comes back as provisioning writes
+    it, created or replaced in place, with its own REVOKE and GRANT, so no
+    changed body and no missing function is left behind."""
+    script, fresh = _upgrade_script(_IT_SCHEMA, _IT_APP), provisioning.render_provisioning_sql(_IT_SCHEMA, _IT_APP)
+    statements = _top_level_statements(script)
+    created = re.findall(rf"^{_CREATE_FUNCTION} {_IT_SCHEMA}\.(\w+)\(", script, re.MULTILINE)
+    *recreated, version = _signatures(_IT_SCHEMA)
+
+    assert sorted(created) == sorted(sig.split(".")[1].split("(")[0] for sig in (*recreated, version))
+    assert created[-1] == provisioning.SCHEMA_VERSION_FUNCTION
+    assert not re.search(r"^CREATE FUNCTION", script, re.MULTILINE)
+    for signature in recreated:
+        name = signature.split(".")[1].split("(")[0]
+        body = _function_ddl(script, name).replace("CREATE OR REPLACE FUNCTION", "CREATE FUNCTION", 1)
+        assert body == _function_ddl(fresh, name).replace("CREATE OR REPLACE FUNCTION", "CREATE FUNCTION", 1), name
+        assert statements.count(f"REVOKE ALL ON FUNCTION {signature} FROM PUBLIC") == 1, name
+        granted = statements.count(f'GRANT EXECUTE ON FUNCTION {signature} TO "{_IT_APP}"')
+        assert granted == (signature not in _owner_only(_IT_SCHEMA)), name
+    assert not [s for s in statements if " ON FUNCTION " in s and version in s]
+    assert _unqualified_references(statements, _IT_SCHEMA) == []
+
+
+def test_the_upgrade_locks_first_stamps_last_and_leaves_the_transaction_to_its_caller() -> None:
+    script = _upgrade_script(_IT_SCHEMA, _IT_APP)
+    statements = _top_level_statements(script)
+
+    assert statements[0].startswith("SELECT pg_catalog.pg_advisory_xact_lock(")
+    assert statements[1] == _PINNED_PATH
+    assert [n for n, s in enumerate(statements) if s == "DO"] == [2, len(statements) - 2]
+    assert statements[-1].startswith(f"CREATE OR REPLACE FUNCTION {_IT_SCHEMA}.schema_version() RETURNS integer")
+    assert re.search(r"\$ccs\$ SELECT (\d+) \$ccs\$;\Z", script).group(1) == str(provisioning.SCHEMA_VERSION)
+    assert not _TRANSACTION_CONTROL_RE.search(_top_level_sql(script))
+    assert not _INTERNAL_LABEL_RE.search(script)
+    assert script.isascii()
+    # Six refusals in the guard before any change, one in the check at the
+    # end, and none in between.
+    guard, check = (body.group(0) for body in re.finditer(r"^DO \$ccs\$.*?^\$ccs\$;", script, re.DOTALL | re.MULTILINE))
+    refusal = f"'{provisioning.UPGRADE_REFUSED_SQLSTATE}'"
+    assert (guard.count(refusal), check.count(refusal), script.count(refusal)) == (6, 1, 7)
+    assert provisioning.UPGRADE_REFUSED_SQLSTATE not in _PRIVATE_CODES
+    # One lock per schema: the same key for the same schema, another for another.
+    assert statements[0] == _top_level_statements(_upgrade_script(_IT_SCHEMA))[0]
+    assert statements[0] != _top_level_statements(_upgrade_script(_IT_ROLE_SCHEMA))[0]
+
+
+def test_provisioning_pins_where_names_resolve_before_it_creates_anything() -> None:
+    assert _top_level_statements(provisioning.render_provisioning_sql(_IT_SCHEMA, _IT_APP))[0] == _PINNED_PATH
+
+
+def test_the_upgrade_locks_the_key_the_released_upgrade_locks() -> None:
+    """An upgrade script a v0.17 release rendered can run beside this one, and
+    the two queue only while they lock the same key."""
+    assert _top_level_statements(_upgrade_script("ccs"))[0] == (
+        "SELECT pg_catalog.pg_advisory_xact_lock(6308308147403705284)"
+    )
+
+
+def test_the_upgrade_tells_its_reader_to_drain_every_workspace_first() -> None:
+    header = " ".join(_header(_upgrade_script()).replace("\n--", " ").split())
+    assert "agent-coherence-coordinator --prepare-for-migration" in header
+    assert "no parameters" in header
+
+
+@pytest.mark.parametrize("name", [*_UNSAFE_NAMES, *_SPECIAL_ROLE_NAMES])
+def test_the_upgrade_refuses_an_unsafe_schema_or_role(name: str) -> None:
+    with pytest.raises(ValueError):
+        provisioning.render_upgrade_sql(_IT_SCHEMA, name)
+    if name not in _SPECIAL_ROLE_NAMES:
+        with pytest.raises(ValueError):
+            provisioning.render_upgrade_sql(name, _IT_APP)
+
+
+def _function_headers(script: str) -> dict[str, str]:
+    """Each function's parameters, with their modes, names and defaults, and
+    its result: what Postgres refuses to change while replacing it."""
+    found = re.findall(rf"^{_CREATE_FUNCTION} \w+\.(\w+)(\(.*?)\nLANGUAGE ", script, re.DOTALL | re.MULTILINE)
+    return {name: " ".join(header.split()) for name, header in found}
+
+
+def _dropped_as(script: str) -> dict[str, str]:
+    """Each function as a step names it to drop it, from its REVOKE line."""
+    return dict(
+        (name, signature)
+        for signature, name in re.findall(r"^REVOKE ALL ON FUNCTION \w+\.((\w+)\(.*\)) FROM PUBLIC;", script, re.MULTILINE)
+    )
+
+
+def _changes_no_step_makes(previous: str, current: str, steps) -> list[str]:
+    """What ``current`` has that upgrading ``previous`` through ``steps`` and
+    re-creating the functions would not reach: a new table no step creates,
+    and a function gone, or under another header, that no step drops."""
+    before, after, dropped_as = _function_headers(previous), _function_headers(current), _dropped_as(previous)
+    assert before.keys() == dropped_as.keys(), "a function in the script was not read"
+    tables = _rendered_columns(current).keys() - _rendered_columns(previous).keys()
+    moved = {dropped_as[name] for name in before if before[name] != after.get(name)}
+    created = {table for step in steps for table in step.tables}
+    dropped = {signature for step in steps for signature in step.dropped}
+    return sorted((tables - created) | (moved - dropped))
+
+
+def _version_movers(script: str) -> set[str]:
+    """The functions of ``script`` that write a version over another, by
+    themselves or through one that does."""
+    bodies = {name: _function_ddl(script, name) for name in _dropped_as(script)}
+    writes = re.compile(r"UPDATE artifacts a\s+SET(?:(?!\bWHERE\b)[^;])*\bversion = ")
+    movers = {name for name, body in bodies.items() if writes.search(body)}
+    while callers := {
+        name for name, body in bodies.items() if name not in movers and re.search(rf"\b({'|'.join(movers)})\(", body)
+    }:
+        movers |= callers
+    return movers
+
+
+@_from_each_start
+def test_no_function_of_an_earlier_version_that_moves_a_version_keeps_its_call(start: int) -> None:
+    """A coordinator left running through the upgrade still sends its own
+    calls. Those that would move a version without comparing the coordinator
+    epoch no longer exist, so its commits fail instead of landing."""
+    previous = _KEPT_SCRIPTS[start].read_text(encoding="utf-8")
+    called = {_dropped_as(previous)[name] for name in _version_movers(previous)}
+    (step,) = (step for step in _upgrade_steps.UPGRADE_STEPS if step.version == 5)
+
+    assert {"commit_cas", "commit_all", "set_artifact_and_content"} < _version_movers(previous)
+    assert called <= set(step.dropped)
+    assert not called & set(_dropped_as(_GOLDEN.read_text(encoding="utf-8")).values())
+    assert (step.tables, step.ddl) == ((), "")
+
+
+def test_no_step_drops_the_function_whose_grants_name_the_role() -> None:
+    dropped = {signature.partition("(")[0] for step in _upgrade_steps.UPGRADE_STEPS for signature in step.dropped}
+    assert "set_artifact_and_content" in dropped and provisioning.GRANT_WITNESS_FUNCTION not in dropped
+
+
+def test_the_guide_names_this_releases_version_and_the_two_functions_an_upgrade_needs() -> None:
+    root = Path(__file__).resolve().parents[2]
+    guide = " ".join((root / "docs" / "guide.md").read_text(encoding="utf-8").split())
+    changelog = " ".join((root / "CHANGELOG.md").read_text(encoding="utf-8").split())
+    version, witness = provisioning.SCHEMA_VERSION, provisioning.GRANT_WITNESS_FUNCTION
+
+    assert f"at an earlier schema version than this release's ({version}) is refused" in guide
+    assert f"the Postgres store's schema version ({version} in this release)" in guide
+    assert f"on a store already at version {version} too" in guide
+    assert f"It needs two functions to start, `schema_version` and `{witness}`" in guide
+    assert f"a store that lacks one, other than `schema_version` or `{witness}`" in changelog
+
+
+_EPOCH_KEY = f"hashtextextended('{_IT_SCHEMA}:epoch:' || p_tenant_id, 0)"
+
+
+@pytest.mark.parametrize("name", ["decide_commit_cas", "commit_all", "commit_held"])
+def test_a_commit_reads_the_epoch_in_a_statement_after_its_lock_and_its_anchors(name: str) -> None:
+    """In one statement the read would not see an advance the lock waited for,
+    and a lock taken before the last anchor could close a cycle."""
+    body = _function_ddl(provisioning.render_provisioning_sql(_IT_SCHEMA, _IT_APP), name)
+    lock = f"PERFORM pg_advisory_xact_lock_shared({_EPOCH_KEY});"
+    read = "SELECT e.epoch INTO store_epoch FROM coordinator_epochs e "
+
+    assert (body.count("pg_advisory"), body.count(lock), body.count("coordinator_epochs")) == (1, 1, 1)
+    assert body.rindex("UPDATE anchor ") < body.index(lock) < body.index(read)
+    assert "\nVOLATILE\n" in body
+
+
+def test_only_the_commits_and_the_advance_take_the_epoch_lock() -> None:
+    """The advance takes it alone and before it writes, so it waits for every
+    commit that has read the number."""
+    script = provisioning.render_provisioning_sql(_IT_SCHEMA, _IT_APP)
+    takers = {name for name in _dropped_as(script) if _EPOCH_KEY in _function_ddl(script, name)}
+    assert takers == {"decide_commit_cas", "commit_all", "commit_held", "advance_epoch"}
+    advance = _function_ddl(script, "advance_epoch")
+    assert advance.index(f"PERFORM pg_advisory_xact_lock({_EPOCH_KEY});") < advance.index("UPDATE coordinator_epochs ")
+
+
+def test_the_steps_make_every_change_since_each_kept_version() -> None:
+    current = provisioning.render_provisioning_sql("ccs_spike", provisioning._PROVISIONING_ROLE)
+    for version in _KEPT_SCRIPTS:
+        steps = [step for step in _upgrade_steps.UPGRADE_STEPS if step.version > version]
+        previous = _KEPT_SCRIPTS[version].read_text(encoding="utf-8")
+        assert _changes_no_step_makes(previous, current, steps) == [], version
+    assert [step.version for step in _upgrade_steps.UPGRADE_STEPS] == list(range(2, provisioning.SCHEMA_VERSION + 1))
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "change"),
+    [
+        ("CREATE TABLE ccs_spike.heartbeats (", "CREATE TABLE ccs_spike.renamed (", "renamed"),
+        ("CREATE FUNCTION ccs_spike.forget_agent(", "CREATE FUNCTION ccs_spike.renamed(", "forget_agent(text, text)"),
+        ("p_agent text,\n    p_tick bigint\n)", "p_agent text,\n    p_when bigint\n)", "record_heartbeat(text, text, bigint)"),
+        ("p_agent text\n)\nRETURNS bigint", "p_agent text\n)\nRETURNS integer", "forget_agent(text, text)"),
+        ("p_agent text,\n    p_tick bigint\n)", "p_agent text,\n    p_tick bigint DEFAULT 0\n)", "record_heartbeat(text, text, bigint)"),
+    ],
+    ids=["a-new-table", "a-function-gone", "a-parameter-renamed", "another-result", "another-default"],
+)
+def test_a_change_no_step_makes_is_reported_until_a_step_makes_it(old: str, new: str, change: str) -> None:
+    previous = _V2_GOLDEN.read_text(encoding="utf-8")
+    at = previous.index(old, previous.index("CREATE FUNCTION ccs_spike.record_heartbeat(") if "p_agent" in old else 0)
+    current = previous[:at] + previous[at:].replace(old, new, 1)
+    assert _changes_no_step_makes(previous, current, ()) == [change]
+
+    makes_it = {"tables": (change,)} if "(" not in change else {"dropped": (change,)}
+    step = _upgrade_steps.UpgradeStep(version=99, **makes_it)
+    assert _changes_no_step_makes(previous, current, (step,)) == []
 
 
 # --- applied to a live Postgres ------------------------------------------------
@@ -724,6 +1143,8 @@ def _tenant_snapshot(cur, tenant: str) -> tuple:
         ("foreign_write_observations", "run_id"),
         ("foreign_write_uncoverable", "run_id"),
         ("conflict_counters", "artifact_id, agent, reason"),
+        ("coordinator_epochs", "epoch"),
+        ("epoch_advances", "epoch"),
     )
     for table, order in tables:
         cur.execute(f"SELECT * FROM {_IT_SCHEMA}.{table} WHERE tenant_id = %s ORDER BY {order}", (tenant,))
@@ -731,10 +1152,16 @@ def _tenant_snapshot(cur, tenant: str) -> tuple:
     return tuple(rows)
 
 
-def _commit(cur, tenant: str, artifact: str, agent: str) -> tuple[str, int]:
+# A commit's last arguments: no size, no coordinator epoch named, none needed.
+# Before version 5 a commit took only the first.
+_NO_EPOCH = "NULL, NULL, false"
+_BEFORE_VERSION_5 = "NULL"
+
+
+def _commit(cur, tenant: str, artifact: str, agent: str, last: str = _NO_EPOCH) -> tuple[str, int]:
     cur.execute(
         f"SELECT outcome, current_version FROM {_IT_SCHEMA}.{provisioning.ARBITRATION_FUNCTION}"
-        "(%s, %s, %s, 1, 'hash', 'token')",
+        f"(%s, %s, %s, 1, 'hash', 'token', {last})",
         (tenant, artifact, agent),
     )
     return cur.fetchone()
@@ -754,7 +1181,7 @@ def _mutant_commit(cur, key: tuple[str, str], agent: str) -> tuple[str, int]:
     """A commit through the arbitration function with its grant leg removed."""
     cur.execute(
         f"SELECT outcome, current_version FROM {_IT_SCHEMA}.{pg_spike_sql.MUTANT_FN_NAME}"
-        "(%s, %s, %s, 1, 'hash', 'token')",
+        f"(%s, %s, %s, 1, 'hash', 'token', {_NO_EPOCH})",
         (*key, agent),
     )
     return cur.fetchone()
@@ -862,6 +1289,7 @@ def test_tenant_id_is_leading_parameter(pg_dsn) -> None:
         cur.execute(f"SELECT {_IT_SCHEMA}.record_foreign_write(%s, 'a1', 'foreign', 'h')", (_TENANT_B,))
         cur.execute(f"SELECT {_IT_SCHEMA}.record_detection_tick(%s, 'run', 1, 2)", (_TENANT_B,))
         cur.execute(f"SELECT {_IT_SCHEMA}.record_detection_uncoverable(%s, 'run', 'r', 1)", (_TENANT_B,))
+        cur.execute(f"SELECT {_IT_SCHEMA}.start_epoch(%s), {_IT_SCHEMA}.advance_epoch(%s, 'b')", (_TENANT_B, _TENANT_B))
         assert _commit(cur, _TENANT_B, "a1", "w") == ("other_holder", 1)
         before = _tenant_snapshot(cur, _TENANT_B)
 
@@ -904,6 +1332,12 @@ def test_tenant_id_is_leading_parameter(pg_dsn) -> None:
         cur.execute(f"SELECT {_IT_SCHEMA}.clear_detection_edges(%s, ARRAY['a1'])", (_TENANT_A,))
         cur.execute(f"SELECT {_IT_SCHEMA}.record_detection_tick(%s, 'run', 3, 1)", (_TENANT_A,))
         cur.execute(f"SELECT {_IT_SCHEMA}.record_detection_uncoverable(%s, 'run', 'mine', 3)", (_TENANT_A,))
+        # And its coordinator epoch: another tenant's number is no number
+        # here, and an advance here moves this tenant's alone.
+        with pytest.raises(psycopg.Error) as refused:
+            cur.execute(f"SELECT {_IT_SCHEMA}.current_epoch(%s)", (_TENANT_A,))
+        assert refused.value.sqlstate == provisioning.MISSING_EPOCH_SQLSTATE
+        cur.execute(f"SELECT {_IT_SCHEMA}.start_epoch(%s), {_IT_SCHEMA}.advance_epoch(%s, 'a')", (_TENANT_A, _TENANT_A))
 
         assert _tenant_snapshot(cur, _TENANT_B) == before
 
@@ -918,18 +1352,20 @@ def _assert_tenant_leads_the_catalog(cur) -> None:
     assert cur.fetchall() == [
         (name, "p_tenant_id", "text")
         for name in (
-            "adjust_checkpoint_pin_refcount", "bind_caller_principal", "capture_version_vector",
+            "acquire_write", "adjust_checkpoint_pin_refcount", "advance_epoch", "bind_caller_principal",
+            "cancel_commit", "capture_version_vector",
             "claim_checkpoint_registration", "clear_agent_transient", "clear_detection_edges", "commit_all",
-            "commit_cas", "commit_cas_if_basis", "create_checkpoint", "decide_commit_cas", "effect_basis_view", "effect_begin_apply",
+            "commit_cas", "commit_cas_if_basis", "commit_held", "create_checkpoint", "current_epoch", "decide_commit_cas", "effect_basis_view", "effect_begin_apply",
             "effect_read", "effect_settle_apply", "evict_stale_notices",
             "evict_transfer_records",
-            "forget_agent", "get_caller_principal", "pop_pending_notices", "pop_preemption_notice",
-            "record_detection_tick", "record_detection_uncoverable", "record_foreign_write", "record_heartbeat",
+            "forget_agent", "get_caller_principal", "persist_artifact", "pop_pending_notices", "pop_preemption_notice",
+            "record_detection_tick", "record_detection_uncoverable", "record_first_content", "record_foreign_write",
+            "record_heartbeat",
             "record_last_reclamation", "record_preemption_notice", "register_artifact",
             "release_session", "remove_artifact", "resolve_or_register", "session_cut", "session_handles", "session_owner", "session_total", "set_agent_state",
-            "set_agent_transient", "set_artifact_and_content", "set_checkpoint_member_pin",
-            "set_checkpoint_member_restore", "set_checkpoint_restore_status", "set_transfer_status",
-            "transfer_grants", "transfer_paths",
+            "set_agent_transient", "set_checkpoint_member_pin",
+            "set_checkpoint_member_restore", "set_checkpoint_restore_status", "set_transfer_status", "start_epoch",
+            "sweep_candidates", "sweep_pair", "transfer_grants", "transfer_paths",
         )
     ]
     cur.execute(
@@ -965,15 +1401,20 @@ def test_function_hardening_search_path_pinned_and_no_public_execute(pg_dsn) -> 
             pytest.skip("CCS_TEST_PG_DSN cannot create and SET ROLE; the role arm needs a DSN that can")
         cur.execute(f"SET ROLE {_IT_OWNER}")
         cur.execute(provisioning.render_provisioning_sql(_IT_ROLE_SCHEMA, _IT_APP))
-        cur.execute(
-            f"INSERT INTO {_IT_ROLE_SCHEMA}.artifacts (tenant_id, artifact_id, name, version) VALUES ('t', 'a1', 'a1', 1)"
-        )
-        cur.execute(f"INSERT INTO {_IT_ROLE_SCHEMA}.anchor (tenant_id, artifact_id) VALUES ('t', 'a1')")
+        _seed_role_artifact(cur)
         cur.execute("RESET ROLE")
 
         _assert_functions_hardened(cur, _IT_ROLE_SCHEMA)
         _assert_role_grants(cur, _IT_ROLE_SCHEMA)
         _assert_role_boundaries(cur, _IT_ROLE_SCHEMA)
+
+
+def _seed_role_artifact(cur) -> None:
+    """The artifact the role checks work on, written by the schema's owner."""
+    cur.execute(
+        f"INSERT INTO {_IT_ROLE_SCHEMA}.artifacts (tenant_id, artifact_id, name, version) VALUES ('t', 'a1', 'a1', 1)"
+    )
+    cur.execute(f"INSERT INTO {_IT_ROLE_SCHEMA}.anchor (tenant_id, artifact_id) VALUES ('t', 'a1')")
 
 
 def _assert_functions_hardened(cur, schema: str) -> None:
@@ -986,17 +1427,19 @@ def _assert_functions_hardened(cur, schema: str) -> None:
     )
     rows = cur.fetchall()
     assert [row[0] for row in rows] == [
-        "adjust_checkpoint_pin_refcount", "bind_caller_principal", "capture_version_vector",
+        "acquire_write", "adjust_checkpoint_pin_refcount", "advance_epoch", "bind_caller_principal",
+        "cancel_commit", "capture_version_vector",
         "claim_checkpoint_registration", "clear_agent_transient", "clear_detection_edges", "commit_all", "commit_cas",
-        "commit_cas_if_basis", "create_checkpoint", "decide_commit_cas", "effect_basis_view", "effect_begin_apply",
+        "commit_cas_if_basis", "commit_held", "create_checkpoint", "current_epoch", "decide_commit_cas", "effect_basis_view", "effect_begin_apply",
             "effect_read", "effect_settle_apply", "evict_stale_notices",
         "evict_transfer_records", "forget_agent",
-        "get_caller_principal", "pop_pending_notices", "pop_preemption_notice", "record_detection_tick",
-        "record_detection_uncoverable", "record_foreign_write", "record_heartbeat", "record_last_reclamation",
+        "get_caller_principal", "persist_artifact", "pop_pending_notices", "pop_preemption_notice", "record_detection_tick",
+        "record_detection_uncoverable", "record_first_content", "record_foreign_write", "record_heartbeat",
+        "record_last_reclamation",
         "record_preemption_notice", "register_artifact", "release_session", "remove_artifact", "resolve_or_register", "schema_version", "session_cut", "session_handles", "session_owner", "session_total",
-        "set_agent_state", "set_agent_transient", "set_artifact_and_content", "set_checkpoint_member_pin",
-        "set_checkpoint_member_restore", "set_checkpoint_restore_status", "set_transfer_status",
-        "transfer_grants", "transfer_paths",
+        "set_agent_state", "set_agent_transient", "set_checkpoint_member_pin",
+        "set_checkpoint_member_restore", "set_checkpoint_restore_status", "set_transfer_status", "start_epoch",
+        "sweep_candidates", "sweep_pair", "transfer_grants", "transfer_paths",
     ]
     for name, secdef, config, acl in rows:
         assert secdef is True, f"{name} must be SECURITY DEFINER"
@@ -1086,6 +1529,12 @@ def _assert_role_grants(cur, schema: str) -> None:
     assert cur.fetchone() == (True, False)
 
 
+def _store_seconds(cur) -> int:
+    """The store's clock in the whole seconds its stamps are kept in."""
+    cur.execute("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint")
+    return cur.fetchone()[0]
+
+
 def _assert_role_boundaries(cur, schema: str) -> None:
     """The named role calls the functions and reads the tables but cannot
     write a row; a role the script did not name cannot call them even with
@@ -1096,13 +1545,13 @@ def _assert_role_boundaries(cur, schema: str) -> None:
     cur.execute(f"SELECT {schema}.schema_version()")
     assert cur.fetchone() == (provisioning.SCHEMA_VERSION,)
     cur.execute(f"SELECT {schema}.set_agent_state('t', 'a1', 'w', 'SHARED')")
-    cur.execute(f"SELECT outcome, current_version FROM {schema}.commit_cas('t', 'a1', 'w', 1, 'h', 'k')")
+    cur.execute(f"SELECT outcome, current_version FROM {schema}.commit_cas('t', 'a1', 'w', 1, 'h', 'k', {_NO_EPOCH})")
     assert cur.fetchone() == ("win", 2)
     cur.execute(f"SELECT version FROM {schema}.artifacts WHERE tenant_id = 't' AND artifact_id = 'a1'")
     assert cur.fetchone() == (2,)
     # A refused commit is counted by the function that refused it, and the
     # count is read from its table.
-    cur.execute(f"SELECT outcome FROM {schema}.commit_cas('t', 'a1', 'w', 1, 'h', 'k')")
+    cur.execute(f"SELECT outcome FROM {schema}.commit_cas('t', 'a1', 'w', 1, 'h', 'k', {_NO_EPOCH})")
     assert cur.fetchone() == ("version_mismatch",)
     cur.execute(f"SELECT artifact_id, agent, reason, count FROM {schema}.conflict_counters WHERE tenant_id = 't'")
     assert cur.fetchall() == [("a1", "w", "version_mismatch", 1)]
@@ -1132,6 +1581,14 @@ def _assert_role_boundaries(cur, schema: str) -> None:
     cur.execute(f"SELECT {schema}.resolve_or_register('t', 'a3', 'a2.md', 'h')")
     assert cur.fetchone() == ("a2",)
     cur.execute(f"SELECT {schema}.remove_artifact('t', 'a2')")
+    # A first content is recorded by its function, for a reader's own grant.
+    cur.execute(f"SELECT {schema}.resolve_or_register('t', 'a4', 'a4.md', '')")
+    cur.execute(f"SELECT {schema}.set_agent_state('t', 'a4', 'r', 'SHARED')")
+    cur.execute(f"SELECT {schema}.record_first_content('t', 'a4', 'r', 'h-read')")
+    assert cur.fetchone() == (True,)
+    cur.execute(f"SELECT content_hash FROM {schema}.artifacts WHERE tenant_id = 't' AND artifact_id = 'a4'")
+    assert cur.fetchone() == ("h-read",)
+    cur.execute(f"SELECT {schema}.remove_artifact('t', 'a4')")
     cur.execute(f"SELECT artifact_id FROM {schema}.artifacts WHERE tenant_id = 't'")
     assert cur.fetchall() == [("a1",)]
     # A principal is bound and read back only through its functions, by
@@ -1143,13 +1600,16 @@ def _assert_role_boundaries(cur, schema: str) -> None:
     cur.execute(f"SELECT {schema}.get_caller_principal('t', 'i1')")
     assert cur.fetchone() == ("p1",)
     # A heartbeat and a reclamation record are written by their functions and
-    # read from their tables; a forget removes an agent's rows.
+    # read from their tables; a forget removes an agent's rows and marks it.
+    before = _store_seconds(cur)
     cur.execute(f"SELECT {schema}.record_heartbeat('t', 'w', 7)")
-    cur.execute(f"SELECT agent, last_tick FROM {schema}.heartbeats WHERE tenant_id = 't'")
-    assert cur.fetchall() == [("w", 7)]
     cur.execute(f"SELECT {schema}.record_last_reclamation('t', 'a1', 'w', 'reclaim_heartbeat', 8)")
+    after = _store_seconds(cur)
+    cur.execute(f"SELECT agent, last_tick FROM {schema}.heartbeats WHERE tenant_id = 't'")
+    ((agent, beat),) = cur.fetchall()
     cur.execute(f"SELECT last_reclaim_trigger, last_reclaim_tick FROM {schema}.agent_states WHERE agent = 'w'")
-    assert cur.fetchall() == [("reclaim_heartbeat", 8)]
+    ((trigger, reclaimed),) = cur.fetchall()
+    assert (agent, trigger) == ("w", "reclaim_heartbeat") and before <= beat <= reclaimed <= after
     cur.execute(f"SELECT {schema}.set_agent_state('t', 'a1', 'r', 'SHARED')")
     cur.execute(f"SELECT {schema}.forget_agent('t', 'r')")
     assert cur.fetchone() == (1,)
@@ -1180,6 +1640,14 @@ def _assert_role_boundaries(cur, schema: str) -> None:
     cur.execute(f"SELECT {schema}.record_detection_uncoverable('t', 'run', 'r', 4)")
     cur.execute(f"SELECT run_id, reason FROM {schema}.foreign_write_uncoverable")
     assert cur.fetchall() == [("run", "r")]
+    # The coordinator epoch is started, read and advanced by its functions;
+    # its two tables stay unreadable.
+    cur.execute(f"SELECT {schema}.start_epoch('t')")
+    ((started,),) = cur.fetchall()
+    cur.execute(f"SELECT {schema}.advance_epoch('t', 'a drill')")
+    ((advanced,),) = cur.fetchall()
+    cur.execute(f"SELECT {schema}.current_epoch('t')")
+    assert cur.fetchone() == (advanced,) and advanced > started
     for write in (
         f"UPDATE {schema}.artifacts SET version = 9 WHERE tenant_id = 't'",
         f"UPDATE {schema}.agent_states SET state = 'INVALID' WHERE tenant_id = 't'",
@@ -1213,7 +1681,12 @@ def _assert_role_boundaries(cur, schema: str) -> None:
         f"INSERT INTO {schema}.conflict_counters VALUES ('t', 'a1', 'w', 'other_holder', 1)",
         f"UPDATE {schema}.conflict_counters SET count = 0",
         f"DELETE FROM {schema}.conflict_counters",
-        f"SELECT * FROM {schema}.decide_commit_cas('t', 'a1', 'w', 2, 'h', 'k')",
+        f"SELECT * FROM {schema}.decide_commit_cas('t', 'a1', 'w', 2, 'h', 'k', {_NO_EPOCH})",
+        f"SELECT epoch FROM {schema}.coordinator_epochs",
+        f"UPDATE {schema}.coordinator_epochs SET epoch = 1",
+        f"DELETE FROM {schema}.coordinator_epochs",
+        f"SELECT * FROM {schema}.epoch_advances",
+        f"DELETE FROM {schema}.epoch_advances",
     ):
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             cur.execute(write)
@@ -1226,11 +1699,11 @@ def _assert_role_boundaries(cur, schema: str) -> None:
     for call in (
         f"SELECT {schema}.set_agent_state('t', 'a1', 'x', 'SHARED')",
         f"SELECT {schema}.set_agent_transient('t', 'a1', 'x', 'ISG', 0)",
-        f"SELECT {schema}.set_artifact_and_content('t', 'a1', NULL, 'a1', 9, 'h', NULL, NULL, 'k')",
+        f"SELECT {schema}.persist_artifact('t', 'a1', NULL, 'a1', 9, 'h', NULL, NULL, 'k')",
         f"SELECT * FROM {schema}.commit_all('t', 'x', ARRAY['a1'], ARRAY[1]::bigint[], ARRAY['h'], "
-        "ARRAY[NULL]::bigint[], ARRAY['k'])",
+        "ARRAY[NULL]::bigint[], ARRAY['k'], ARRAY[false], NULL, false)",
         f"SELECT * FROM {schema}.commit_cas_if_basis('t', 'a1', 'x', 1, 'h', 'k', NULL, ARRAY['a1'], "
-        "ARRAY[1]::bigint[])",
+        "ARRAY[1]::bigint[], NULL, false)",
         f"SELECT {schema}.clear_agent_transient('t', 'a1', 'x')",
         f"SELECT * FROM {schema}.capture_version_vector('t', 's', ARRAY['a1'], 'x', 0)",
         f"SELECT * FROM {schema}.session_cut('t', 's1')",
@@ -1243,11 +1716,12 @@ def _assert_role_boundaries(cur, schema: str) -> None:
         f"SELECT {schema}.transfer_paths('t', ARRAY['a1'], ARRAY['x'], 'y')",
         f"SELECT {schema}.set_transfer_status('t', 'a1', 'declined', NULL, 1)",
         f"SELECT {schema}.evict_transfer_records('t', 1)",
-        f"SELECT * FROM {schema}.commit_cas('t', 'a1', 'x', 1, 'h', 'k')",
-        f"SELECT * FROM {schema}.decide_commit_cas('t', 'a1', 'x', 1, 'h', 'k')",
+        f"SELECT * FROM {schema}.commit_cas('t', 'a1', 'x', 1, 'h', 'k', {_NO_EPOCH})",
+        f"SELECT * FROM {schema}.decide_commit_cas('t', 'a1', 'x', 1, 'h', 'k', {_NO_EPOCH})",
         f"SELECT {schema}.register_artifact('t', 'x', 'x', 1, 'h', NULL)",
         f"SELECT {schema}.remove_artifact('t', 'a1')",
         f"SELECT {schema}.resolve_or_register('t', 'x', 'x', 'h')",
+        f"SELECT {schema}.record_first_content('t', 'a1', 'w', 'h')",
         f"SELECT * FROM {schema}.bind_caller_principal('t', 'i1', 'p', 'n')",
         f"SELECT {schema}.get_caller_principal('t', 'i1')",
         f"SELECT {schema}.record_heartbeat('t', 'x', 1)",
@@ -1261,6 +1735,11 @@ def _assert_role_boundaries(cur, schema: str) -> None:
         f"SELECT {schema}.clear_detection_edges('t', ARRAY['a1'])",
         f"SELECT {schema}.record_detection_tick('t', 'x', 1, 0)",
         f"SELECT {schema}.record_detection_uncoverable('t', 'x', 'r', 1)",
+        f"SELECT {schema}.start_epoch('t')",
+        f"SELECT {schema}.current_epoch('t')",
+        f"SELECT {schema}.advance_epoch('t', 'r')",
+        f"SELECT * FROM {schema}.acquire_write('t', 'a1', 'x', 'x', false, 1)",
+        f"SELECT * FROM {schema}.commit_held('t', 'a1', 'x', 'x', 1, 'h', NULL, NULL, NULL, false)",
         f"SELECT {schema}.schema_version()",
     ):
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
@@ -1368,7 +1847,8 @@ def _assert_faults_stay_loud(cur) -> None:
     before = _tenant_snapshot(cur, _TENANT_A)
     with pytest.raises(psycopg.DatabaseError) as raised:
         cur.execute(
-            f"SELECT * FROM {_IT_SCHEMA}.{provisioning.ARBITRATION_FUNCTION}(%s, 'unversioned', 'w', NULL, 'h', 'k')",
+            f"SELECT * FROM {_IT_SCHEMA}.{provisioning.ARBITRATION_FUNCTION}"
+            f"(%s, 'unversioned', 'w', NULL, 'h', 'k', {_NO_EPOCH})",
             (_TENANT_A,),
         )
     assert raised.value.sqlstate == provisioning.NULL_COMPARAND_SQLSTATE
@@ -1443,7 +1923,8 @@ def _assert_only_the_sentinel_rows(cur) -> str:
     for table in (
         "anchor", "session_pins", "session_meta", "commit_tokens", "removed_names", "retired_artifact_ids",
         "caller_principals", "heartbeats", "pending_notices", "foreign_write_counters", "foreign_write_observations",
-        "foreign_write_uncoverable", "conflict_counters",
+        "foreign_write_uncoverable", "conflict_counters", "effect_records", "forgotten_agents",
+        "coordinator_epochs", "epoch_advances",
     ):
         cur.execute(f"SELECT count(*) FROM {_IT_SCHEMA}.{table}")
         assert cur.fetchone() == (0,), table
@@ -1466,12 +1947,12 @@ def _assert_sentinel_out_of_the_functions_reach(cur) -> None:
             f"SELECT {_IT_SCHEMA}.set_agent_transient(%s, %s, 'intruder', 'ISG', 0)", (tenant, artifact)
         ),
         lambda: cur.execute(
-            f"SELECT {_IT_SCHEMA}.set_artifact_and_content(%s, %s, NULL, 'x', 9, 'h', NULL, NULL, 'k')",
+            f"SELECT {_IT_SCHEMA}.persist_artifact(%s, %s, NULL, 'x', 9, 'h', NULL, NULL, 'k')",
             (tenant, artifact),
         ),
         lambda: cur.execute(
             f"SELECT * FROM {_IT_SCHEMA}.commit_all(%s, 'intruder', ARRAY[%s], ARRAY[0]::bigint[], ARRAY['h'], "
-            "ARRAY[NULL]::bigint[], ARRAY['k'])",
+            "ARRAY[NULL]::bigint[], ARRAY['k'], ARRAY[false], NULL, false)",
             (tenant, artifact),
         ),
     )
@@ -1481,18 +1962,21 @@ def _assert_sentinel_out_of_the_functions_reach(cur) -> None:
         assert raised.value.sqlstate == provisioning.MISSING_ARTIFACT_SQLSTATE
     # Clearing changes nothing where there is no anchor, so it returns quietly.
     cur.execute(f"SELECT {_IT_SCHEMA}.clear_agent_transient(%s, %s, 'intruder')", (tenant, artifact))
+    # A cancel finds no artifact there and writes no token.
+    cur.execute(f"SELECT outcome, won_version FROM {_IT_SCHEMA}.cancel_commit(%s, %s, 'k')", (tenant, artifact))
+    assert cur.fetchone() == ("missing", None)
     # A basis commit decides a missing anchor is a vanished id, at the sentinel's
     # own version too, and writes nothing; with no basis it is commit_cas.
     cur.execute(
         f"SELECT outcome, moved_ids, moved_versions FROM {_IT_SCHEMA}.commit_cas_if_basis("
-        "%s, %s, 'intruder', 0, 'h', 'k', NULL, ARRAY[%s], ARRAY[0]::bigint[])",
+        "%s, %s, 'intruder', 0, 'h', 'k', NULL, ARRAY[%s], ARRAY[0]::bigint[], NULL, false)",
         (tenant, artifact, artifact),
     )
     assert cur.fetchone() == ("basis_moved", [artifact], [None])
     with pytest.raises(psycopg.DatabaseError) as raised:
         cur.execute(
             f"SELECT * FROM {_IT_SCHEMA}.commit_cas_if_basis(%s, %s, 'intruder', 0, 'h', 'k', NULL, "
-            "ARRAY[]::text[], ARRAY[]::bigint[])",
+            "ARRAY[]::text[], ARRAY[]::bigint[], NULL, false)",
             (tenant, artifact),
         )
     assert raised.value.sqlstate == provisioning.MISSING_ARTIFACT_SQLSTATE
@@ -1542,6 +2026,13 @@ def _assert_sentinel_out_of_the_functions_reach(cur) -> None:
     )
     cur.execute(f"SELECT {_IT_SCHEMA}.forget_agent(%s, %s)", (tenant, sentinel_agent))
     assert cur.fetchone() == (0,)
+    cur.execute(f"SELECT count(*) FROM {_IT_SCHEMA}.forgotten_agents")
+    assert cur.fetchone() == (0,)
+    # A sweep lists nothing there and, with no anchor to take, moves nothing.
+    cur.execute(f"SELECT * FROM {_IT_SCHEMA}.sweep_candidates(%s, 1, 1, 1)", (tenant,))
+    assert cur.fetchall() == []
+    cur.execute(f"SELECT {_IT_SCHEMA}.sweep_pair(%s, %s, %s, 1, 1, 1)", (tenant, artifact, sentinel_agent))
+    assert cur.fetchone() == (None,)
     # No notice can be queued there, though the sentinel's artifacts row
     # exists, and there is none to pop or evict.
     with pytest.raises(psycopg.errors.CheckViolation):
@@ -1760,99 +2251,34 @@ def test_effect_records_checks_refuse_rows_written_around_the_functions(pg_dsn) 
         assert [row[:2] for row in _effect_rows(cur)] == [("k", "unknown"), ("k2", "confirmed")]
 
 
-# --- the upgrade from version 1 --------------------------------------------------
-
-# The version-1 script exactly as the previous release rendered it, for the
-# ``ccs_spike`` schema and the provisioning user.
-_V1_GOLDEN = _GOLDEN.with_name("ccs_spike_v1.sql")
-
-
-def _version_1_script(schema: str) -> str:
-    """The version-1 script for ``schema``, granted to the provisioning user."""
-    return re.sub(r"\bccs_spike\b", schema, _V1_GOLDEN.read_text(encoding="utf-8"))
-
-
-def _upgrade_script(schema: str = _IT_SCHEMA, role: str = provisioning._PROVISIONING_ROLE) -> str:
-    return provisioning.render_upgrade_sql(schema, role)
-
-
-def _effect_family_lines(schema: str, role: str) -> list[str]:
-    """The REVOKE and GRANT lines version 2 adds for the effect functions."""
-    grantee = "CURRENT_USER" if role == provisioning._PROVISIONING_ROLE else f'"{role}"'
-    signatures = [sig for sig in _signatures(schema) if ".effect_" in sig]
-    assert len(signatures) == 4
-    return [f"REVOKE ALL ON FUNCTION {sig} FROM PUBLIC;" for sig in signatures] + [
-        f"GRANT EXECUTE ON FUNCTION {sig} TO {grantee};" for sig in signatures
-    ]
-
-
-def test_the_upgrade_adds_exactly_what_version_2_adds_to_version_1() -> None:
-    """Version 2's script is version 1's with the effect family added and the
-    version moved, nothing else; the upgrade carries that family and version."""
-    from ccs.coordinator.postgres import _ddl_effects  # noqa: PLC0415
-
-    role = provisioning._PROVISIONING_ROLE
-    tables, functions = _ddl_effects.render_effect_tables("ccs_spike"), _ddl_effects.render_effect_functions("ccs_spike")
-    lines = _effect_family_lines("ccs_spike", role)
-    version_2 = provisioning.render_provisioning_sql("ccs_spike", role)
-    version_1 = version_2.replace(f"{tables}\n\n", "").replace(f"{functions}\n\n", "")
-    for line in lines:
-        assert version_1.count(f"{line}\n") == 1, line
-        version_1 = version_1.replace(f"{line}\n", "")
-    version_1 = version_1.replace("AS $ccs$ SELECT 2 $ccs$;", "AS $ccs$ SELECT 1 $ccs$;")
-
-    assert f"{version_1}\n" == _V1_GOLDEN.read_text(encoding="utf-8")
-    upgrade = _upgrade_script("ccs_spike", role)
-    for part in (tables, functions, *lines, "AS $ccs$ SELECT 2 $ccs$;"):
-        assert part in upgrade, part[:80]
-
-
-def test_the_upgrade_locks_first_stamps_last_and_leaves_the_transaction_to_its_caller() -> None:
-    script = _upgrade_script(_IT_SCHEMA, _IT_APP)
-    statements = _top_level_statements(script)
-
-    assert statements[0].startswith("SELECT pg_catalog.pg_advisory_xact_lock(")
-    assert statements[1] == "DO"
-    assert statements[-1].startswith(f"CREATE OR REPLACE FUNCTION {_IT_SCHEMA}.schema_version() RETURNS integer")
-    assert re.search(r"\$ccs\$ SELECT (\d+) \$ccs\$;\Z", script).group(1) == str(provisioning.SCHEMA_VERSION)
-    assert not _TRANSACTION_CONTROL_RE.search(_top_level_sql(script))
-    assert not _INTERNAL_LABEL_RE.search(script)
-    assert script.count(f"'{provisioning.UPGRADE_REFUSED_SQLSTATE}'") == 4
-    assert provisioning.UPGRADE_REFUSED_SQLSTATE not in _PRIVATE_CODES
-    # One lock per schema: the same key for the same schema, another for another.
-    assert statements[0] == _top_level_statements(_upgrade_script(_IT_SCHEMA))[0]
-    assert statements[0] != _top_level_statements(_upgrade_script(_IT_ROLE_SCHEMA))[0]
-
-
-@pytest.mark.parametrize("name", [*_UNSAFE_NAMES, *_SPECIAL_ROLE_NAMES])
-def test_the_upgrade_refuses_an_unsafe_schema_or_role(name: str) -> None:
-    with pytest.raises(ValueError):
-        provisioning.render_upgrade_sql(_IT_SCHEMA, name)
-    if name not in _SPECIAL_ROLE_NAMES:
-        with pytest.raises(ValueError):
-            provisioning.render_upgrade_sql(name, _IT_APP)
+# --- the upgrade on a live store -----------------------------------------------
 
 
 def _catalog(cur, schema: str, *, with_ids: bool = True) -> tuple:
-    """Every function, relation, column and constraint in ``schema``, with
-    owners and privileges; without ids, the schema's name is normalized so two
-    schemas compare."""
+    """Every function, relation, column in its order with its default,
+    constraint and index in ``schema``, with owners and privileges; without
+    ids, the schema's name is normalized so two schemas compare."""
     queries = (
         "SELECT p.oid::int, p.oid::regprocedure::text, pg_get_functiondef(p.oid), p.proowner::regrole::text, "
         "p.proacl::text FROM pg_proc p WHERE p.pronamespace = %s::regnamespace",
         "SELECT c.oid::int, c.relname, c.relkind::text, c.relowner::regrole::text, c.relacl::text "
         "FROM pg_class c WHERE c.relnamespace = %s::regnamespace",
-        "SELECT c.oid::int, c.relname, a.attname, format_type(a.atttypid, a.atttypmod), a.attnotnull "
+        "SELECT c.oid::int, c.relname, row_number() OVER (PARTITION BY c.oid ORDER BY a.attnum), a.attname, "
+        "format_type(a.atttypid, a.atttypmod), a.attnotnull, pg_get_expr(d.adbin, d.adrelid) "
         "FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid "
+        "LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum "
         "WHERE c.relnamespace = %s::regnamespace AND a.attnum > 0 AND NOT a.attisdropped",
         "SELECT oid::int, conrelid::regclass::text, conname, pg_get_constraintdef(oid) "
         "FROM pg_constraint WHERE connamespace = %s::regnamespace",
+        "SELECT i.indexrelid::int, pg_get_indexdef(i.indexrelid) FROM pg_index i "
+        "JOIN pg_class c ON c.oid = i.indrelid WHERE c.relnamespace = %s::regnamespace",
         "SELECT oid::int, nspname, nspowner::regrole::text, nspacl::text FROM pg_namespace WHERE nspname = %s",
     )
     snapshot = []
     for query in queries:
         cur.execute(query, (schema,))
         rows = cur.fetchall()
+        assert rows, "the catalog query read nothing"
         if not with_ids:
             rows = [tuple(re.sub(rf"\b{schema}\b", "<schema>", v) if isinstance(v, str) else v for v in row[1:])
                     for row in rows]
@@ -1871,18 +2297,52 @@ def _schema_rows(cur, schema: str) -> dict[str, list[tuple]]:
     return rows
 
 
-def _seed_every_version_1_table(cur) -> None:
-    """At least one row in every table of a version-1 store, through its
-    functions where one writes the table, directly otherwise."""
+def _store_state(cur, schema: str) -> tuple:
+    return _catalog(cur, schema), _schema_rows(cur, schema)
+
+
+def _schema_version(cur, schema: str) -> int:
+    cur.execute(f"SELECT {schema}.schema_version()")
+    return cur.fetchone()[0]
+
+
+def _incarnation(cur, schema: str) -> list[tuple]:
+    """The store's id as both sentinel rows carry it."""
+    cur.execute(
+        f"SELECT a.commit_token, s.agent FROM {schema}.artifacts a "
+        f"JOIN {schema}.agent_states s USING (tenant_id, artifact_id) WHERE (tenant_id, artifact_id) = (%s, %s)",
+        _SENTINEL_KEY,
+    )
+    return cur.fetchall()
+
+
+def _seed_every_table(cur) -> None:
+    """At least one row in every table of a store at any kept version, through
+    its functions where one writes the table, directly otherwise."""
+    version = _schema_version(cur, _IT_SCHEMA)
+    later = {table for step in _upgrade_steps.UPGRADE_STEPS if step.version > version for table in step.tables}
     for artifact in ("a1", "a2"):
         _seed_artifact(cur, _TENANT_A, artifact)
     _seed_state(cur, _TENANT_A, "a1", ("r", "SHARED", 0))
-    assert _commit(cur, _TENANT_A, "a1", "w") == ("win", 2)
+    last = _BEFORE_VERSION_5 if version < 5 else _NO_EPOCH
+    assert _commit(cur, _TENANT_A, "a1", "w", last) == ("win", 2)
     assert _grant(cur, _TENANT_A, "a2", ("h", "EXCLUSIVE")) == "win"
-    assert _commit(cur, _TENANT_A, "a2", "w")[0] == "other_holder"
+    assert _commit(cur, _TENANT_A, "a2", "w", last)[0] == "other_holder"
     cur.execute(f"SELECT {_IT_SCHEMA}.capture_version_vector(%s, %s, ARRAY['a1'], 'w', 1)", (_TENANT_A, _KEY))
     for table, columns_and_values in _SENTINEL_REFUSED_ROWS.items():
-        cur.execute(f"INSERT INTO {_IT_SCHEMA}.{table} {columns_and_values}", (_TENANT_A, "a1"))
+        if table not in later:
+            cur.execute(f"INSERT INTO {_IT_SCHEMA}.{table} {columns_and_values}", (_TENANT_A, "a1"))
+    if "effect_records" not in later:
+        _seed_effect_records(cur)
+
+
+def _seed_effect_records(cur) -> None:
+    """One record still open and one settled, each begun by the store's own
+    function."""
+    for key in (_EFFECT_KEY, "still-open"):
+        assert _effect_begin(cur, key) == ("admitted", True)
+    assert _effect_settle(cur) is True
+    assert {(key, state) for key, state, _ in _effect_rows(cur)} == {(_EFFECT_KEY, "confirmed"), ("still-open", "unknown")}
 
 
 def _apply(dsn: str, script: str) -> None:
@@ -1892,45 +2352,67 @@ def _apply(dsn: str, script: str) -> None:
         conn.execute(script)
 
 
-def _refusal(cur, script: str) -> str:
-    """The SQLSTATE ``script`` is refused with; it must be refused."""
+def _assert_upgrade_refused(cur, script: str, message: str) -> None:
+    """``script`` is refused with the upgrade's own code and ``message``, and
+    the role schema's catalog and rows stay as they were."""
     import psycopg  # noqa: PLC0415 - the live half needs the extra
 
-    with pytest.raises(psycopg.Error) as refused:
-        cur.execute(script)
-    return refused.value.sqlstate
+    with psycopg.connect(cur.connection.info.dsn, password=cur.connection.info.password, autocommit=True) as watcher:
+        with watcher.cursor() as reader:
+            before = _store_state(reader, _IT_ROLE_SCHEMA)
+            with pytest.raises(psycopg.Error) as refused:
+                cur.execute(script)
+            assert refused.value.sqlstate == provisioning.UPGRADE_REFUSED_SQLSTATE, refused.value
+            assert message in refused.value.diag.message_primary
+            assert _store_state(reader, _IT_ROLE_SCHEMA) == before
+
+
+def _own_role_store(cur, version: int) -> None:
+    """A store at ``version`` in the role schema, provisioned by the
+    non-superuser owner for the app role, with the session left as the owner."""
+    if not _create_test_roles(cur):
+        pytest.fail("cannot tell: the DSN may not create the test roles")
+    cur.execute(f"SET ROLE {_IT_OWNER}")
+    cur.execute(_kept_script(version, _IT_ROLE_SCHEMA, _IT_APP))
 
 
 @pytest.mark.real_substrate
-def test_the_upgrade_keeps_every_row_and_matches_a_fresh_store(pg_dsn) -> None:
-    """A version-1 store with rows in every table upgrades to version 2 with
-    every row kept, the new table empty and unreadable, and the same catalog
-    as a store provisioned fresh at version 2."""
+@pytest.mark.parametrize(
+    ("start", "golden"),
+    [*((version, _KEPT_SCRIPTS[version]) for version in _STARTS), (2, _V2_FIRST_GOLDEN)],
+    ids=[*(f"from-version-{version}" for version in _STARTS), "from-the-first-version-2"],
+)
+def test_the_upgrade_keeps_every_row_and_matches_a_fresh_store(pg_dsn, start: int, golden: Path) -> None:
+    """A store with rows in every table moves to the current version with
+    every row and its id kept, the tables later versions add empty, and the
+    same catalog as a store provisioned fresh."""
     import psycopg  # noqa: PLC0415 - the live half needs the extra
 
-    _apply(pg_dsn, _version_1_script(_IT_SCHEMA))
+    _apply(pg_dsn, _script_kept_at(golden, _IT_SCHEMA))
     _apply(pg_dsn, _provisioner_script(_IT_ROLE_SCHEMA))
+    added = {table: [] for step in _upgrade_steps.UPGRADE_STEPS if step.version > start for table in step.tables}
     with psycopg.connect(pg_dsn, autocommit=True) as conn, conn.cursor() as cur:
-        _seed_every_version_1_table(cur)
-        before = _schema_rows(cur, _IT_SCHEMA)
+        _seed_every_table(cur)
+        before, incarnation = _schema_rows(cur, _IT_SCHEMA), _incarnation(cur, _IT_SCHEMA)
         assert [table for table, rows in before.items() if not rows] == []
+        assert len(incarnation) == 1 and len(set(incarnation[0])) == 1
 
         cur.execute(_upgrade_script())
 
-        cur.execute(f"SELECT {_IT_SCHEMA}.schema_version()")
-        assert cur.fetchone() == (provisioning.SCHEMA_VERSION,)
-        assert _schema_rows(cur, _IT_SCHEMA) == {**before, "effect_records": []}
+        assert _schema_version(cur, _IT_SCHEMA) == provisioning.SCHEMA_VERSION
+        assert _schema_rows(cur, _IT_SCHEMA) == {**before, **added}
+        assert _incarnation(cur, _IT_SCHEMA) == incarnation
         assert _catalog(cur, _IT_SCHEMA, with_ids=False) == _catalog(cur, _IT_ROLE_SCHEMA, with_ids=False)
 
 
 @pytest.mark.real_substrate
-def test_effect_ddl_rerun_is_noop(pg_dsn) -> None:
-    """The upgrade run again on the store it upgraded, or on a store
-    provisioned at version 2, changes no object, privilege or row: the same
-    ids, definitions and grants, and the records already written."""
+def test_the_upgrade_changes_nothing_on_a_store_at_the_current_version(pg_dsn) -> None:
+    """The upgrade run again on a store it upgraded, or on one provisioned at
+    the current version, changes no object, privilege or row: the same ids,
+    definitions and grants, and the records already written."""
     import psycopg  # noqa: PLC0415 - the live half needs the extra
 
-    _apply(pg_dsn, _version_1_script(_IT_SCHEMA))
+    _apply(pg_dsn, _kept_script(min(_STARTS), _IT_SCHEMA))
     _apply(pg_dsn, _provisioner_script(_IT_ROLE_SCHEMA))
     with psycopg.connect(pg_dsn, autocommit=True) as conn, conn.cursor() as cur:
         cur.execute(_upgrade_script())
@@ -1942,11 +2424,11 @@ def test_effect_ddl_rerun_is_noop(pg_dsn) -> None:
                 (_TENANT_A, "a" * 64, "b" * 64, "c" * 32, "d" * 64, _basis_view(cur, schema)),
             )
             assert cur.fetchone()[0] == provisioning.OUTCOME_ADMITTED
-            before = (_catalog(cur, schema), _schema_rows(cur, schema))
+            before = _store_state(cur, schema)
 
             cur.execute(_upgrade_script(schema))
 
-            assert (_catalog(cur, schema), _schema_rows(cur, schema)) == before
+            assert _store_state(cur, schema) == before
 
 
 def _seed_artifact_in(cur, schema: str) -> None:
@@ -1964,43 +2446,79 @@ def _basis_view(cur, schema: str) -> str:
 
 
 @pytest.mark.real_substrate
-def test_a_failure_anywhere_in_the_upgrade_leaves_the_store_at_version_1(pg_dsn) -> None:
-    """A statement that fails after the new table, among the new functions,
-    after the grants or just before the stamp leaves the store exactly as
-    version 1 had it; the whole script then upgrades it."""
+def test_the_upgrade_restores_a_changed_body_and_a_missing_function(pg_dsn) -> None:
+    """A store at the current version whose function bodies drifted, or that
+    lost a function, matches a fresh store again after the upgrade."""
     import psycopg  # noqa: PLC0415 - the live half needs the extra
 
-    _apply(pg_dsn, _version_1_script(_IT_SCHEMA))
-    upgrade = _upgrade_script()
-    markers = (
-        "-- The record for one key",
-        f"CREATE OR REPLACE FUNCTION {_IT_SCHEMA}.effect_settle_apply",
-        "-- Refuse unless the new table carries no grant",
-        f"CREATE OR REPLACE FUNCTION {_IT_SCHEMA}.schema_version",
-    )
+    _apply(pg_dsn, _provisioner_script(_IT_SCHEMA))
+    _apply(pg_dsn, _provisioner_script(_IT_ROLE_SCHEMA))
     with psycopg.connect(pg_dsn, autocommit=True) as conn, conn.cursor() as cur:
-        _seed_every_version_1_table(cur)
-        before = (_catalog(cur, _IT_SCHEMA), _schema_rows(cur, _IT_SCHEMA))
-        for marker in markers:
-            with pytest.raises(psycopg.errors.DivisionByZero):
-                cur.execute(_splice_before(upgrade, marker, "SELECT 1/0;"))
-            assert (_catalog(cur, _IT_SCHEMA), _schema_rows(cur, _IT_SCHEMA)) == before, marker
+        fresh = _catalog(cur, _IT_ROLE_SCHEMA, with_ids=False)
+        cur.execute(f"DROP FUNCTION {_IT_SCHEMA}.forget_agent(text, text)")
+        cur.execute(
+            f"CREATE OR REPLACE FUNCTION {_IT_SCHEMA}.session_total(p_tenant_id text) RETURNS bigint "
+            "LANGUAGE sql AS 'SELECT 7::bigint'"
+        )
+        assert _catalog(cur, _IT_SCHEMA, with_ids=False) != fresh
 
-        cur.execute(upgrade)
-        cur.execute(f"SELECT {_IT_SCHEMA}.schema_version()")
-        assert cur.fetchone() == (provisioning.SCHEMA_VERSION,)
+        cur.execute(_upgrade_script())
+
+        assert _catalog(cur, _IT_SCHEMA, with_ids=False) == fresh
+
+
+def _failure_points() -> tuple[str, ...]:
+    """Text just before which a failure is planted: each step's table, the
+    last function dropped, the first and the last re-created, the check and
+    the stamp."""
+    return (
+        "-- Effect records: ",
+        "-- Forgotten agents: ",
+        "-- The coordinator epoch: ",
+        "-- Coordinator epoch advances: ",
+        f"DROP FUNCTION IF EXISTS {_IT_SCHEMA}.set_artifact_and_content(",
+        f"CREATE OR REPLACE FUNCTION {_IT_SCHEMA}.decide_commit_cas(",
+        f"CREATE OR REPLACE FUNCTION {_IT_SCHEMA}.advance_epoch(",
+        f"REVOKE ALL ON FUNCTION {_IT_SCHEMA}.effect_settle_apply(",
+        "-- Refuse when anything this script created",
+        f"CREATE OR REPLACE FUNCTION {_IT_SCHEMA}.schema_version(",
+    )
 
 
 @pytest.mark.real_substrate
-def test_two_concurrent_upgrades_both_end_at_version_2(pg_dsn) -> None:
+@_from_each_start
+def test_a_failure_anywhere_in_the_upgrade_leaves_the_store_as_it_was(pg_dsn, start: int) -> None:
+    """A statement that fails before any new table, among the functions,
+    among the grants, before the check or just before the stamp leaves the
+    store exactly as its version had it; the whole script then upgrades it."""
+    import psycopg  # noqa: PLC0415 - the live half needs the extra
+
+    _apply(pg_dsn, _kept_script(start, _IT_SCHEMA))
+    upgrade = _upgrade_script()
+    with psycopg.connect(pg_dsn, autocommit=True) as conn, conn.cursor() as cur:
+        _seed_every_table(cur)
+        before = _store_state(cur, _IT_SCHEMA)
+        for marker in _failure_points():
+            with pytest.raises(psycopg.errors.DivisionByZero):
+                cur.execute(_splice_before(upgrade, marker, "SELECT 1/0;"))
+            assert _store_state(cur, _IT_SCHEMA) == before, marker
+
+        cur.execute(upgrade)
+        assert _schema_version(cur, _IT_SCHEMA) == provisioning.SCHEMA_VERSION
+
+
+@pytest.mark.real_substrate
+@_from_each_start
+def test_two_concurrent_upgrades_both_end_at_the_current_version(pg_dsn, start: int) -> None:
     """The second upgrade waits on the first's advisory lock, then finds the
-    store at version 2 and changes nothing; neither fails. A second upgrade
-    never seen waiting on that lock cannot tell, which fails."""
+    store at the current version and changes nothing; neither fails. A second
+    upgrade never seen waiting on that lock cannot tell, which fails."""
     import threading  # noqa: PLC0415
 
     import psycopg  # noqa: PLC0415 - the live half needs the extra
 
-    _apply(pg_dsn, _version_1_script(_IT_SCHEMA))
+    _apply(pg_dsn, _kept_script(start, _IT_SCHEMA))
+    _apply(pg_dsn, _provisioner_script(_IT_ROLE_SCHEMA))
     upgrade = _upgrade_script()
     outcome: dict[str, object] = {}
     with psycopg.connect(pg_dsn, autocommit=False) as first, psycopg.connect(pg_dsn, autocommit=True) as second:
@@ -2022,13 +2540,8 @@ def test_two_concurrent_upgrades_both_end_at_version_2(pg_dsn) -> None:
     assert outcome == {"second": "upgraded"}
     assert waited, "cannot tell: the second upgrade was never seen waiting on the advisory lock"
     with psycopg.connect(pg_dsn, autocommit=True) as conn, conn.cursor() as cur:
-        cur.execute(f"SELECT {_IT_SCHEMA}.schema_version()")
-        assert cur.fetchone() == (provisioning.SCHEMA_VERSION,)
-        cur.execute(
-            "SELECT count(*) FROM pg_proc WHERE pronamespace = %s::regnamespace AND proname LIKE 'effect%%'",
-            (_IT_SCHEMA,),
-        )
-        assert cur.fetchone() == (4,)
+        assert _schema_version(cur, _IT_SCHEMA) == provisioning.SCHEMA_VERSION
+        assert _catalog(cur, _IT_SCHEMA, with_ids=False) == _catalog(cur, _IT_ROLE_SCHEMA, with_ids=False)
 
 
 def _await_advisory_wait(dsn: str, pid: int, timeout_s: float = 10.0) -> bool:
@@ -2050,93 +2563,373 @@ def _await_advisory_wait(dsn: str, pid: int, timeout_s: float = 10.0) -> bool:
     return False
 
 
+def _stamp(value: str) -> str:
+    return f"CREATE OR REPLACE FUNCTION {_IT_ROLE_SCHEMA}.schema_version() RETURNS integer LANGUAGE sql AS 'SELECT {value}'"
+
+
+# What the owner does to a version-1 store granted to the app role, the role
+# the upgrade then names, and the refusal it must get. A case that needs
+# another version starts from the one named in _REFUSED_FROM.
+_REFUSED_FROM = {
+    "the-next-versions-table": 2, "a-missing-table-at-version-2": 2, "version-4s-table-at-version-3": 3,
+    "a-missing-table-at-version-3": 3, "a-missing-table-at-version-4": 4,
+}
+_REFUSED_UPGRADES = {
+    "no-version": (_stamp("NULL::integer"), _IT_APP, "is at version <NULL>, which this upgrade does not move"),
+    "version-0": (_stamp("0"), _IT_APP, "is at version 0, which this upgrade does not move"),
+    "a-later-version": (_stamp("99"), _IT_APP, "is at version 99, which this upgrade does not move"),
+    "a-later-versions-table": (
+        f"CREATE TABLE {_IT_ROLE_SCHEMA}.effect_records (x integer)", _IT_APP,
+        "is at version 1 but already has a table named effect_records",
+    ),
+    "the-next-versions-table": (
+        f"CREATE TABLE {_IT_ROLE_SCHEMA}.forgotten_agents (x integer)", _IT_APP,
+        "is at version 2 but already has a table named forgotten_agents",
+    ),
+    "version-4s-table-at-version-3": (
+        f"CREATE TABLE {_IT_ROLE_SCHEMA}.epoch_advances (x integer)", _IT_APP,
+        "is at version 3 but already has a table named epoch_advances",
+    ),
+    "a-missing-table-at-version-3": (
+        f"DROP TABLE {_IT_ROLE_SCHEMA}.forgotten_agents", _IT_APP,
+        "is at version 3 but has no table named forgotten_agents",
+    ),
+    "a-missing-table-at-version-4": (
+        f"DROP TABLE {_IT_ROLE_SCHEMA}.epoch_advances", _IT_APP,
+        "is at version 4 but has no table named epoch_advances",
+    ),
+    "a-missing-table": (
+        f"DROP TABLE {_IT_ROLE_SCHEMA}.conflict_counters", _IT_APP,
+        "is at version 1 but has no table named conflict_counters",
+    ),
+    "a-missing-table-at-version-2": (
+        f"DROP TABLE {_IT_ROLE_SCHEMA}.effect_records", _IT_APP,
+        "is at version 2 but has no table named effect_records",
+    ),
+    "a-role-with-no-grant": ("SELECT 1", _IT_OTHER, f"role {_IT_OTHER} holds no EXECUTE of its own on register_artifact"),
+    "a-role-that-does-not-exist": ("SELECT 1", _IT_MISSING, f"role {_IT_MISSING} holds no EXECUTE of its own"),
+    "the-owner-in-place-of-the-role": (
+        "SELECT 1", provisioning._PROVISIONING_ROLE,
+        f"register_artifact of schema {_IT_ROLE_SCHEMA} is granted to {_IT_APP}:",
+    ),
+    "the-owner-in-place-of-two-roles": (
+        f"GRANT EXECUTE ON FUNCTION {_signature_of('register_artifact', _IT_ROLE_SCHEMA)} TO {_IT_OTHER}",
+        provisioning._PROVISIONING_ROLE,
+        f"register_artifact of schema {_IT_ROLE_SCHEMA} is granted to {_IT_APP}, {_IT_OTHER}:",
+    ),
+}
+
+
 @pytest.mark.real_substrate
-def test_the_upgrade_refuses_a_version_it_does_not_move_and_a_stray_effect_table(pg_dsn) -> None:
-    """A store stamped 3, or one at version 1 that already has a table named
-    effect_records, is refused before anything changes."""
+@pytest.mark.parametrize("case", _REFUSED_UPGRADES)
+def test_the_upgrade_refuses_a_store_or_role_it_was_not_rendered_for(pg_dsn, case: str) -> None:
+    """A store at no version this script moves, one holding a later version's
+    table or lacking one of its own, or a role the store's functions are not
+    granted to is refused before anything changes. A store that lacks a table
+    would bind and fail on its first use, and the wrong role would leave the
+    coordinator's without the functions the upgrade adds."""
     import psycopg  # noqa: PLC0415 - the live half needs the extra
 
-    _apply(pg_dsn, _version_1_script(_IT_SCHEMA))
+    change, role, message = _REFUSED_UPGRADES[case]
     with psycopg.connect(pg_dsn, autocommit=True) as conn, conn.cursor() as cur:
-        cur.execute(f"CREATE TABLE {_IT_SCHEMA}.effect_records (x integer)")
-        before = (_catalog(cur, _IT_SCHEMA), _schema_rows(cur, _IT_SCHEMA))
-        assert _refusal(cur, _upgrade_script()) == provisioning.UPGRADE_REFUSED_SQLSTATE
-        assert (_catalog(cur, _IT_SCHEMA), _schema_rows(cur, _IT_SCHEMA)) == before
-
-        cur.execute(f"DROP TABLE {_IT_SCHEMA}.effect_records")
-        cur.execute(
-            f"CREATE OR REPLACE FUNCTION {_IT_SCHEMA}.schema_version() RETURNS integer LANGUAGE sql AS 'SELECT 3'"
-        )
-        before = (_catalog(cur, _IT_SCHEMA), _schema_rows(cur, _IT_SCHEMA))
-        assert _refusal(cur, _upgrade_script()) == provisioning.UPGRADE_REFUSED_SQLSTATE
-        assert (_catalog(cur, _IT_SCHEMA), _schema_rows(cur, _IT_SCHEMA)) == before
+        _own_role_store(cur, _REFUSED_FROM.get(case, 1))
+        cur.execute(change)
+        _assert_upgrade_refused(cur, _upgrade_script(_IT_ROLE_SCHEMA, role), message)
 
 
 @pytest.mark.real_substrate
-def test_the_upgrade_runs_as_the_schema_owner_and_refuses_any_other_role(pg_dsn) -> None:
-    """Under SET ROLE to the non-superuser owner, the new objects belong to
-    that owner and the new functions grant EXECUTE to it and the role alone,
-    with the new table unreadable. A role that does not own the schema, a
-    superuser included, is refused before any change."""
+def test_a_second_role_commits_again_once_the_upgrade_has_run_for_it(pg_dsn) -> None:
+    """The functions a step drops lose the grants of every role but the one the
+    script ran for. The other role is refused until the script runs for it,
+    which the store at the current version still allows."""
+    import psycopg  # noqa: PLC0415 - the live half needs the extra
+
+    commit = f"SELECT outcome FROM {_IT_ROLE_SCHEMA}.commit_cas('t', 'a1', 'w', 1, 'h', 'k', {_NO_EPOCH})"
+    with psycopg.connect(pg_dsn, autocommit=True) as conn, conn.cursor() as cur:
+        _own_role_store(cur, 2)
+        _seed_role_artifact(cur)
+        cur.execute(f"GRANT USAGE ON SCHEMA {_IT_ROLE_SCHEMA} TO {_IT_OTHER}")
+        cur.execute(f"GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA {_IT_ROLE_SCHEMA} TO {_IT_OTHER}")
+        cur.execute(_upgrade_script(_IT_ROLE_SCHEMA, _IT_APP))
+        cur.execute(f"SET ROLE {_IT_OTHER}")
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            cur.execute(commit)
+
+        cur.execute(f"SET ROLE {_IT_OWNER}")
+        cur.execute(_upgrade_script(_IT_ROLE_SCHEMA, _IT_OTHER))
+        for role, answer in ((_IT_OTHER, "win"), (_IT_APP, "version_mismatch")):
+            cur.execute(f"SET ROLE {role}")
+            cur.execute(commit)
+            assert cur.fetchone() == (answer,), role
+
+
+# The calls by which a coordinator of an earlier version moves a version, as its
+# binding sends them. v0.18.0 sends all but the last.
+_COMMITS_BEFORE_VERSION_5 = {
+    "commit_cas": ("commit_cas(%s, %s, 'w', 1, 'h', 'k', NULL)", 1),
+    "commit_cas_if_basis": ("commit_cas_if_basis(%s, %s, 'w', 1, 'h', 'k', NULL, %s, ARRAY[1]::bigint[])", 2),
+    "commit_all": ("commit_all(%s, 'w', %s, ARRAY[1]::bigint[], ARRAY['h'], ARRAY[NULL]::bigint[], ARRAY['k'])", 0),
+    "set_artifact_and_content": ("set_artifact_and_content(%s, %s, NULL, 'x', 2, 'h', NULL, 'w', 'k')", 1),
+    "commit_held": ("commit_held(%s, %s, 'h', 'h', 1, 'h', NULL, 'k')", 1),
+}
+
+
+@pytest.mark.real_substrate
+@pytest.mark.parametrize("start", [2, 4], ids=lambda version: f"from-version-{version}")
+def test_a_commit_as_an_earlier_version_sends_it_lands_nothing_after_the_upgrade(pg_dsn, start: int) -> None:
+    import psycopg  # noqa: PLC0415 - the live half needs the extra
+
+    _apply(pg_dsn, _kept_script(start, _IT_SCHEMA))
+    sent = {name: call for name, call in _COMMITS_BEFORE_VERSION_5.items() if name != "commit_held" or start >= 4}
+    with psycopg.connect(pg_dsn, autocommit=True) as conn, conn.cursor() as cur:
+        _seed_artifact(cur, _TENANT_A, "a1")
+        _seed_state(cur, _TENANT_A, "a1", ("h", "EXCLUSIVE", 0))
+
+        def answer(call: str, listed: int) -> str:
+            params = {0: (["a1"],), 1: ("a1",), 2: ("a1", ["a1"])}[listed]
+            cur.execute(f"SELECT outcome FROM {_IT_SCHEMA}.{call}", (_TENANT_A, *params))
+            return cur.fetchone()[0]
+
+        for name, (call, listed) in sent.items():
+            with conn.transaction(force_rollback=True):
+                if name != "commit_held":
+                    cur.execute(f"DELETE FROM {_IT_SCHEMA}.agent_states WHERE tenant_id = %s", (_TENANT_A,))
+                assert answer(call, listed) == "win", name
+
+        cur.execute(_upgrade_script())
+        before = _schema_rows(cur, _IT_SCHEMA)
+        for name, (call, listed) in sent.items():
+            with pytest.raises(psycopg.errors.UndefinedFunction):
+                answer(call, listed)
+        assert _schema_rows(cur, _IT_SCHEMA) == before
+
+
+@pytest.mark.real_substrate
+@_from_each_start
+def test_the_upgrade_runs_for_the_owner_when_no_other_role_is_granted(pg_dsn, start: int) -> None:
+    """A store whose owner is also the coordinator's role grants its functions
+    to nobody else, and moves by the script rendered for the owner."""
     import psycopg  # noqa: PLC0415 - the live half needs the extra
 
     with psycopg.connect(pg_dsn, autocommit=True) as conn, conn.cursor() as cur:
         if not _create_test_roles(cur):
             pytest.fail("cannot tell: the DSN may not create the test roles")
         cur.execute(f"SET ROLE {_IT_OWNER}")
-        cur.execute(_version_1_script(_IT_ROLE_SCHEMA))
-        upgrade = _upgrade_script(_IT_ROLE_SCHEMA, _IT_APP)
-        before = (_catalog(cur, _IT_ROLE_SCHEMA), _schema_rows(cur, _IT_ROLE_SCHEMA))
-        for intruder in (_IT_OTHER, None):
-            cur.execute(f"SET ROLE {_IT_OTHER}" if intruder else "RESET ROLE")
-            assert _refusal(cur, upgrade) == provisioning.UPGRADE_REFUSED_SQLSTATE, intruder
+        cur.execute(_kept_script(start, _IT_ROLE_SCHEMA))
+        cur.execute(_upgrade_script(_IT_ROLE_SCHEMA))
+        assert _schema_version(cur, _IT_ROLE_SCHEMA) == provisioning.SCHEMA_VERSION
+
+
+@pytest.mark.real_substrate
+def test_the_upgrade_refuses_a_role_that_only_reaches_the_grant_another_way(pg_dsn) -> None:
+    """A superuser may call any function and a member inherits its role's
+    grants, but neither is the role the store's functions are granted to."""
+    import psycopg  # noqa: PLC0415 - the live half needs the extra
+
+    with psycopg.connect(pg_dsn, autocommit=True) as conn, conn.cursor() as cur:
+        cur.execute("SELECT rolname FROM pg_roles WHERE rolname = session_user AND rolsuper")
+        superuser = cur.fetchone()
+        if superuser is None:
+            pytest.fail("cannot tell: the DSN's user is not a superuser")
+        _own_role_store(cur, 1)
+        cur.execute("RESET ROLE")
+        cur.execute(f"GRANT {_IT_APP} TO {_IT_OTHER}")
+        granted = _signature_of("register_artifact", _IT_ROLE_SCHEMA)
+        for role in (superuser[0], _IT_OTHER):
+            cur.execute("SELECT has_function_privilege(%s, %s, 'EXECUTE')", (role, granted))
+            assert cur.fetchone() == (True,), role
+            cur.execute(f"SET ROLE {_IT_OWNER}")
+            _assert_upgrade_refused(cur, _upgrade_script(_IT_ROLE_SCHEMA, role), f"role {role} holds no EXECUTE of its own")
             cur.execute("RESET ROLE")
-            assert (_catalog(cur, _IT_ROLE_SCHEMA), _schema_rows(cur, _IT_ROLE_SCHEMA)) == before
+
+
+@pytest.mark.real_substrate
+@_from_each_start
+def test_the_upgrade_runs_as_the_schema_owner_and_refuses_any_other_role(pg_dsn, start: int) -> None:
+    """Under SET ROLE to the non-superuser owner, the new objects belong to
+    that owner and every function grants EXECUTE as provisioning grants it,
+    with the new tables unreadable and every other refusal as on a store
+    provisioned fresh. A role that does not own the schema, a superuser
+    included, is refused before any change."""
+    import psycopg  # noqa: PLC0415 - the live half needs the extra
+
+    with psycopg.connect(pg_dsn, autocommit=True) as conn, conn.cursor() as cur:
+        _own_role_store(cur, start)
+        upgrade = _upgrade_script(_IT_ROLE_SCHEMA, _IT_APP)
+        for intruder in (f"SET ROLE {_IT_OTHER}", "RESET ROLE"):
+            cur.execute("RESET ROLE")
+            cur.execute(intruder)
+            _assert_upgrade_refused(cur, upgrade, f"only the owner of schema {_IT_ROLE_SCHEMA} may upgrade it")
 
         cur.execute(f"SET ROLE {_IT_OWNER}")
         cur.execute(upgrade)
         cur.execute("RESET ROLE")
-        effect = [sig for sig in _signatures(_IT_ROLE_SCHEMA) if ".effect_" in sig]
-        for signature in effect:
+        for signature in _signatures(_IT_ROLE_SCHEMA):
             cur.execute(
                 "SELECT p.proowner::regrole::text, ARRAY(SELECT DISTINCT a.grantee::regrole::text "
                 "FROM aclexplode(p.proacl) a ORDER BY 1) FROM pg_proc p WHERE p.oid = %s::regprocedure",
                 (signature,),
             )
-            assert cur.fetchone() == (_IT_OWNER, sorted((_IT_OWNER, _IT_APP))), signature
-        cur.execute(
-            "SELECT relowner::regrole::text, relacl, has_table_privilege(%s, oid, 'SELECT') "
-            "FROM pg_class WHERE oid = %s::regclass",
-            (_IT_APP, f"{_IT_ROLE_SCHEMA}.effect_records"),
-        )
-        assert cur.fetchone() == (_IT_OWNER, None, False)
+            granted = [_IT_OWNER] if signature in _owner_only(_IT_ROLE_SCHEMA) else sorted((_IT_OWNER, _IT_APP))
+            assert cur.fetchone() == (_IT_OWNER, granted), signature
+        for table in ("effect_records", "forgotten_agents", "coordinator_epochs", "epoch_advances"):
+            cur.execute(
+                "SELECT relowner::regrole::text, relacl, has_table_privilege(%s, oid, 'SELECT') "
+                "FROM pg_class WHERE oid = %s::regclass",
+                (_IT_APP, f"{_IT_ROLE_SCHEMA}.{table}"),
+            )
+            assert cur.fetchone() == (_IT_OWNER, None, False), table
+        cur.execute(f"SET ROLE {_IT_OWNER}")
+        _seed_role_artifact(cur)
+        cur.execute("RESET ROLE")
+        _assert_role_boundaries(cur, _IT_ROLE_SCHEMA)
+
+
+# Names the scripts use without a schema, each also defined in the test schema
+# with the argument types a call passes. Each raises when it runs.
+_SAME_NAMES = f"""
+CREATE SCHEMA {_IT_SCHEMA};
+GRANT USAGE ON SCHEMA {_IT_SCHEMA} TO PUBLIC;
+CREATE FUNCTION {_IT_SCHEMA}.next_name(text[], name) RETURNS text[] LANGUAGE plpgsql
+    AS $$ BEGIN RAISE EXCEPTION 'test schema: array_agg ran'; END $$;
+CREATE AGGREGATE {_IT_SCHEMA}.array_agg(name) (SFUNC = {_IT_SCHEMA}.next_name, STYPE = text[], INITCOND = '{{}}');
+CREATE FUNCTION {_IT_SCHEMA}.cardinality(text[]) RETURNS integer LANGUAGE plpgsql
+    AS $$ BEGIN RAISE EXCEPTION 'test schema: cardinality ran'; END $$;
+CREATE FUNCTION {_IT_SCHEMA}.joined(text, oid) RETURNS text LANGUAGE plpgsql
+    AS $$ BEGIN RAISE EXCEPTION 'test schema: || ran'; END $$;
+CREATE OPERATOR {_IT_SCHEMA}.|| (LEFTARG = text, RIGHTARG = oid, FUNCTION = {_IT_SCHEMA}.joined);
+CREATE FUNCTION {_IT_SCHEMA}.num_nulls(double precision, text, text) RETURNS integer LANGUAGE plpgsql IMMUTABLE
+    AS $$ BEGIN RAISE EXCEPTION 'test schema: num_nulls ran'; END $$;
+"""
+
+
+def _references_to_the_test_schema(cur) -> list[tuple]:
+    """The constraints that were created calling a function of the test schema."""
+    cur.execute(
+        "SELECT d.classid::regclass::text, p.proname::text FROM pg_depend d JOIN pg_proc p "
+        "ON d.refclassid = 'pg_proc'::regclass AND p.oid = d.refobjid "
+        "WHERE p.pronamespace = %s::regnamespace AND d.classid = 'pg_constraint'::regclass",
+        (_IT_SCHEMA,),
+    )
+    return cur.fetchall()
+
+
+@pytest.mark.real_substrate
+@pytest.mark.parametrize("start", [None, *_STARTS], ids=lambda start: f"from-version-{start}" if start else "provisioning")
+def test_the_scripts_names_resolve_in_pg_catalog_whatever_the_sessions_path(pg_dsn, start: int | None) -> None:
+    """A name a script leaves without a schema is the built-in, also when the
+    session's path reaches another object of that name, and the session keeps
+    its path."""
+    import psycopg  # noqa: PLC0415 - the live half needs the extra
+
+    with psycopg.connect(pg_dsn, autocommit=True) as conn, conn.cursor() as cur:
+        cur.execute(_SAME_NAMES)
+        if start is None:
+            script = provisioning.render_provisioning_sql(_IT_ROLE_SCHEMA, _IT_APP)
+            assert _create_test_roles(cur), "cannot tell: the DSN may not create the test roles"
+            cur.execute(f"SET ROLE {_IT_OWNER}")
+        else:
+            script = _upgrade_script(_IT_ROLE_SCHEMA, _IT_APP)
+            _own_role_store(cur, start)
+        cur.execute(f'SET search_path = "$user", {_IT_SCHEMA}, public')
+        with pytest.raises(psycopg.errors.RaiseException, match="test schema: array_agg ran"):
+            cur.execute("SELECT array_agg(rolname) FROM pg_roles")
+
+        cur.execute(script)
+
+        assert _schema_version(cur, _IT_ROLE_SCHEMA) == provisioning.SCHEMA_VERSION
+        assert _references_to_the_test_schema(cur) == []
+        cur.execute("SHOW search_path")
+        assert cur.fetchone() == (f'"$user", {_IT_SCHEMA}, public',)
+
+
+@pytest.mark.real_substrate
+def test_the_upgrade_leaves_a_grant_on_an_older_object_alone(pg_dsn) -> None:
+    """A SELECT the owner gave a monitoring role on a table the store already
+    had neither stops the upgrade nor is taken away by it."""
+    import psycopg  # noqa: PLC0415 - the live half needs the extra
+
+    with psycopg.connect(pg_dsn, autocommit=True) as conn, conn.cursor() as cur:
+        _own_role_store(cur, 1)
+        cur.execute(f"GRANT SELECT ON {_IT_ROLE_SCHEMA}.artifacts TO {_IT_OTHER}")
+        cur.execute(_upgrade_script(_IT_ROLE_SCHEMA, _IT_APP))
+        cur.execute(f"SELECT has_table_privilege(%s, '{_IT_ROLE_SCHEMA}.artifacts', 'SELECT')", (_IT_OTHER,))
+        assert cur.fetchone() == (True,)
+        assert _schema_version(cur, _IT_ROLE_SCHEMA) == provisioning.SCHEMA_VERSION
+
+
+# The table and the function first by name among those an upgrade creates in a
+# store at each earlier version, which are the ones its refusal names. From
+# version 4 it creates no table.
+_CREATED = {
+    1: ("coordinator_epochs", "acquire_write"),
+    2: ("coordinator_epochs", "acquire_write"),
+    3: ("coordinator_epochs", "acquire_write"),
+    4: (None, "cancel_commit"),
+}
+_WIDENED = {
+    "select-on-tables": ("SELECT ON TABLES", _IT_OTHER),
+    "select-to-the-role": ("SELECT ON TABLES", _IT_APP),
+    "execute-on-functions": ("EXECUTE ON FUNCTIONS", _IT_OTHER),
+}
 
 
 @pytest.mark.real_substrate
 @pytest.mark.parametrize(
-    "default_privilege",
+    ("start", "privilege", "grantee"),
     [
-        f"GRANT SELECT ON TABLES TO {_IT_OTHER}",
-        f"GRANT SELECT ON TABLES TO {_IT_APP}",
-        f"GRANT EXECUTE ON FUNCTIONS TO {_IT_OTHER}",
+        pytest.param(start, *widened, id=f"{case}-from-version-{start}")
+        for start, (table, _) in _CREATED.items()
+        for case, widened in _WIDENED.items()
+        if table is not None or widened[0] != "SELECT ON TABLES"
     ],
-    ids=["select-on-tables", "select-to-the-role", "execute-on-functions"],
 )
-def test_the_upgrade_refuses_a_default_privilege_that_widens_the_new_objects(pg_dsn, default_privilege) -> None:
-    """A default privilege the owner added after provisioning would grant the
-    new table to any role, the coordinator role included, or the new
-    functions to a third role; the upgrade refuses and leaves the store at
-    version 1."""
+def test_the_upgrade_refuses_a_default_privilege_that_widens_the_new_objects(
+    pg_dsn, start: int, privilege: str, grantee: str
+) -> None:
+    """A default privilege the owner added after provisioning would grant a
+    new table to any role, the coordinator role included, or a new function
+    to a third role; the upgrade refuses and leaves the store as it was."""
     import psycopg  # noqa: PLC0415 - the live half needs the extra
 
+    table, function = _CREATED[start]
+    message = {
+        "SELECT ON TABLES": f"{table} of schema {_IT_ROLE_SCHEMA} grants SELECT to {grantee}",
+        "EXECUTE ON FUNCTIONS": f"{function} of schema {_IT_ROLE_SCHEMA} grants EXECUTE to {grantee}",
+    }[privilege]
     with psycopg.connect(pg_dsn, autocommit=True) as conn, conn.cursor() as cur:
-        if not _create_test_roles(cur):
-            pytest.fail("cannot tell: the DSN may not create the test roles")
-        cur.execute(f"SET ROLE {_IT_OWNER}")
-        cur.execute(_version_1_script(_IT_ROLE_SCHEMA))
-        cur.execute(f"ALTER DEFAULT PRIVILEGES IN SCHEMA {_IT_ROLE_SCHEMA} {default_privilege}")
-        before = (_catalog(cur, _IT_ROLE_SCHEMA), _schema_rows(cur, _IT_ROLE_SCHEMA))
+        _own_role_store(cur, start)
+        cur.execute(f"ALTER DEFAULT PRIVILEGES IN SCHEMA {_IT_ROLE_SCHEMA} GRANT {privilege} TO {grantee}")
+        _assert_upgrade_refused(cur, _upgrade_script(_IT_ROLE_SCHEMA, _IT_APP), message)
 
-        assert _refusal(cur, _upgrade_script(_IT_ROLE_SCHEMA, _IT_APP)) == provisioning.UPGRADE_REFUSED_SQLSTATE
 
-        assert (_catalog(cur, _IT_ROLE_SCHEMA), _schema_rows(cur, _IT_ROLE_SCHEMA)) == before
+@pytest.mark.real_substrate
+@pytest.mark.parametrize("lost", ["before-the-upgrade", "to-a-step-of-the-upgrade"])
+def test_the_upgrade_refuses_a_default_privilege_on_a_function_it_creates_again(pg_dsn, monkeypatch, lost: str) -> None:
+    """A function the store had lost, or one a step drops because its header
+    changed, is a new object when the upgrade creates it again, so a default
+    privilege reaches it too. Without that privilege it comes back granted as
+    provisioning grants it."""
+    import psycopg  # noqa: PLC0415 - the live half needs the extra
+
+    dropped = "forget_agent(text, text)"
+    with psycopg.connect(pg_dsn, autocommit=True) as conn, conn.cursor() as cur:
+        _own_role_store(cur, provisioning.SCHEMA_VERSION)
+        if lost == "before-the-upgrade":
+            cur.execute(f"DROP FUNCTION {_IT_ROLE_SCHEMA}.{dropped}")
+        else:
+            _with_an_extra_step(monkeypatch, _upgrade_steps.UpgradeStep(version=99, dropped=(dropped,)))
+        privilege = f"EXECUTE ON FUNCTIONS TO {_IT_OTHER}"
+        cur.execute(f"ALTER DEFAULT PRIVILEGES IN SCHEMA {_IT_ROLE_SCHEMA} GRANT {privilege}")
+        upgrade = _upgrade_script(_IT_ROLE_SCHEMA, _IT_APP)
+        _assert_upgrade_refused(cur, upgrade, f"forget_agent of schema {_IT_ROLE_SCHEMA} grants EXECUTE to {_IT_OTHER}")
+
+        revoked = privilege.replace(" TO ", " FROM ")
+        cur.execute(f"ALTER DEFAULT PRIVILEGES IN SCHEMA {_IT_ROLE_SCHEMA} REVOKE {revoked}")
+        cur.execute(upgrade)
+        cur.execute(
+            "SELECT ARRAY(SELECT a.grantee::regrole::text FROM aclexplode(p.proacl) a ORDER BY 1) FROM pg_proc p "
+            "WHERE p.oid = %s::regprocedure",
+            (f"{_IT_ROLE_SCHEMA}.{dropped}",),
+        )
+        assert cur.fetchone() == (sorted((_IT_OWNER, _IT_APP)),)

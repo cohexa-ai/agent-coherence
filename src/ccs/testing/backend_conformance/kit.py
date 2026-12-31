@@ -68,23 +68,40 @@ deleted row's registration never resolves again);
 :func:`assert_moved_basis_reports_every_move_and_writes_nothing` (every moved or
 vanished id reported, the target's too whether or not it is a member, and
 nothing written); and
-:func:`assert_peer_cannot_land_between_basis_compare_and_commit`, which starts a
-peer writer from the registry's named basis-compare step (``_compare_basis``)
-and requires it to land only after the commit. On SQLite the peer writes
-through a second handle, so only a compare inside the commit's own transaction
-holds it off.
+:func:`assert_peer_cannot_land_between_basis_compare_and_commit`, which stops
+the commit between its compare and its write, starts a peer writer there and
+requires it to land only after the commit. Where a second handle opens the same
+store the peer writes through one, so only a compare inside the commit's own
+transaction holds it off.
 
 **BACKEND-DEFINED** (``assert_declared_*`` functions taking a
 :class:`RegistryFactory` AND a :class:`RestartDeclaration`): behaviors the
 contract explicitly lets backends DIVERGE on — restart survival, sweep timing.
 The function asserts the arm behaves *as ITS OWN declaration says* — the caller
-passes ``RestartDeclaration.SURVIVES`` for sqlite and ``RestartDeclaration.LOST``
-for in-memory, and the SAME function verifies each against its own declared
+passes ``RestartDeclaration.SURVIVES`` for sqlite, ``RestartDeclaration.LOST``
+for in-memory and ``RestartDeclaration.SURVIVES_HASH_ONLY`` for a store that
+keeps no bodies, and the SAME function verifies each against its own declared
 disposition. Because the signature REQUIRES a per-arm declaration, a
 backend-defined scenario is structurally incapable of asserting cross-arm
 identity — that is the mechanism that keeps the split honest (a reviewer cannot
 accidentally turn restart-survival into a must-match assertion; the type won't
 let them).
+
+Five scenarios are in neither family, because only some backends can run them.
+:func:`assert_liveness_is_backend_sourced` is for a backend whose store keeps the
+time. It judges holders from another process whose clock is an hour out, so it
+takes a :class:`StoreClockArm` beside the factory: how that process opens the
+store, and how a heartbeat is moved back in it.
+:func:`assert_arbitration_path_has_zero_retries` is for a backend whose store can
+count the commits it was asked to decide, and takes what reads that number.
+
+Three more are for a backend that declares ``compares_coordinator_epoch``: its
+store keeps a number that an operator can advance, and compares it with the one
+a commit names. :func:`assert_epoch_stale_rejected_inside_step` races commits
+against advances from another process, so it also takes what opens the store
+there; :func:`assert_absent_epoch_rejected_on_routed_write` and
+:func:`assert_unissuable_comparand_is_rejected` take the factory alone. Each
+fails a backend that does not declare it.
 
 The :class:`RegistryFactory` protocol is deliberately narrow (mint one arm, close
 handles) so a degraded-stub factory (the repository's
@@ -107,24 +124,31 @@ import sys
 import threading
 import time
 import warnings
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import Enum
+from functools import partial
 from pathlib import Path
 from typing import Protocol
 from uuid import UUID, uuid4
 
 from ccs.coordinator import sqlite_registry as _sqlite_registry_module
-from ccs.coordinator.backend_contract import R18_LIVENESS_SOURCE, LivenessSourceObligation
+from ccs.coordinator.backend_contract import LivenessSource, LivenessSourceObligation, is_liveness_record
 from ccs.coordinator.registry import ArtifactRegistry
-from ccs.coordinator.registry_protocol import BasisMoved, TransferRequest
+from ccs.coordinator.registry_protocol import BasisMoved, HeldCommitRequest, LivenessThresholds, TransferRequest
 from ccs.coordinator.service import CoordinatorService, ReleaseRequest
 from ccs.coordinator.sqlite_registry import SqliteArtifactRegistry
+from ccs.coordinator.store_steps import held_commit_store
+from ccs.core.clock import monotonic_seconds
 from ccs.core.exceptions import (
+    CAS_UNISSUABLE_REASON,
     SESSION_INVALIDATED_REASON,
     STALE_READ_GENERATION_REASON,
     VERSION_MISMATCH_REASON,
+    CasRetryable,
+    CasUnissuable,
+    EpochRefused,
     ForgetRefused,
     SessionInvalidated,
     StaleReadGeneration,
@@ -134,6 +158,8 @@ from ccs.core.types import (
     Artifact,
     CommitAllEntry,
     ConflictDetail,
+    DataPlaneDeferredRead,
+    EpochClaim,
     FetchRequest,
     MultiCommitConflict,
     MultiCommitResult,
@@ -141,6 +167,7 @@ from ccs.core.types import (
     SnapshotSession,
     VersionedContent,
 )
+from ccs.testing.process_harness import ContenderContext, ContenderSpec, ProcessRaceHarness, run_in_subprocess
 
 # The reclaim trigger the fence keys on (a RECLAIM_TRIGGER bumps owner_generation
 # WITHOUT a version move — exactly what version-CAS cannot see). Named here as the
@@ -186,6 +213,21 @@ class RegistryFactory(Protocol):
     store on a fresh handle (the sqlite "restart"); an in-memory factory leaves it
     ``None`` (a fresh in-memory instance is a fresh, empty store — the declared
     restart-loss).
+
+    A factory may also offer three members. None is declared here, so a factory
+    without them still satisfies the protocol.
+
+    - ``reopen(registry)`` closes a registry it minted and returns a new one on
+      the same store, as after a restart.
+    - ``opens_one_store = True`` says that every call opens the same store, for
+      a store with no file to put in ``db_path``. Without it such a factory
+      gets one handle, and the scenarios that race two writers then prove what
+      that handle's own lock orders, never what the store arbitrates.
+    - ``hold_basis_write(target)`` stops a commit under a basis between its
+      compare and its write, for a store that does both in one call: a context
+      manager that holds what a write to ``target`` waits for, and neither a
+      compare nor a write to any other artifact does, and yields a call that
+      says whether a commit waits there now.
     """
 
     def __call__(self) -> object:
@@ -265,6 +307,12 @@ class SqliteFactory:
         self._handles.append(reg)
         return reg
 
+    def reopen(self, registry: SqliteArtifactRegistry) -> SqliteArtifactRegistry:
+        """The same file on a new handle, the first one closed, as after a
+        restart."""
+        registry.close()
+        return self()
+
     def close_all(self) -> None:
         for reg in self._handles:
             reg.close()
@@ -278,6 +326,11 @@ class SqliteFactory:
 # ---------------------------------------------------------------------------
 # Small helpers shared across scenarios.
 # ---------------------------------------------------------------------------
+
+
+def _opens_one_store(factory: RegistryFactory) -> bool:
+    """Whether every call of ``factory`` opens the same store."""
+    return getattr(factory, "opens_one_store", factory.db_path is not None)
 
 
 def _register(
@@ -316,7 +369,7 @@ def assert_cas_arbitration_one_winner(factory: RegistryFactory) -> None:
     Only the correctness property is a hard assert; "did the threads overlap" is a
     ``RuntimeWarning`` (a constrained runner may serialize)."""
     writer_reg = factory()
-    peer_reg = factory() if factory.db_path is not None else writer_reg
+    peer_reg = factory() if _opens_one_store(factory) else writer_reg
     artifact_id = uuid4()
     _register(writer_reg, artifact_id, version=1)
 
@@ -341,8 +394,9 @@ def assert_cas_arbitration_one_winner(factory: RegistryFactory) -> None:
             if in_flight["n"] > 1:
                 overlap.set()
         try:
-            results[writer_id] = regs[writer_id].commit_cas(  # type: ignore[attr-defined]
-                artifact_id, writer_id, expected_version=1, content_hash=content_hash, tick=5
+            commit = partial(regs[writer_id].commit_cas, artifact_id, writer_id)  # type: ignore[attr-defined]
+            results[writer_id] = _sent_until_the_store_answers(
+                partial(commit, expected_version=1, content_hash=content_hash, tick=5)
             )
         finally:
             with lock:
@@ -392,7 +446,7 @@ def assert_single_writer_under_contention(factory: RegistryFactory) -> None:
     assertion fails on it. The failure message NAMES the missing tuple element
     (grant arbitration / other_holder)."""
     reg = factory()
-    peer_reg = factory() if factory.db_path is not None else reg
+    peer_reg = factory() if _opens_one_store(factory) else reg
     artifact_id = uuid4()
     _register(reg, artifact_id, version=1)
 
@@ -887,7 +941,9 @@ def assert_sweep_reclaim_records_its_cause(factory: RegistryFactory) -> None:
     reclamation slot in that SAME ``set_agent_state`` call. The sweep makes no
     second write, so a backend that leaves the slot out records no reclaim at
     all: ``/status`` reads every reclaim as an ordinary release, and the
-    reclaimed holder's commit error never says its grant was reclaimed.
+    reclaimed holder's commit error never says its grant was reclaimed. The
+    tick is the caller's, or the store's clock where the class declares
+    ``LivenessSource.BACKEND_SOURCED``.
 
     The voluntary release revokes a write claim the same way but is not a
     reclaim, so it must record nothing."""
@@ -897,11 +953,13 @@ def assert_sweep_reclaim_records_its_cause(factory: RegistryFactory) -> None:
     holder, releaser = uuid4(), uuid4()
 
     reg.set_agent_state(artifact_id, holder, MESIState.EXCLUSIVE, tick=1)  # type: ignore[attr-defined]
-    reg.set_agent_state(  # type: ignore[attr-defined]
-        artifact_id, holder, MESIState.INVALID, trigger=_RECLAIM_TRIGGER, tick=7
+    reclaim = partial(
+        reg.set_agent_state, artifact_id, holder, MESIState.INVALID, trigger=_RECLAIM_TRIGGER  # type: ignore[attr-defined]
     )
+    rule = _StampRule(reg, getattr(getattr(reg, "liveness_record", None), "source", None))
+    allowed = rule.allowed(7, lambda tick: reclaim(tick=tick))
     slot = reg.get_last_reclamation(holder, artifact_id)  # type: ignore[attr-defined]
-    assert slot == (_RECLAIM_TRIGGER, 7), (
+    assert slot is not None and slot[0] == _RECLAIM_TRIGGER and slot[1] in allowed, (
         f"a sweep reclaim left the pair INVALID with reclamation slot {slot!r}: "
         "set_agent_state must record (trigger, tick) in the same write as the "
         "reclaim, because the sweep never writes the slot separately"
@@ -1296,6 +1354,34 @@ def assert_commit_all_refusals_carry_each_members_generation_pair(factory: Regis
             _pair_on(detail), expected[artifact_id],
             f"commit_all's {reason} refusal for the {label} member",
         )
+
+
+def assert_commit_all_refuses_a_recorded_member_that_must_be_new(factory: RegistryFactory) -> None:
+    """A batch may mark a file that must not exist yet (MUST-MATCH). A path is
+    registered at version 1 without content, and a first read records its content
+    at the same version, so the version cannot tell the two apart. A marked member
+    whose row has recorded content is refused ``version_mismatch`` in the step
+    that commits, and holds the whole batch. One whose row has none lands."""
+    reg = factory()
+    agent, recorded, fresh = uuid4(), uuid4(), uuid4()
+    _register(reg, recorded, name="recorded.md")
+    reg.register_artifact(Artifact(id=fresh, name="fresh.md", version=1, content_hash=""), content="")  # type: ignore[attr-defined]
+    before = [reg.get_artifact(artifact_id) for artifact_id in (recorded, fresh)]  # type: ignore[attr-defined]
+    must_be_new = CommitAllEntry(expected_version=1, content_hash=_hash("new"), must_be_new=True)
+
+    held = reg.commit_all(agent, {recorded: must_be_new, fresh: must_be_new})  # type: ignore[attr-defined]
+    assert isinstance(held, MultiCommitConflict), (
+        f"a member that must be new landed over recorded content: commit_all answered {held!r}"
+    )
+    reasons = {artifact_id: detail.reason for artifact_id, detail in held.per_artifact.items()}
+    assert reasons == {recorded: VERSION_MISMATCH_REASON}, reasons
+    after = [reg.get_artifact(artifact_id) for artifact_id in (recorded, fresh)]  # type: ignore[attr-defined]
+    assert after == before, "a held batch must change neither member"
+
+    unmarked = CommitAllEntry(expected_version=1, content_hash=_hash("read, then written"))
+    landed = reg.commit_all(agent, {recorded: unmarked, fresh: must_be_new})  # type: ignore[attr-defined]
+    assert isinstance(landed, MultiCommitResult), f"a file with no recorded content is new, got {landed!r}"
+    assert dict(landed.versions) == {recorded: 2, fresh: 2}
 
 
 def assert_fenced_persist_raise_carries_the_generation_pair(factory: RegistryFactory) -> None:
@@ -1929,7 +2015,9 @@ def _seed_ended_identity(reg: object, svc: CoordinatorService) -> _EndedIdentity
     _read_as(svc, world.peer, world.read)
     _read_as(svc, world.ended, world.read)
     svc.write(agent_id=world.ended, artifact_id=world.reclaimed, issued_at_tick=2)
-    swept = svc.enforce_stable_grant_timeouts(current_tick=10, heartbeat_timeout_ticks=5, max_hold_ticks=1_000)
+    swept = svc.enforce_liveness(
+        current_tick=10, thresholds=LivenessThresholds(transient_timeout=1_000, heartbeat_timeout=5, max_hold=1_000)
+    )
     assert swept == 1, f"scenario precondition: the sweep reclaims one grant, reclaimed {swept}"
     _read_as(svc, world.peer, world.reclaimed)
     reread = _read_as(svc, world.ended, world.reclaimed)
@@ -2194,95 +2282,161 @@ def assert_moved_basis_reports_every_move_and_writes_nothing(factory: RegistryFa
 # its compare and its compare-and-swap. Its absence after this long is the
 # observation; the effect gate's window tests use the same figure.
 _BASIS_WINDOW_WAIT = 0.5
-# The bound on the peer's own wait: retries of a locked store and the final join.
-_BASIS_PEER_BOUND = 10.0
+# The bound on every other wait in a race, the stopped commit's included. It is
+# longer than the window, or the commit would go on inside it.
+_BASIS_WAIT_BOUND = 10.0
 
 
-def _cas_retrying_a_locked_store(reg: object, artifact_id: UUID, outcome: list[object]) -> None:
-    """The peer's compare-and-swap, on its own thread and (SQLite) its own
-    handle. A write lock held past the store's busy timeout raises ``database
-    is locked``, which a slow runner can reach while the basis commit holds its
-    transaction open; the peer retries that until a bound, so the scenario
-    observes ordering rather than the timeout."""
-    deadline = time.monotonic() + _BASIS_PEER_BOUND
+def _sent_until_the_store_answers(call: Callable[[], object]) -> object:
+    """What ``call`` answered, sent again while the store says that it changed
+    nothing: ``database is locked`` on SQLite and ``CasRetryable`` from a
+    database server. A slow runner can reach either behind another writer, and
+    a race judges the order of the writers rather than a timeout."""
+    deadline = time.monotonic() + _BASIS_WAIT_BOUND
     while True:
         try:
-            outcome.append(
-                reg.commit_cas(  # type: ignore[attr-defined]
-                    artifact_id, uuid4(), expected_version=1, content_hash=_hash("peer"), tick=6
-                )
-            )
-            return
-        except sqlite3.OperationalError as exc:
-            busy = (getattr(exc, "sqlite_errorcode", 0) & 0xFF) == sqlite3.SQLITE_BUSY
+            return call()
+        except (sqlite3.OperationalError, CasRetryable) as exc:
+            busy = isinstance(exc, CasRetryable) or (getattr(exc, "sqlite_errorcode", 0) & 0xFF) == sqlite3.SQLITE_BUSY
             if not busy or time.monotonic() >= deadline:
-                outcome.append(exc)
-                return
+                raise
+            time.sleep(0.01)
+
+
+_LANDED_IN_WINDOW = (
+    "a peer writer landed between the basis compare and the commit: the compare does "
+    "not run inside the commit's own transaction, so the target can commit on a basis "
+    "that has already moved"
+)
+_HELD_TOO_WIDE = (
+    "cannot tell: the hold keeps every writer off, not the commit alone: a write to an artifact outside "
+    "the commit did not land while hold_basis_write(target) held"
+)
+
+
+def _wait_until(is_true: Callable[[], bool]) -> None:
+    """Return once ``is_true``, or when the bound has passed."""
+    deadline = time.monotonic() + _BASIS_WAIT_BOUND
+    while not is_true() and time.monotonic() < deadline:
+        time.sleep(0.01)
+
+
+class _Sent:
+    """One call on a thread of its own, and what it returned or raised."""
+
+    def __init__(self, call: Callable[[], object]) -> None:
+        self.answers: list[object] = []
+        self.thread = threading.Thread(target=self._send, args=(call,), daemon=True)
+
+    def _send(self, call: Callable[[], object]) -> None:
+        try:
+            self.answers.append(_sent_until_the_store_answers(call))
+        except Exception as exc:  # noqa: BLE001 - the scenario reports it
+            self.answers.append(exc)
+
+    @property
+    def landed(self) -> bool:
+        return any(isinstance(answer, tuple) for answer in self.answers)
+
+
+@contextmanager
+def _joined_at_the_end(*calls: _Sent) -> Iterator[None]:
+    """No call outlives the block, however it ends: the factory closes the
+    handles they run on."""
+    try:
+        yield
+    finally:
+        for call in calls:
+            if call.thread.ident is not None:
+                call.thread.join(_BASIS_WAIT_BOUND)
+
+
+@contextmanager
+def _stopped_after_the_compare(reg: object, _target: UUID) -> Iterator[Callable[[], bool]]:
+    """``hold_basis_write`` for a registry whose commit runs a named compare
+    step (``_compare_basis``): the commit waits as that step returns."""
+    real_compare = getattr(reg, "_compare_basis", None)
+    assert real_compare is not None, (
+        f"{type(reg).__name__} has no _compare_basis step to stop its commit at: its factory must offer "
+        "hold_basis_write(target)"
+    )
+    compared, go_on = threading.Event(), threading.Event()
+
+    def compare_then_wait(comparands: object) -> object:
+        moved = real_compare(comparands)
+        compared.set()
+        go_on.wait(_BASIS_WAIT_BOUND)
+        return moved
+
+    reg._compare_basis = compare_then_wait  # type: ignore[attr-defined]  # noqa: SLF001
+    try:
+        yield compared.is_set
+    finally:
+        go_on.set()
+        del reg._compare_basis  # type: ignore[attr-defined]  # noqa: SLF001
 
 
 def assert_peer_cannot_land_between_basis_compare_and_commit(factory: RegistryFactory) -> None:
     """The basis compare and the target's compare-and-swap are one step
-    (MUST-MATCH). A peer writer starts the moment the registry's named compare
-    step (``_compare_basis``) returns and is given ``_BASIS_WINDOW_WAIT``
-    seconds to commit a non-target member. It must still be waiting when that
-    window ends; the target then wins on the basis it was compared against, and
-    the peer lands afterwards.
+    (MUST-MATCH). The commit is stopped between the two, by the factory's
+    ``hold_basis_write`` or else as the registry's named compare step
+    (``_compare_basis``) returns, and a peer writer is given
+    ``_BASIS_WINDOW_WAIT`` seconds to commit a non-target member. It must still
+    be waiting when that window ends; the target then wins on the basis it was
+    compared against, and the peer lands afterwards.
 
-    On SQLite the peer writes through a SECOND handle on the same store, so the
-    registry lock does not hold it off: only a compare that runs inside the
-    commit's own ``BEGIN IMMEDIATE`` does. A backend that compares in a
-    separate read and commits in a later transaction lets the peer land in
-    between, and its commit then lands on a basis that has already moved. The
-    in-memory arm runs both writers on one registry, where its lock is the
-    serialization."""
+    Where a second handle opens the same store the peer writes through one, so
+    the registry lock does not hold it off: only a compare that runs inside the
+    commit's own transaction does. A backend that compares in a separate read
+    and commits in a later transaction lets the peer land in between, and its
+    commit then lands on a basis that has already moved. The in-memory arm runs
+    both writers on one registry, where its lock is the serialization."""
     reg = factory()
-    peer_reg = factory() if factory.db_path is not None else reg
+    peer_reg = factory() if _opens_one_store(factory) else reg
     member, target = uuid4(), uuid4()
     _register(reg, member, version=1, name="brief.md")
     _register(reg, target, version=1, name="approvals.md")
-
-    peer_outcome: list[object] = []
-    peer = threading.Thread(
-        target=_cas_retrying_a_locked_store, args=(peer_reg, member, peer_outcome), daemon=True
+    committed, landed = _race_a_stopped_basis_commit(factory, (reg, peer_reg), (member, target))
+    assert isinstance(committed, tuple) and committed[0].version == 2, (
+        f"the target must win on the unmoved basis, got {committed!r}"
     )
-    seam: dict[str, object] = {"fired": 0, "landed_in_window": None}
-    real_compare = reg._compare_basis  # type: ignore[attr-defined]  # noqa: SLF001 - the named seam
-
-    def compare_then_start_peer(comparands: object) -> object:
-        moved = real_compare(comparands)
-        seam["fired"] = int(seam["fired"]) + 1  # type: ignore[call-overload]
-        if seam["fired"] == 1:
-            peer.start()
-            peer.join(timeout=_BASIS_WINDOW_WAIT)
-            seam["landed_in_window"] = not peer.is_alive()
-        return moved
-
-    reg._compare_basis = compare_then_start_peer  # type: ignore[attr-defined]  # noqa: SLF001
-    try:
-        result = reg.commit_cas_if_basis(  # type: ignore[attr-defined]
-            {member: 1}, target, uuid4(), expected_version=1, content_hash=_hash("approved"), tick=5
-        )
-    finally:
-        del reg._compare_basis  # type: ignore[attr-defined]  # noqa: SLF001
-        if peer.is_alive():
-            peer.join(timeout=_BASIS_PEER_BOUND)
-
-    assert seam["fired"] == 1, (
-        "the commit never ran its named basis-compare step, so the peer was never started"
-    )
-    assert seam["landed_in_window"] is False, (
-        "a peer writer landed between the basis compare and the commit: the compare does "
-        "not run inside the commit's own transaction, so the target can commit on a basis "
-        "that has already moved"
-    )
-    assert isinstance(result, tuple) and result[0].version == 2, (
-        f"the target must win on the unmoved basis, got {result!r}"
-    )
-    assert not peer.is_alive(), "the peer writer never landed after the commit"
-    assert len(peer_outcome) == 1 and isinstance(peer_outcome[0], tuple), (
-        f"the peer's own commit must land after the basis commit, got {peer_outcome!r}"
-    )
+    assert isinstance(landed, tuple), f"the peer's own commit must land after the basis commit, got {landed!r}"
     assert reg.get_artifact(member).version == 2  # type: ignore[attr-defined]
+
+
+def _race_a_stopped_basis_commit(
+    factory: RegistryFactory, regs: tuple[object, object], ids: tuple[UUID, UUID]
+) -> tuple[object, object]:
+    """Stop the target's commit between its compare and its write, start the
+    member's writer there, and let the commit go on once the window has ended:
+    what each of the two answered."""
+    (reg, peer_reg), (member, target) = regs, ids
+    unrelated = _register(reg, uuid4(), name="unrelated.md").id
+    commit = _Sent(partial(
+        reg.commit_cas_if_basis,  # type: ignore[attr-defined]
+        {member: 1}, target, uuid4(), expected_version=1, content_hash=_hash("approved"), tick=5,
+    ))
+    peer, elsewhere = (_Sent(_peer_write(peer_reg, artifact)) for artifact in (member, unrelated))
+    hold = getattr(factory, "hold_basis_write", None) or partial(_stopped_after_the_compare, reg)
+    with _joined_at_the_end(commit, peer, elsewhere), hold(target) as is_stopped:
+        elsewhere.thread.start()
+        elsewhere.thread.join(_BASIS_WAIT_BOUND)
+        assert elsewhere.landed, _HELD_TOO_WIDE
+        commit.thread.start()
+        _wait_until(lambda: is_stopped() or bool(commit.answers))
+        peer.thread.start()
+        peer.thread.join(_BASIS_WINDOW_WAIT)
+        stayed, landed_in_window = is_stopped() and not commit.answers, peer.landed
+    assert stayed, f"cannot tell: the commit did not stay between its basis compare and its write: {commit.answers!r}"
+    assert not landed_in_window, _LANDED_IN_WINDOW
+    assert commit.answers and peer.answers, "one of the two writers never answered after the window ended"
+    return commit.answers[0], peer.answers[0]
+
+
+def _peer_write(reg: object, artifact_id: UUID) -> Callable[[], object]:
+    """Another agent's compare-and-swap of a file at version 1."""
+    commit = partial(reg.commit_cas, artifact_id, uuid4())  # type: ignore[attr-defined]
+    return partial(commit, expected_version=1, content_hash=_hash("peer"), tick=6)
 
 
 # ===========================================================================
@@ -2304,6 +2458,11 @@ class RestartDeclaration(Enum):
     store on a fresh handle still finds the session cut and serves the owner's
     pinned bytes. The Tier-1 durability disposition (sqlite)."""
 
+    SURVIVES_HASH_ONLY = "survives_hash_only"
+    """The session cut and its owner survive, as under ``SURVIVES``, but the
+    store keeps hashes, not bodies: the owner's read names the pinned version
+    and its hash, and the bytes are the caller's to fetch."""
+
     LOST = "lost"
     """The backend is process-scoped: a fresh instance is a fresh, empty store —
     the session cut is GONE and a read fails closed. This is the HONEST in-memory
@@ -2317,26 +2476,47 @@ def assert_declared_restart_survival(
     """Restart survival (BACKEND-DEFINED). Begin a session, then simulate a
     "restart" and assert the arm behaves as ``declaration`` says:
 
-    - ``SURVIVES`` (durable arm): re-open the SAME db file on a FRESH handle; the
+    - ``SURVIVES`` (durable arm): re-open the SAME store on a FRESH handle; the
       session cut is still readable AND the owner can still serve the pinned bytes
-      (identity survived). Requires ``factory.db_path`` (a shared store to re-open).
+      (identity survived). Requires a factory whose calls open one store.
+    - ``SURVIVES_HASH_ONLY`` (durable arm that keeps no bodies): the same, but the
+      owner's read answers with the pinned version and its hash. The factory's
+      ``reopen`` closes the first handle before that read, so it has to have one.
     - ``LOST`` (process-scoped arm): a FRESH instance has NO pins — the cut is
       ``None`` and a read FAILS CLOSED (``session_invalidated``), never live HEAD.
       The declared loss is asserted AS DECLARED — not treated as a regression.
 
     This function NEVER compares the two arms to each other. Each arm is checked
     only against the disposition it declared — that is the structural split."""
-    if declaration is RestartDeclaration.SURVIVES:
-        _assert_restart_survives(factory)
-    else:
+    if declaration is RestartDeclaration.LOST:
         _assert_restart_lost(factory)
+        return
+    _assert_restart_survived(_pinned_read_after_a_restart(factory, declaration), declaration)
 
 
-def _assert_restart_survives(factory: RegistryFactory) -> None:
-    db_path = factory.db_path
-    assert db_path is not None, (
-        "a SURVIVES declaration requires a durable store to re-open; this arm "
-        "exposes no db_path (it is process-scoped and cannot declare SURVIVES)"
+def _assert_restart_survived(served: object, declaration: RestartDeclaration) -> None:
+    """The owner's pinned read after the restart is what the arm declared."""
+    if declaration is RestartDeclaration.SURVIVES_HASH_ONLY:
+        assert isinstance(served, DataPlaneDeferredRead), (
+            f"declared SURVIVES_HASH_ONLY but the owner's read after restart answered {served!r}, not the "
+            "pinned version with its bytes left to the caller"
+        )
+        named = (served.version, served.content_hash)
+        assert named == (1, "h"), f"the owner's read after restart named {named!r}, not the pinned version and its hash"
+        return
+    assert isinstance(served, VersionedContent), (
+        "declared SURVIVES but the owner could not serve the pinned bytes after "
+        "restart — the durable pin was not intact"
+    )
+    assert served.content == "SURVIVOR-V1"
+
+
+def _pinned_read_after_a_restart(factory: RegistryFactory, declaration: RestartDeclaration) -> object:
+    """What the owner of a session reads through it once the store was opened again."""
+    assert _opens_one_store(factory), (
+        "a declaration that sessions survive requires a durable store to re-open; the calls of this "
+        "factory do not open one store (it has no db_path, or its opens_one_store is False), so it can "
+        "only declare LOST"
     )
     reg1 = factory()
     artifact_id = UUID(int=0xF00D5E55)
@@ -2347,25 +2527,32 @@ def _assert_restart_survives(factory: RegistryFactory) -> None:
     assert isinstance(session, SnapshotSession)
     token = session.session_token
 
-    # The "restart": a SECOND handle on the SAME store (the durable pin persisted).
-    reg2 = factory()
-    svc2 = CoordinatorService(reg2)
+    # The "restart": a new handle on the SAME store (the durable pin persisted).
+    svc2 = CoordinatorService(_opened_again(factory, reg1, declaration))
     assert svc2.registry.get_session_cut(token) == {artifact_id: 1}, (
-        "declared SURVIVES but the session cut did NOT survive a re-open — the "
+        "declared to survive but the session cut did NOT survive a re-open — the "
         "durable session_meta / pins did not re-home"
     )
-    served = svc2.session_read(token, artifact_id, caller=owner)
-    assert isinstance(served, VersionedContent), (
-        "declared SURVIVES but the owner could not serve the pinned bytes after "
-        "restart — the durable pin was not intact"
+    return svc2.session_read(token, artifact_id, caller=owner)
+
+
+def _opened_again(factory: RegistryFactory, registry: object, declaration: RestartDeclaration) -> object:
+    """A new handle on the store of ``registry``. Under ``SURVIVES`` the first
+    one stays open, as the released scenario had it."""
+    if declaration is not RestartDeclaration.SURVIVES_HASH_ONLY:
+        return factory()
+    reopen = getattr(factory, "reopen", None)
+    assert reopen is not None, (
+        "cannot tell: SURVIVES_HASH_ONLY needs reopen(registry) on the factory, which closes the first handle "
+        "and returns a new one on the same store"
     )
-    assert served.content == "SURVIVOR-V1"
+    return reopen(registry)
 
 
 def _assert_restart_lost(factory: RegistryFactory) -> None:
-    assert factory.db_path is None, (
-        "a LOST declaration is for process-scoped arms; this arm exposes a "
-        "db_path, so a 'fresh instance' would re-open the SAME store and survive"
+    assert not _opens_one_store(factory), (
+        "a LOST declaration is for process-scoped arms; every call of this factory opens one store, "
+        "so a 'fresh instance' would re-open it and survive"
     )
     reg1 = factory()
     artifact_id = UUID(int=0xF00D5E55)
@@ -2397,45 +2584,592 @@ def _assert_restart_lost(factory: RegistryFactory) -> None:
 # ===========================================================================
 
 
+class ReopenCheck(Enum):
+    """What :func:`assert_declared_liveness_source_matches_contract` found when
+    it opened the store again. A stamp that changed raises instead."""
+
+    STAMPS_KEPT = "stamps_kept"
+    NOT_APPLICABLE = "not_applicable"
+    """The factory has no ``reopen``, so nothing was checked."""
+
+
+LIVENESS_RECORD_MISSING = (
+    "declares no whole liveness_record: set the class attribute liveness_record to a "
+    "ccs.coordinator.backend_contract.LivenessSourceObligation that states its source, "
+    "LivenessSource.CALLER_TICKS when it stores the ticks its callers send (R18_LIVENESS_SOURCE is that record) or "
+    "LivenessSource.BACKEND_SOURCED when it stamps its own clock (BACKEND_SOURCED_LIVENESS), and "
+    "survives_authority_failover as a bool"
+)
+
+#: The longest the kit waits for a store's clock to reach its next second.
+_CLOCK_STEP_DEADLINE_SEC = 5.0
+
+_Pair = tuple[UUID, UUID]
+
+
+@dataclass(frozen=True)
+class _StampRule:
+    """What a stamp must read back as on ``registry``, by the source it
+    declares: the tick it was sent, or its store's own clock."""
+
+    registry: object
+    source: object
+
+    @property
+    def is_store_clock(self) -> bool:
+        return self.source is LivenessSource.BACKEND_SOURCED
+
+    def allowed(self, sent: int, write: Callable[[int], object]) -> range:
+        """Write with the tick ``sent``; the values its stamp may then hold."""
+        if not self.is_store_clock:
+            write(sent)
+            return range(sent, sent + 1)
+        before = self.registry.store_clock()  # type: ignore[attr-defined]
+        write(sent)
+        return range(before, self.registry.store_clock() + 1)  # type: ignore[attr-defined]
+
+    def let_the_clock_move_past(self, stamp: int) -> None:
+        """Until the store's clock is later than ``stamp``, so a stamp written
+        anew cannot equal it."""
+        deadline = time.monotonic() + _CLOCK_STEP_DEADLINE_SEC
+        while self.registry.store_clock() <= stamp:  # type: ignore[attr-defined]
+            assert time.monotonic() < deadline, "cannot tell: the store's clock did not move on"
+            time.sleep(0.05)
+
+
+_STAMP_WRITERS: dict[str, Callable[[object, _Pair, int], object]] = {
+    "grant": lambda reg, pair, tick: reg.set_agent_state(*pair, MESIState.EXCLUSIVE, tick=tick),  # type: ignore[attr-defined]
+    "transient": lambda reg, pair, tick: reg.set_agent_transient(  # type: ignore[attr-defined]
+        *pair, TransientState.EIA, entered_tick=tick
+    ),
+    "heartbeat": lambda reg, pair, tick: reg.record_heartbeat(pair[1], tick),  # type: ignore[attr-defined]
+}
+
+
+def _stamps(reg: object, pair: _Pair) -> dict[str, int]:
+    """Each stamp the registry holds for the pair, by the writer that made it."""
+    artifact_id, agent = pair
+    return {
+        "grant": reg.granted_at_tick(agent, artifact_id),  # type: ignore[attr-defined]
+        "transient": reg.get_transient_tick(artifact_id, agent),  # type: ignore[attr-defined]
+        "heartbeat": reg.last_heartbeat_tick(agent),  # type: ignore[attr-defined]
+    }
+
+
 def assert_declared_liveness_source_matches_contract(
-    factory: RegistryFactory,
-    *,
-    contract_record: LivenessSourceObligation = R18_LIVENESS_SOURCE,
-) -> None:
-    """R18 liveness-source check. Assert the backend's OBSERVED liveness behavior
-    matches the source DECLARED in the Unit-4 contract record. For BOTH shipped
-    registries the declared source is CALLER-SUPPLIED LOGICAL TICKS under a SINGLE
-    coordinator (the single-host declaration, NOT a cross-host / HA claim).
+    factory: RegistryFactory, *, contract_record: LivenessSourceObligation | None = None
+) -> ReopenCheck:
+    """R18 liveness-source check. Assert that the registry's stamps are on the
+    clock its class declares in ``liveness_record``, or in ``contract_record``
+    when one is given.
 
-    Observed behavior: ``record_heartbeat`` accepts a caller-supplied tick and
-    ``last_heartbeat_tick`` reflects it verbatim — i.e. the registry stores the
-    tick VALUE the caller supplies and does NOT synthesize an authoritative clock
-    of its own (which is precisely why the contract record says this does NOT
-    conform for the HA claim until a re-home supplies an authoritative source).
-    The assertion pins that the OBSERVED store-the-caller's-tick behavior matches
-    the DECLARED caller-supplied-tick source."""
-    # The contract's shipped-source declaration must name the caller-supplied,
-    # single-coordinator source (matched as declared text, the Unit-4 record).
-    declared = contract_record.shipped_source
-    assert "CALLER-SUPPLIED" in declared and "SINGLE coordinator" in declared, (
-        "the R18 contract record's shipped_source no longer declares the "
-        "caller-supplied single-coordinator source the kit checks against; the "
-        "contract and the kit have drifted"
-    )
+    Under ``LivenessSource.CALLER_TICKS`` a grant, a transient and a heartbeat
+    each read back as the tick they were sent. Under
+    ``LivenessSource.BACKEND_SOURCED`` each reads back as the store's clock
+    (``store_clock()``) at the time of the call, whatever tick was sent. A
+    sweep trusts the declaration, so a wrong one ends live holders or keeps
+    dead ones. A class that declares no whole record fails with
+    :data:`LIVENESS_RECORD_MISSING`.
 
+    A factory may offer ``reopen(registry)``: close the registry's handle and
+    return a new one on the same store. The stamps must then read back
+    unchanged, since a store that stamps anew when it is opened revives every
+    holder that fell silent before. Without ``reopen`` that part is
+    :attr:`ReopenCheck.NOT_APPLICABLE`, which is what this returns."""
     reg = factory()
-    artifact_id = uuid4()
-    _register(reg, artifact_id, version=1)
-    agent = uuid4()
-    reg.set_agent_state(artifact_id, agent, MESIState.EXCLUSIVE, tick=1)  # type: ignore[attr-defined]
+    record = getattr(reg, "liveness_record", None) if contract_record is None else contract_record
+    assert is_liveness_record(record), f"{type(reg).__name__} {LIVENESS_RECORD_MISSING}"
+    rule = _StampRule(reg, record.source)
+    pair = (uuid4(), uuid4())
+    _register(reg, pair[0], version=1)
+    for name, sent in (("grant", 1), ("transient", 3), ("heartbeat", 100), ("heartbeat", 250)):
+        allowed = rule.allowed(sent, partial(_STAMP_WRITERS[name], reg, pair))
+        stamp = _stamps(reg, pair)[name]
+        assert stamp in allowed, (
+            f"the {name} stamp reads {stamp!r}, not {allowed}, after the tick {sent} was sent to a registry "
+            f"that declares {record.source}"
+        )
+    return _reopened_with_its_stamps(factory, rule, pair)
 
-    # Observed: the registry stores the CALLER's tick verbatim (no authoritative
-    # clock of its own) — the single-host declaration made concrete.
-    reg.record_heartbeat(agent, 100)  # type: ignore[attr-defined]
-    assert reg.last_heartbeat_tick(agent) == 100, (  # type: ignore[attr-defined]
-        "observed liveness source diverged from the declared caller-supplied tick: "
-        "the registry did not store the caller's tick verbatim"
+
+def _reopened_with_its_stamps(factory: RegistryFactory, rule: _StampRule, pair: _Pair) -> ReopenCheck:
+    """Open the store again, where the factory can, and compare its stamps."""
+    reopen = getattr(factory, "reopen", None)
+    if reopen is None:
+        return ReopenCheck.NOT_APPLICABLE
+    kept = _stamps(rule.registry, pair)
+    if rule.is_store_clock:
+        rule.let_the_clock_move_past(max(kept.values()))
+    after = _stamps(reopen(rule.registry), pair)
+    assert after == kept, (
+        f"the stamps changed when the store was opened again, from {kept} to {after}: a holder that fell silent "
+        "before must not look alive after"
     )
-    # A later caller tick is honored verbatim (monotonic max, still caller-driven).
-    reg.record_heartbeat(agent, 250)  # type: ignore[attr-defined]
-    assert reg.last_heartbeat_tick(agent) == 250  # type: ignore[attr-defined]
+    return ReopenCheck.STAMPS_KEPT
+
+
+# ===========================================================================
+# Whose clock judges a holder, asked from a process whose own clock is wrong.
+# ===========================================================================
+
+
+@dataclass(frozen=True)
+class StoreClockArm:
+    """What :func:`assert_liveness_is_backend_sourced` needs of a backend
+    beside its factory. ``open_registry`` is called in another process, so it
+    must pickle: a function or class a module defines, or a
+    :func:`functools.partial` of one."""
+
+    open_registry: Callable[[], object]
+    """Open a registry on the store the factory's registries use."""
+    set_heartbeat_back: Callable[[UUID, int], object]
+    """Given an agent and a number of seconds, move that agent's last
+    heartbeat that much earlier, in the store itself."""
+
+
+#: How far the other process's clock is out: far past every threshold below.
+_CLOCK_OUT_BY_SEC = 3600
+_LIMITS = LivenessThresholds(transient_timeout=60, heartbeat_timeout=60, max_hold=1800)
+#: A run that takes longer could let a holder with a fresh heartbeat fall due.
+_LONGEST_RUN_SEC = 10
+
+
+@dataclass(frozen=True)
+class _OutsideRun:
+    """What the other process did, and the store's clock before and after."""
+
+    began: int
+    ended: int
+    stamps: dict[str, int]
+    reclaimed: frozenset[_Pair]
+
+
+def _act_with_a_wrong_clock(
+    _ctx: ContenderContext, open_registry: Callable[[], object], lead: int, holder: _Pair
+) -> _OutsideRun:
+    """In a process of its own, whose ``time.time`` is then ``lead`` seconds
+    out: take a grant, enter a transient state, send a heartbeat and sweep,
+    each at the tick a coordinator there would send."""
+    right = time.time
+    time.time = lambda: right() + lead
+    registry = open_registry()
+    reclaimed: list[_Pair] = []
+    try:
+        began = registry.store_clock()  # type: ignore[attr-defined]
+        for write in _STAMP_WRITERS.values():
+            write(registry, holder, monotonic_seconds())
+        stamps = _stamps(registry, holder)
+        CoordinatorService(registry).enforce_liveness(  # type: ignore[arg-type]
+            current_tick=monotonic_seconds(),
+            thresholds=_LIMITS,
+            on_reclaim=lambda artifact_id, agent, _trigger: reclaimed.append((artifact_id, agent)),
+        )
+        return _OutsideRun(began, registry.store_clock(), stamps, frozenset(reclaimed))  # type: ignore[attr-defined]
+    finally:
+        getattr(registry, "close", lambda: None)()
+
+
+def assert_liveness_is_backend_sourced(factory: RegistryFactory, arm: StoreClockArm) -> None:
+    """For a backend that declares ``LivenessSource.BACKEND_SOURCED``: assert
+    that no caller's clock decides who is alive.
+
+    Another process, its ``time.time`` one hour ahead of the store and then
+    one hour behind, takes a grant, enters a transient state, sends a
+    heartbeat and runs the coordinator's sweep. Each time, every stamp must be
+    the store's own time, and the sweep must reclaim the holder whose last
+    heartbeat is past the threshold and leave the one that just sent one.
+
+    It sees a wrong clock only where the backend takes one from ``time.time``,
+    or from the tick it is sent. A run too slow to judge fails with "cannot
+    tell"."""
+    reg = factory()
+    source = getattr(getattr(reg, "liveness_record", None), "source", None)
+    assert source is LivenessSource.BACKEND_SOURCED, (
+        f"{type(reg).__name__} declares {source}: a registry that keeps its callers' ticks is checked by "
+        "assert_declared_liveness_source_matches_contract"
+    )
+    for out_by in (_CLOCK_OUT_BY_SEC, -_CLOCK_OUT_BY_SEC):
+        _assert_the_store_judged(reg, arm, out_by)
+
+
+def _assert_the_store_judged(reg: object, arm: StoreClockArm, out_by: int) -> None:
+    holder, silent = (uuid4(), uuid4()), (uuid4(), uuid4())
+    for artifact_id, _agent in (holder, silent):
+        _register(reg, artifact_id, name=f"{artifact_id.hex}.md")
+    for name in ("grant", "heartbeat"):
+        _STAMP_WRITERS[name](reg, silent, monotonic_seconds())
+    arm.set_heartbeat_back(silent[1], _LIMITS.heartbeat_timeout + 2)
+    began = reg.store_clock()  # type: ignore[attr-defined]
+    # Counted from the store's clock, so this machine's own may be wrong too.
+    lead = began - monotonic_seconds() + out_by
+    run = run_in_subprocess(ContenderSpec(_act_with_a_wrong_clock, (arm.open_registry, lead, holder)))
+    ended = reg.store_clock()  # type: ignore[attr-defined]
+    where = f"with the caller's clock {abs(out_by)} seconds {'ahead' if out_by > 0 else 'behind'}, "
+    assert began <= run.began <= run.ended <= ended, (
+        f"{where}store_clock() answered {run.began} to {run.ended} there and {began} to {ended} here: "
+        "it must be the store's clock, whoever asks"
+    )
+    _assert_stamps_are_the_stores_time(run, where)
+    # Its grant, not the reported reclaims: a transient's end is not reported.
+    kept = reg.get_agent_state(*holder)  # type: ignore[attr-defined]
+    assert kept is MESIState.EXCLUSIVE, f"{where}the sweep ended the grant of the holder that had just sent a heartbeat"
+    assert silent in run.reclaimed, f"{where}the sweep left the holder that had stopped sending heartbeats"
+    slot = reg.get_last_reclamation(silent[1], silent[0])  # type: ignore[attr-defined]
+    assert slot is not None and run.began <= slot[1] <= run.ended, (
+        f"{where}the reclaim is recorded as {slot!r}, not at the store's time, {run.began} to {run.ended}"
+    )
+
+
+def _assert_stamps_are_the_stores_time(run: _OutsideRun, where: str) -> None:
+    took = run.ended - run.began
+    assert took <= _LONGEST_RUN_SEC, f"cannot tell: the run took {took} seconds"
+    for name, stamp in run.stamps.items():
+        assert run.began <= stamp <= run.ended, (
+            f"{where}the {name} stamp reads {stamp!r}, not the store's time, {run.began} to {run.ended}"
+        )
+
+
+# ===========================================================================
+# A commit is decided once, whatever the store answers.
+# ===========================================================================
+
+
+@dataclass(frozen=True)
+class _CountedCommits:
+    """Commits of one new file through one call, and what counts them."""
+
+    reg: object
+    call: str
+    commits_decided: Callable[[], int]
+    artifact_id: UUID = field(default_factory=uuid4)
+
+    def assert_decided_once(self, version: int, *, wins: bool) -> None:
+        before = self.commits_decided()
+        answer = self._commit_off(version)
+        times = self.commits_decided() - before
+        refused = isinstance(answer, (ConflictDetail, MultiCommitConflict, BasisMoved))
+        assert refused is not wins, f"{self.call} off version {version} answered {answer}"
+        assert times > 0, (
+            f"commits_decided() did not count one {self.call} that answered {answer}: it has to count every "
+            "commit that reaches the store, one refused before its version is compared included"
+        )
+        assert times == 1, (
+            f"the store decided {times} commits for one {self.call} that answered {answer}: whether a commit is "
+            "sent again is its caller's to say"
+        )
+
+    def _commit_off(self, version: int) -> object:
+        committer, given = uuid4(), {"expected_version": version, "content_hash": _hash("new")}
+        if self.call == "commit_all":
+            return self.reg.commit_all(committer, {self.artifact_id: CommitAllEntry(**given)})  # type: ignore[attr-defined]
+        if self.call == "commit_cas_if_basis":
+            basis = {self.artifact_id: version}
+            return self.reg.commit_cas_if_basis(basis, self.artifact_id, committer, **given)  # type: ignore[attr-defined]
+        return self.reg.commit_cas(self.artifact_id, committer, **given)  # type: ignore[attr-defined]
+
+
+def assert_arbitration_path_has_zero_retries(factory: RegistryFactory, commits_decided: Callable[[], int]) -> None:
+    """For a backend whose store can count the commits it was asked to decide:
+    a commit is decided once, whether it wins, is off an old version, or meets
+    another agent's write grant.
+
+    A registry that sends a refused commit again by itself either repeats a
+    question the store has answered, or commits off a version that its caller
+    never read.
+
+    ``commits_decided`` reads that number from the store: every commit that
+    reached it, whatever refused it, and one that failed. A number the registry
+    keeps would count its calls. Nothing else may commit meanwhile. The scenario
+    says nothing about ``commit_held``, or about a commit whose answer never
+    arrived."""
+    reg = factory()
+    for call in ("commit_cas", "commit_cas_if_basis", "commit_all"):
+        commits = _CountedCommits(reg, call, commits_decided)
+        _register(reg, commits.artifact_id, name=f"{commits.artifact_id.hex}.md")
+        commits.assert_decided_once(1, wins=True)
+        commits.assert_decided_once(1, wins=False)
+        reg.set_agent_state(commits.artifact_id, uuid4(), MESIState.EXCLUSIVE, tick=1)  # type: ignore[attr-defined]
+        commits.assert_decided_once(2, wins=False)
+
+
+# ===========================================================================
+# The coordinator epoch a commit names, compared in the step that commits.
+# ===========================================================================
+
+#: Every call that commits. A registry that compares the epoch takes them all,
+#: ``commit_held`` included: a commit made of several calls could not compare.
+_EPOCH_CALLS = ("commit_cas", "commit_cas_if_basis", "commit_all", "commit_held")
+#: The cause of ``commit_held``'s refusal over the version.
+_HELD_VERSION_MOVED = "commit_version_moved"
+_NOT_COMPARING = "does not declare that its commits compare the coordinator epoch"
+_MISSED_AN_ADVANCE = (
+    "landed after an advance it did not take into account: the compare does not run inside the step that "
+    "commits, or the step does not wait for an advance in flight"
+)
+
+
+@dataclass(frozen=True)
+class _EpochRefusal:
+    """Why a commit was refused, with the two numbers the refusal carries."""
+
+    reason: str
+    named: str | None = None
+    stores: str | None = None
+
+
+@dataclass(frozen=True)
+class _EpochCommit:
+    """One commit off version 1 by the agent that holds the file for writing,
+    which each of the four calls takes a commit from."""
+
+    call: str
+    artifact_id: UUID
+    agent_id: UUID
+
+    def named(self, reg: object, claim: EpochClaim | None) -> int | _EpochRefusal:
+        """Commit with ``claim``: the version that landed, or the refusal."""
+        try:
+            answer = _sent_until_the_store_answers(partial(getattr(self, "_" + self.call), reg, claim))
+        except EpochRefused as refused:
+            return _EpochRefusal(refused.reason, refused.named_epoch, refused.store_epoch)
+        except CasUnissuable as refused:
+            return _EpochRefusal(refused.reason)
+        if isinstance(answer, MultiCommitConflict):
+            answer = answer.per_artifact[self.artifact_id]
+        if isinstance(answer, ConflictDetail):
+            return _EpochRefusal(answer.reason, answer.named_epoch, answer.store_epoch)
+        if isinstance(answer, _EpochRefusal):
+            return answer
+        return reg.get_artifact(self.artifact_id).version  # type: ignore[attr-defined]
+
+    def _commit_cas(self, reg: object, claim: EpochClaim | None) -> object:
+        return reg.commit_cas(  # type: ignore[attr-defined]
+            self.artifact_id, self.agent_id, expected_version=1, content_hash=_hash("new"), epoch_claim=claim
+        )
+
+    def _commit_cas_if_basis(self, reg: object, claim: EpochClaim | None) -> object:
+        answer = reg.commit_cas_if_basis(  # type: ignore[attr-defined]
+            {self.artifact_id: 1}, self.artifact_id, self.agent_id,
+            expected_version=1, content_hash=_hash("new"), epoch_claim=claim,
+        )
+        return _EpochRefusal(VERSION_MISMATCH_REASON) if isinstance(answer, BasisMoved) else answer
+
+    def _commit_all(self, reg: object, claim: EpochClaim | None) -> object:
+        entry = CommitAllEntry(expected_version=1, content_hash=_hash("new"))
+        return reg.commit_all(self.agent_id, {self.artifact_id: entry}, epoch_claim=claim)  # type: ignore[attr-defined]
+
+    def _commit_held(self, reg: object, claim: EpochClaim | None) -> object:
+        request = HeldCommitRequest(
+            artifact_id=self.artifact_id, agent_id=self.agent_id, identity=self.agent_id,
+            expected_version=1, content_hash=_hash("new"),
+        )
+        try:
+            return reg.commit_held(request, epoch_claim=claim)  # type: ignore[attr-defined]
+        except CasRetryable as refused:
+            if refused.cause != _HELD_VERSION_MOVED:
+                raise
+            return _EpochRefusal(VERSION_MISMATCH_REASON)
+
+
+def _comparing_registry(factory: RegistryFactory) -> object:
+    reg = factory()
+    assert getattr(reg, "compares_coordinator_epoch", False) is True, f"{type(reg).__name__} {_NOT_COMPARING}"
+    held_commit_store(reg)  # raises where the coordinator would refuse each commit under a grant
+    return reg
+
+
+def _commit_of_a_held_file(reg: object, call: str) -> _EpochCommit:
+    commit = _EpochCommit(call, uuid4(), uuid4())
+    _register(reg, commit.artifact_id, name=f"{commit.artifact_id.hex}.md")
+    reg.set_agent_state(commit.artifact_id, commit.agent_id, MESIState.EXCLUSIVE, tick=1)  # type: ignore[attr-defined]
+    return commit
+
+
+def _assert_epoch_refusal(reg: object, commit: _EpochCommit, claim: EpochClaim, expected: _EpochRefusal) -> None:
+    """The commit is refused as expected and has changed nothing."""
+    before = _written_state(reg, commit.artifact_id, (commit.agent_id,))
+    answer = commit.named(reg, claim)
+    assert answer == expected, f"{commit.call} with {claim} answered {answer}, not {expected}"
+    after = _written_state(reg, commit.artifact_id, (commit.agent_id,))
+    assert after == before, f"{commit.call} refused with {expected.reason} changed {before} to {after}"
+
+
+def _assert_current_epoch_lands(reg: object, commit: _EpochCommit) -> None:
+    current = reg.current_epoch()  # type: ignore[attr-defined]
+    answer = commit.named(reg, EpochClaim(current, required=True))
+    assert answer == 2, f"{commit.call} naming the store's own number, {current}, answered {answer}"
+
+
+def _advance(registry: object) -> str:
+    return str(_sent_until_the_store_answers(partial(registry.advance_epoch, "a conformance run")))  # type: ignore[attr-defined]
+
+
+def _advance_from_elsewhere(_ctx: ContenderContext, open_registry: Callable[[], object]) -> str:
+    registry = open_registry()
+    try:
+        return _advance(registry)
+    finally:
+        getattr(registry, "close", lambda: None)()
+
+
+def assert_epoch_stale_rejected_inside_step(factory: RegistryFactory, open_registry: Callable[[], object]) -> None:
+    """For a backend that declares ``compares_coordinator_epoch``: a commit that
+    names a number from before an advance is refused, by the step that commits.
+
+    First one after the other: another process advances the store, and each of
+    the four commit calls that names the old number is refused
+    ``epoch_stale`` with both numbers, changes nothing, and lands with the new
+    one. A commit that is behind on the version too is refused for the version,
+    in each call's own way.
+
+    Then at once: one process commits file after file under the number it has
+    just read, and another advances and looks at the file being written. A
+    file that was still at its old version after an advance may land only
+    under that advance's number or a later one. A backend that compares in one
+    transaction and commits in the next passes the first part, and is caught
+    here when an advance falls between the two. The race is run again when no
+    commit met an advance, and fails with "cannot tell" when none ever does.
+
+    ``open_registry`` opens a registry on the store the factory's registries
+    use. It is called in other processes, so it must pickle, as in
+    :class:`StoreClockArm`."""
+    reg = _comparing_registry(factory)
+    for call in _EPOCH_CALLS:
+        commit = _commit_of_a_held_file(reg, call)
+        old = reg.current_epoch()  # type: ignore[attr-defined]
+        new = run_in_subprocess(ContenderSpec(_advance_from_elsewhere, (open_registry,)))
+        assert int(old) < int(new), f"an advance took the store's number from {old} to {new}"
+        now = reg.current_epoch()  # type: ignore[attr-defined]
+        assert now == new, f"current_epoch() answers {now} after another process advanced the store to {new}"
+        _assert_epoch_refusal(reg, commit, EpochClaim(old, required=True), _EpochRefusal("epoch_stale", old, new))
+        _assert_current_epoch_lands(reg, commit)
+        answer = commit.named(reg, EpochClaim(old))
+        assert getattr(answer, "reason", None) == VERSION_MISMATCH_REASON, (
+            f"a {call} off an old version was answered {answer}: the epoch is compared last"
+        )
+    for _ in range(_RACES):
+        commits = [_commit_of_a_held_file(reg, call) for call in _EPOCH_CALLS * _FILES_PER_CALL]
+        if _commits_that_met_an_advance(commits, open_registry):
+            return
+    raise AssertionError("cannot tell: no commit met an advance")
+
+
+#: How many files each call commits while another process advances, and how
+#: often that is done anew when no commit met an advance.
+_FILES_PER_CALL = 20
+_RACES = 5
+#: The advancing process pauses this long between two advances, and longer the
+#: longer one file has waited, so a slow store gets on. After this many for one
+#: file it stops: the committing process has failed, or needs to be left alone.
+_BETWEEN_ADVANCES_SEC = 0.003
+_ADVANCES_FOR_ONE_FILE = 80
+#: The committing process pauses this long between reading the number and
+#: naming it, so that on a fast store too some commits meet an advance.
+_READ_TO_COMMIT_SEC = 0.002
+
+
+def _commit_each_file(
+    ctx: ContenderContext, open_registry: Callable[[], object], commits: list[_EpochCommit]
+) -> tuple[list[str], int]:
+    """Commit each file under the number just read, until it lands: the number
+    each landed under, and how many tries were refused over it."""
+    registry = open_registry()
+    landed, refused = [], 0
+    try:
+        ctx.barrier_wait()
+        for commit in commits:
+            while True:
+                number = registry.current_epoch()  # type: ignore[attr-defined]
+                time.sleep(_READ_TO_COMMIT_SEC)
+                answer = commit.named(registry, EpochClaim(number, required=True))
+                if answer == 2:
+                    landed.append(number)
+                    break
+                assert isinstance(answer, _EpochRefusal) and answer.reason == "epoch_stale", (commit.call, answer)
+                refused += 1
+        return landed, refused
+    finally:
+        getattr(registry, "close", lambda: None)()
+
+
+def _advance_until_all_landed(
+    ctx: ContenderContext, open_registry: Callable[[], object], commits: list[_EpochCommit]
+) -> list[tuple[int, str]]:
+    """Advance over and over: the place of the first file that had not landed
+    once each advance had returned, and that advance's number."""
+    registry = open_registry()
+    seen: list[tuple[int, str]] = []
+    first = waited = 0
+    try:
+        ctx.barrier_wait()
+        while True:
+            number = _advance(registry)
+            before = first
+            while first < len(commits) and registry.get_artifact(commits[first].artifact_id).version != 1:  # type: ignore[attr-defined]
+                first += 1
+            waited = waited + 1 if first == before else 0
+            if first == len(commits) or waited > _ADVANCES_FOR_ONE_FILE:
+                return seen
+            seen.append((first, number))
+            time.sleep(_BETWEEN_ADVANCES_SEC * (1 + waited))
+    finally:
+        getattr(registry, "close", lambda: None)()
+
+
+def _commits_that_met_an_advance(commits: list[_EpochCommit], open_registry: Callable[[], object]) -> int:
+    """Race them against advances: how many tries an advance refused, once no
+    commit is seen to have missed one."""
+    outcomes = ProcessRaceHarness().race(
+        [ContenderSpec(run, (open_registry, commits)) for run in (_commit_each_file, _advance_until_all_landed)]
+    ).outcomes
+    assert not [one.error for one in outcomes if one.error], [one.error for one in outcomes]
+    (landed, refused), seen = (one.value for one in outcomes)
+    for place, number in seen:
+        assert int(landed[place]) >= int(number), (
+            f"a {commits[place].call} that names {landed[place]} {_MISSED_AN_ADVANCE} "
+            f"(the store was at {number} while the file was still at its old version)"
+        )
+    return refused
+
+
+def assert_absent_epoch_rejected_on_routed_write(factory: RegistryFactory) -> None:
+    """For a backend that declares ``compares_coordinator_epoch``: a commit that
+    names no number is refused ``epoch_required`` where the coordinator says
+    that one is required, with the store's number, and changes nothing. Where
+    none is required it lands, and so does one that brings no claim at all."""
+    reg = _comparing_registry(factory)
+    for call in _EPOCH_CALLS:
+        commit = _commit_of_a_held_file(reg, call)
+        expected = _EpochRefusal("epoch_required", None, reg.current_epoch())  # type: ignore[attr-defined]
+        _assert_epoch_refusal(reg, commit, EpochClaim(None, required=True), expected)
+        for claim in (EpochClaim(), None):
+            answer = _commit_of_a_held_file(reg, call).named(reg, claim)
+            assert answer == 2, f"{call} with {claim} answered {answer}, where no number is required"
+
+
+def epochs_never_given_out(store_number: int) -> list[str]:
+    """What a store at ``store_number`` cannot have given out: numbers above its
+    own, text that is no plain decimal, and a label of another kind made of
+    digits only."""
+    now = str(store_number)
+    above = [str(store_number + 1), "9" * 19]
+    around_it = ["-" + now, "+" + now, "0" + now, " " + now, now + " ", now + "\n", now + ".0"]
+    written_otherwise = ["0", *around_it, "1e3", "0x5"]
+    no_decimal = ["", "abc", "9" * 20, "1" * 32, UUID(int=0xABC).hex, "\u0661\u0662", "5\x00", "\ud800"]
+    return above + written_otherwise + no_decimal
+
+
+def assert_unissuable_comparand_is_rejected(factory: RegistryFactory) -> None:
+    """For a backend that declares ``compares_coordinator_epoch``: a commit that
+    names what the store never gave out raises ``CasUnissuable``, whether or
+    not a number is required, as often as it is sent, and changes nothing. It is no
+    old number: a caller told ``epoch_stale`` reads again and goes on, on a
+    view that came from another store."""
+    reg = _comparing_registry(factory)
+    unissuable = _EpochRefusal(CAS_UNISSUABLE_REASON)
+    for call in _EPOCH_CALLS:
+        commit = _commit_of_a_held_file(reg, call)
+        for value in epochs_never_given_out(int(reg.current_epoch())):  # type: ignore[attr-defined]
+            for required in (True, False):
+                _assert_epoch_refusal(reg, commit, EpochClaim(value, required=required), unissuable)
+        _assert_current_epoch_lands(reg, commit)

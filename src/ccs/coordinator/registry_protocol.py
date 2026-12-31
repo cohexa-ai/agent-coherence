@@ -37,10 +37,12 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import math
 import time
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
 from threading import Event
+from types import MappingProxyType
 from typing import (
     Any,
     Iterable,
@@ -74,6 +76,7 @@ from ccs.core.exceptions import (
     HANDOFF_SUCCESSOR_UNKNOWN_REASON,
     HANDOFF_VERSION_UNCONFIRMED_REASON,
     CheckpointRegistrationRefused,
+    CommitNotAllowed,
     EffectInputInvalid,
     ForgetRefused,
     RegistryLockTimeout,
@@ -418,6 +421,14 @@ HANDOFF_TRIGGER: str = "handoff"
 # one value: a site that spelled it differently would release without moving
 # the epoch. Wire-stable, as HANDOFF_TRIGGER is.
 RELEASE_TRIGGER: str = "invalidate"
+# WRITE_TRIGGER: the trigger a write's grant moves under, the writer's own to
+# EXCLUSIVE and every copy it ends to INVALID. In none of the sets below; the
+# note under EPOCH_BUMP_TRIGGERS says why.
+WRITE_TRIGGER: str = "write"
+# COMMIT_TRIGGER: the trigger a commit under a write grant moves agents under:
+# its committer to MODIFIED, every copy it ends to INVALID. In none of the sets
+# below either.
+COMMIT_TRIGGER: str = "commit"
 # EPOCH_BUMP_TRIGGERS: the triggers under which LEAVING M/E moves the ownership
 # epoch, whatever state the agent lands in: INVALID, or SHARED on the holder's
 # own release. The rule is not "the sweep did it" but "a write-claim was
@@ -471,6 +482,15 @@ EPOCH_BUMP_TRIGGERS: frozenset[str] = RECLAIM_TRIGGERS | frozenset(
 # refreshes the ex-holder's captured generation. Renaming the trigger without
 # updating this would silently disable capture on reads.
 CLAIM_CAPTURE_TRIGGERS: frozenset[str] = frozenset({"fetch"})
+# FORGOTTEN_TRIGGER: the trigger a sweep ends a forgotten agent's leftover
+# SHARED grant under, on a backend that sweeps in its store. In none of the
+# sets above on purpose: a SHARED grant is no write claim, so ending one moves
+# no epoch, records no reclaim, and is neither notified nor counted as one.
+FORGOTTEN_TRIGGER: str = "forgotten"
+# SWEEP_NO_GRANT_TIME: what a store's sweep answers for a MODIFIED or EXCLUSIVE
+# pair with no grant time, which it cannot judge by age and leaves as it is. An
+# answer, never a trigger: nothing is moved under it.
+SWEEP_NO_GRANT_TIME: str = "no_grant_time"
 
 
 # ---------------------------------------------------------------------------
@@ -581,6 +601,96 @@ class TransferRecord:
     updated_at: float
 
 
+# INVALIDATION_MARKS: the in-flight mark a write leaves on a copy it ends, by
+# the state the copy had. INVALID has none: such a copy is already ended.
+INVALIDATION_MARKS: Mapping[MESIState, TransientState] = MappingProxyType(
+    {
+        MESIState.SHARED: TransientState.SIA,
+        MESIState.EXCLUSIVE: TransientState.EIA,
+        MESIState.MODIFIED: TransientState.MSA,
+    }
+)
+
+
+@dataclass(frozen=True, kw_only=True)
+class WriteRequest:
+    """One agent's request to take an artifact for writing, as
+    :meth:`WriteAcquireStore.acquire_write` decides it.
+
+    - ``agent_id`` -- the agent that takes the grant. Any other agent is
+      another holder, a subagent's parent included.
+    - ``identity`` -- the session-level identity the handoff rules compare: a
+      handoff names a session, whichever of its agents writes.
+    - ``if_unheld`` -- take the artifact only if no other agent holds it for
+      writing.
+    - ``issued_at_tick`` -- the caller's tick, which the signals carry. A
+      registry whose store keeps the time refuses one it cannot take before it
+      asks the store, and does not store it.
+    """
+
+    artifact_id: UUID
+    agent_id: UUID
+    identity: UUID
+    if_unheld: bool = False
+    issued_at_tick: int = 0
+
+
+@dataclass(frozen=True)
+class WriteGrant:
+    """A write grant the store gave: the artifact's version, and every agent
+    whose copy it ended with the state that copy had."""
+
+    version: int
+    ended: tuple[tuple[UUID, MESIState], ...]
+
+
+@dataclass(frozen=True, kw_only=True)
+class HeldCommitRequest:
+    """One agent's commit of an artifact it holds for writing, as
+    :meth:`HeldCommitStore.commit_held` decides it.
+
+    - ``agent_id`` -- the agent that holds the write grant.
+    - ``identity`` -- the session-level identity the handoff rules compare, as
+      in :class:`WriteRequest`.
+    - ``expected_version`` -- the version the coordinator read. The commit
+      writes the one after it.
+    - ``content_hash`` and ``size_tokens`` -- what the new version records.
+    - ``issued_at_tick`` -- the caller's tick, as in :class:`WriteRequest`.
+    """
+
+    artifact_id: UUID
+    agent_id: UUID
+    identity: UUID
+    expected_version: int
+    content_hash: str
+    size_tokens: int | None = None
+    issued_at_tick: int = 0
+
+
+@dataclass(frozen=True, kw_only=True)
+class GrantNotHeld:
+    """What a commit under a write grant found when its agent held none: the
+    state the agent has, the last sweep reclaim of its grant as (trigger,
+    tick), and the generation pair, all read in the decision."""
+
+    artifact_id: UUID
+    agent_id: UUID
+    state: MESIState | None
+    reclamation: tuple[str, int] | None
+    generation_pair: tuple[int | None, int]
+
+    def refusal(self) -> CommitNotAllowed:
+        """The refusal every registry's commit is told, in the same words."""
+        found = f"commit_not_allowed agent={self.agent_id} artifact={self.artifact_id} state={self.state}"
+        if self.reclamation is not None:
+            # On the clock the registry's stamps are on: the store's own where
+            # the store keeps the time.
+            trigger, reclaimed_at_tick = self.reclamation
+            found += f" reclaimed_by={trigger} at_tick={reclaimed_at_tick}"
+        captured, owner = self.generation_pair
+        return CommitNotAllowed(found, captured_generation=captured, owner_generation=owner)
+
+
 @dataclass(frozen=True, kw_only=True)
 class TransferRequest:
     """One transfer request, as :meth:`RegistryBase.transfer_grants` decides it.
@@ -681,8 +791,9 @@ def acquire_by_deadline(lock: Any, deadline: float | None) -> None:
 
 #: ``status_snapshot``'s grant detail (#187): each pair's recorded grant tick,
 #: ``{artifact_id: {agent_id: granted_at_tick}}``, then each agent's last
-#: heartbeat tick, ``{agent_id: last_tick}``. Both are ticks as their writers
-#: recorded them: whole unix seconds on the HTTP coordinator.
+#: heartbeat tick, ``{agent_id: last_tick}``. Both are as the registry stamped
+#: them, from its callers' ticks or its store's clock: whole unix seconds on
+#: the HTTP coordinator.
 GrantDetail: TypeAlias = tuple[dict[UUID, dict[UUID, int]], dict[UUID, int]]
 
 
@@ -1353,7 +1464,9 @@ class RegistryBase(Protocol):
         all-or-nothing — every member advances to its next version or none do and
         the batch is HELD. A genuinely new atomic multi-row op, never a loop of
         :meth:`commit_cas`. Implemented on BOTH backends with identical outcomes
-        (parity)."""
+        (parity). A member whose entry says ``must_be_new`` is refused as a
+        ``version_mismatch`` once its row has recorded content, decided in the
+        same step as its version."""
         ...
 
     def create_checkpoint(
@@ -1399,8 +1512,11 @@ class RegistryBase(Protocol):
 
     @property
     def coordinator_epoch(self) -> str:
-        """Fence token identifying this coordinator incarnation. A ``@property``
-        on both registries; read by :class:`CoordinatorService` on the read-fence
+        """What the coordinator's answers are stamped with. On the in-memory and
+        SQLite registries it is a random label of the store, and on one that
+        offers :class:`CoordinatorEpochStore` the store's number in decimal, as
+        that registry last read it. A ``@property`` on each of them, answered
+        without I/O; read by :class:`CoordinatorService` on the read-fence
         and session paths (``read_at_version`` / ``begin_session`` /
         ``session_read`` / ``session_commit``). Declared here so a backend typed
         against ``RegistryBase`` cannot omit it and pass ``isinstance`` yet fail
@@ -1420,6 +1536,12 @@ class RegistryBase(Protocol):
         ``/status`` can still report the reclaim; it is left INVALID, because
         an identity that has ended reads nothing and must stop counting as a
         reader of that file.
+
+        A registry that records content from a read keeps one more, INVALID
+        too: on an artifact at version 1 with no content recorded, the last row
+        whose ``read_generation`` is still the owner generation. It can be all
+        that shows an edit was open there, which is what
+        :meth:`SqliteExtended.record_first_content` refuses on.
 
         Refused with :func:`forget_refusal`'s
         :class:`~ccs.core.exceptions.ForgetRefused` (a ``ValueError``),
@@ -1849,6 +1971,159 @@ class EffectRecordStore(Protocol):
         ...
 
 
+@dataclass(frozen=True)
+class LivenessThresholds:
+    """How long each kind of grant may go on before a sweep ends it: a
+    transient state since it was entered, a MODIFIED or EXCLUSIVE grant since
+    its holder's last heartbeat, and the same grant since it was taken. In the
+    unit of the registry's own stamps, seconds on every shipped one. Carried as
+    given and checked where they are used, so an unusable grant threshold does
+    not stop a caller-tick registry's transient pass, which runs first."""
+
+    transient_timeout: float
+    heartbeat_timeout: float
+    max_hold: float
+
+
+def is_store_threshold(value: object) -> bool:
+    """Whether a store that sweeps itself takes ``value`` as a threshold: a
+    finite number of at least one second, and not a bool."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and 1 <= value < math.inf
+
+
+@runtime_checkable
+class LivenessSweepStore(Protocol):
+    """The sweep of a backend whose store keeps the time, deliberately NOT
+    part of :class:`RegistryBase` or :class:`SqliteExtended`, for the reason
+    :class:`EffectRecordStore` gives.
+
+    A backend that declares
+    :attr:`~ccs.coordinator.backend_contract.LivenessSource.BACKEND_SOURCED`
+    liveness stamps heartbeats and grants with its own clock, so a caller
+    cannot judge them by a tick of its own: the store decides each reclaim, in
+    one atomic step with the epoch bump. The service looks each method up on
+    the instance rather than by ``isinstance``, so a proxy that delegates
+    attributes keeps working on every Python version.
+    """
+
+    def sweep_candidates(self, thresholds: LivenessThresholds) -> list[tuple[UUID, UUID]]:
+        """The ``(artifact_id, agent_id)`` pairs a sweep would act on now."""
+        ...
+
+    def sweep_pair(self, artifact_id: UUID, agent_id: UUID, thresholds: LivenessThresholds) -> str | None:
+        """Judge one pair again by the store's clock and, when it is due, move
+        it to INVALID, bumping the epoch in the same atomic step. A pair in a
+        transient state is judged by the transient timeout alone; otherwise a
+        MODIFIED or EXCLUSIVE pair by its heartbeat, a missing one being stale,
+        then by how long it has held. Returns the trigger it moved the pair
+        under, :data:`SWEEP_NO_GRANT_TIME`, or ``None`` when it left the pair,
+        an artifact removed meanwhile included."""
+        ...
+
+    def store_clock(self) -> int:
+        """The store's clock now, in the unit of its stamps."""
+        ...
+
+
+@runtime_checkable
+class WriteAcquireStore(Protocol):
+    """A write grant decided by the store in one step, deliberately NOT part
+    of :class:`RegistryBase` or :class:`SqliteExtended`, for the reason
+    :class:`EffectRecordStore` gives.
+
+    On the in-memory and SQLite registries the coordinator checks who may
+    write and then grants, in several calls under the registry's lock, which
+    every writer of theirs waits for. A store other processes write to has no
+    such lock, so another write or a handoff could land between the check and
+    the grant. A registry whose store does both in one call names
+    ``acquire_write`` in its ``one_step_operations``, and the service then
+    makes that call (:mod:`~ccs.coordinator.store_steps`). It acts on one
+    artifact, so only a registry that keeps names exact may offer it: with a
+    fold index one file can have several.
+    """
+
+    def acquire_write(self, request: WriteRequest) -> WriteGrant:
+        """Decide and apply one write grant, in one atomic step and in this
+        order: the giver of a live handoff is refused with ``GiverFenced``;
+        with ``if_unheld``, an artifact another agent holds for writing is
+        refused with ``OtherHolder`` naming that agent; every other agent's
+        copy goes INVALID, marked as :data:`INVALIDATION_MARKS` says; the
+        agent goes EXCLUSIVE; and a handoff that was live is labelled
+        completed when its successor writes, overtaken when anyone else does.
+        A refusal changes no state, mark or label. A missing artifact raises
+        ``KeyError``."""
+        ...
+
+
+@runtime_checkable
+class HeldCommitStore(Protocol):
+    """A commit under a write grant decided and applied by the store in one
+    step. A separate capability for :class:`WriteAcquireStore`'s reason, and
+    offered the same way: a registry names ``commit_held`` in its
+    ``one_step_operations``.
+
+    On the in-memory and SQLite registries the coordinator writes the new
+    version and then ends the readers and marks the writer in later calls,
+    under the registry's lock. On a store other processes write to, another
+    agent could take the file or read the new version in between, and a call
+    that failed would leave the rest undone. The request carries the content's
+    hash and not the content, so a registry that keeps the bodies does not
+    offer it. It acts on one artifact, so it may be offered whatever names the
+    registry folds.
+    """
+
+    def commit_held(self, request: HeldCommitRequest) -> tuple[tuple[UUID, MESIState], ...]:
+        """Decide and apply one commit under a write grant, in one atomic step
+        and in this order: the giver of a live handoff is refused with
+        ``GiverFenced``; an agent that does not hold the artifact for writing
+        with ``CommitNotAllowed``; one whose claim is behind the owner
+        generation with ``StaleReadGeneration``; and an artifact at another
+        version than ``expected_version`` with ``CasRetryable``, cause
+        ``commit_version_moved``, the grant untouched. Then the next version is
+        written, every other agent's copy goes INVALID, marked as
+        :data:`INVALIDATION_MARKS` says, and the agent goes MODIFIED, having
+        observed the version it wrote. Returns each agent it ended with the
+        state that copy had. A refusal changes no version, state or mark. A
+        missing artifact raises ``KeyError``.
+
+        A registry that declares ``compares_coordinator_epoch`` also takes the
+        keyword ``epoch_claim``, and compares it after the version: it refuses
+        with ``EpochRefused``, or with ``CasUnissuable`` for a number it never
+        gave out."""
+        ...
+
+
+@runtime_checkable
+class CoordinatorEpochStore(Protocol):
+    """The coordinator epoch of a backend whose store keeps it as a number
+    that only rises, deliberately NOT part of :class:`RegistryBase` or
+    :class:`SqliteExtended`, for the reason :class:`EffectRecordStore` gives:
+    the in-memory and SQLite registries offer none of the methods, and label
+    each store with a random value that nothing advances.
+
+    Every method answers the number in decimal, the form
+    :attr:`RegistryBase.coordinator_epoch` has, and two answers compare as
+    integers. Look each one up on the instance rather than by ``isinstance``,
+    as with :class:`LivenessSweepStore`.
+    """
+
+    def current_epoch(self) -> str:
+        """The number as the store last committed it, read now."""
+        ...
+
+    def get_artifact_generation_and_epoch(self, artifact_id: UUID) -> tuple[Artifact, int, str] | None:
+        """What ``get_artifact_and_generation`` answers, with the number as
+        third: of the same moment as the row or before it, never after. So a
+        view that carries it is never marked with a number that came later."""
+        ...
+
+    def advance_epoch(self, reason: str) -> str:
+        """Raise the number and record ``reason`` with it, in one atomic step
+        of the store, and return the new one. It ends nothing by itself: no
+        grant, session or record moves."""
+        ...
+
+
 @runtime_checkable
 class SqliteExtended(RegistryBase, Protocol):
     """The extended registry surface ``coordinator_server.py`` depends on —
@@ -1947,13 +2222,23 @@ class SqliteExtended(RegistryBase, Protocol):
 
         - no content is recorded, so a recorded hash is never replaced;
         - the artifact is at version 1, the one it was registered at;
-        - its owner generation is 0: no write claim was reclaimed, released or
-          handed off without a commit. Two ways a claim ends do not move it: a
-          peer's in-process ``fetch``, which no route of the coordinator makes,
-          and a store kept from before 0.14.1, where an edit that failed or was
-          stopped left it as it was;
-        - no agent holds a write claim, ``reader`` included;
+        - its owner generation is the one it was registered at, which is 0
+          unless the store continues the generation of a name removed before: no
+          write claim was reclaimed, released or handed off without a commit
+          since;
+        - no agent holds a write claim, ``reader`` included, and none has a
+          ``read_generation``, which every claim sets. It shows a claim that
+          ended and left the owner generation as it was: by a take-over that
+          stopped before its own grant, or by a peer's in-process ``fetch``.
+          :meth:`RegistryBase.forget_agent` keeps the last row that has it;
         - ``reader`` holds a read grant.
+
+        An agent's own in-process ``fetch`` sets ``read_generation`` too, and
+        nothing tells it from a claim, so it refuses as well. No route of the
+        coordinator makes one. Two claims are not seen once they have ended
+        with the owner generation unmoved: one from before 0.9.1, which set
+        none, and one whose agent a release up to 0.18.0 forgot, which deleted
+        the row.
 
         A store that cannot do this in one step returns ``False`` and records
         nothing; a commit records the content there."""

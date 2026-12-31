@@ -40,9 +40,11 @@ from ccs.core.exceptions import (
     WORKSPACE_LINK_KIND,
     CallerPrincipalRefused,
     CasRetriesExhausted,
+    CasUnissuable,
     CasVersionConflict,
     CoherenceDirRefused,
     CoherenceError,
+    CommitEpochRefused,
     CommitLanding,
     EffectInputInvalid,
     EffectRecordUnsupported,
@@ -317,7 +319,7 @@ def test_the_effect_text_settles_rejected_only_when_the_effect_cannot_still_happ
     instructions = _flat(INSTRUCTIONS)
     effect_record = instructions[instructions.index("EFFECT RECORD:") : instructions.index("WRITE HOLDS")]
     assert "Every caller of this server shares one owner for its effect keys" in effect_record
-    assert "a timeout or a missing answer is not proof" in effect_record
+    assert "a timeout or missing answer is not proof" in effect_record
     assert "report the key instead of settling it" in effect_record
     settle = _registered_descriptions()["swg_effect_settle"]
     assert "rejected only if it did not happen and cannot still happen" in settle
@@ -350,6 +352,9 @@ def test_the_registered_status_description_names_the_principal_claim_and_counter
     for value in _PRINCIPAL_CLAIM_VALUES:
         assert value in description, value
     assert "refused" in description and "restart_session" in description
+    assert "swg_read, swg_gate and swg_reacquire get that deny too when this session holds a principal" in description
+    assert "every later call that writes, gives back a hold, begins or settles is refused" in description
+    assert "(a refuse-mode swg_write can answer internal_error instead)" in description
     for counter in _PRINCIPAL_COUNTERS:
         assert counter in description, counter
     assert "null" in description
@@ -524,10 +529,12 @@ _TOOL_NAMES = (
     "swg_effect_begin", "swg_effect_settle",
 )
 #: FROZEN: the refusal types the shared table answers that a swg_write never
-#: meets: a compare-and-set's own three, a start's refusal of ``.coherence``
+#: meets: a compare-and-set's own four, a start's refusal of ``.coherence``
 #: (no tool call carries it), and a second thread on the volume, which the
 #: server's lock rules out.
-_NOT_FROM_A_WRITE = (CasVersionConflict, CasRetriesExhausted, ViewWedged, CoherenceDirRefused, InternalConcurrencyError)
+_NOT_FROM_A_WRITE = (
+    CasVersionConflict, CasRetriesExhausted, CasUnissuable, ViewWedged, CoherenceDirRefused, InternalConcurrencyError,
+)
 #: The tools whose refusals map through the shared table alone.
 _SHARED_TABLE_TOOLS = ("swg_reacquire",)
 #: Constructor arguments for the refusal types that take more than a message.
@@ -538,6 +545,7 @@ _REFUSAL_ARGS: dict[type, tuple[object, ...]] = {
     OtherHolder: ("data/x.md", "5d0f3c9a8b7e4d21a6c3b2e1f0d9c8b7"),
     LinkOutOfManaged: ("data/l/x.md", "data/l", "other/x.md"),
     CasRetriesExhausted: ("data/x.md", 8, 3),
+    CasUnissuable: ("data/x.md", "epoch_token"),
     CoherenceDirRefused: ("coherence_link", "/ws/.coherence", "detail"),
     RedirectRefused: ("http://elsewhere/", 307),
     WorkspacePathRefused: (WORKSPACE_LINK_KIND,),
@@ -587,10 +595,12 @@ def _instances(kind: type) -> list[BaseException]:
 
 def _refusals(kinds: Iterable[type]) -> list[BaseException]:
     """Every refusal of ``kinds``, each compare-and-set refusal by the reason
-    it carries, each caller-principal refusal settled or not, and a plain
+    it carries, as each write refused over its epoch, each caller-principal
+    refusal settled or not, and a plain
     ``CoherenceError``, which no row recognises."""
     found = [exc for kind in kinds for exc in _instances(kind)]
     found += [CasVersionConflict("data/x.md", 1, 2, reason=reason) for reason in deny._CAS_TERMINALS]
+    found += [CommitEpochRefused(reason) for reason in deny._WRITE_EPOCH_TERMINALS]
     found += [
         CallerPrincipalRefused(reason, "detail", settled=settled)
         for reason in sorted(CALLER_PRINCIPAL_REASONS)
@@ -739,6 +749,11 @@ def test_the_write_description_says_where_commit_landing_is_answered() -> None:
 _EARLY_RULES = (
     ("swg_read", "KEEP BOTH version and owner_generation and pass them to swg_gate"),
     ("swg_read", "it can be overwritten by that commit when it lands"),
+    (
+        "swg_read",
+        "While it shows the file, in any spelling that opens it or under the path a link leads to, held_by "
+        "another_agent, or held is null, do not write the file, which would take it from an edit that may be open",
+    ),
     ("swg_write", "recover with swg_reacquire, then write FROM its bytes, never the content you just sent"),
     ("swg_write", "build from what that returns, never from an older read"),
     ("swg_write", "until that commit lands swg_read answers stale_view"),
@@ -746,10 +761,21 @@ _EARLY_RULES = (
     ("swg_gate", "do NOT take the action"),
     ("swg_gate", "cannot confirm the grant: do not take the action"),
     ("swg_gate", "re-decide from those bytes, and gate each file with both comparands its read returned"),
+    (
+        "swg_gate",
+        "On any refusal of this tool: if you began an effect key for this action, its begin answered durable=true and "
+        "you have not fired it, then, unless another caller of this server may hold it, settle it rejected when you "
+        "stop, decide not to act, or would now send another payload. Never fire under it once settled: to act after "
+        "all, begin its next retry key once that settle answers state=rejected.",
+    ),
     ("swg_effect_begin", "never you or the attempt. Every retry starts from this key"),
     ("swg_effect_begin", "pass it on with the step, or ask for it"),
     ("swg_effect_begin", "Every caller of this server shares one owner for its effect keys"),
-    ("swg_effect_begin", "fire the effect once, unless you already fired it"),
+    (
+        "swg_effect_begin",
+        "fire the effect once, unless you already fired it (a begin sent after a lost settle) or settled this key "
+        "after durable=true",
+    ),
     (
         "swg_effect_begin",
         "But report the keys and do not fire a retry key (/2, /3) unless you know the key before it was settled "
@@ -764,7 +790,12 @@ _EARLY_RULES = (
     ("swg_effect_begin", "do not settle it; otherwise settle it, rejected only if it did not happen"),
     ("swg_effect_settle", "rejected only if it did not happen and cannot still happen"),
     ("swg_effect_settle", "do not settle it; report the key, and do not fire the effect under it or any other"),
-    ("swg_effect_settle", "send it again unchanged, once; if that gets none too, report the key"),
+    (
+        "swg_effect_settle",
+        "Never fire under a key you settled after durable=true: to act after all, begin its next retry key once a "
+        "settle of it answered state=rejected (after durable=false, the first key, once the store is fixed).",
+    ),
+    ("swg_effect_settle", "send it again unchanged, once; if none again, do not fire: report the key"),
     ("swg_effect_settle", "if it is not the outcome you sent, report the key (recover=check_state)"),
     ("swg_transfer", "write a path you handed off by no route"),
     ("swg_transfer", "do not transfer again"),
@@ -889,7 +920,8 @@ def test_the_begin_description_fires_only_on_a_durable_record_never_twice() -> N
 #: inside the sentence ("..., then settle it rejected"), which reverses it.
 _BEGIN_FIRES_WHEN_DURABLE = (
     "When durable=true, fire the effect once, unless you already fired it (a begin "
-    "sent after a lost settle), then record its outcome with swg_effect_settle."
+    "sent after a lost settle) or settled this key after durable=true, then settle it with "
+    "swg_effect_settle."
 )
 _BEGIN_DOES_NOT_FIRE_WHEN_NOT_DURABLE = (
     "durable=false means the record does not survive a coordinator restart, and a "
@@ -900,7 +932,7 @@ _BEGIN_DOES_NOT_FIRE_WHEN_NOT_DURABLE = (
 )
 _INSTRUCTIONS_FIRE_RULE = (
     "Fire it only when a begin succeeds with state=unknown and durable=true and you "
-    "have not fired it yet; then settle it with swg_effect_settle.",
+    "have not fired it yet or since settled it; then settle it with swg_effect_settle.",
     "On durable=false, look for the effect at its target before you settle.",
 )
 
@@ -935,7 +967,7 @@ _NO_ANSWER_AND_REFUSALS = {
     ),
     "swg_effect_settle": (
         "Answers {key, state}. If a settle times out or gets no answer, send it again unchanged, once; if "
-        "that gets none too, report the key. Only commit_unconfirmed may have recorded the outcome; follow "
+        "none again, do not fire: report the key. Only commit_unconfirmed may have recorded the outcome; follow "
         "a refusal's next_step or, with none, its recover verb: effect_not_found, "
     ),
 }
@@ -988,8 +1020,9 @@ _GATE_NULL_GENERATION_RECOVERY = (
     "both. If it returned owner_generation=null, or you no longer have its values, swg_reacquire, "
     "then swg_read every file you decided from (a reacquire of one ends the grant on the others), "
     "re-decide from those bytes, and gate each file with both comparands its read returned. If "
-    "owner_generation is still null, the coordinator cannot confirm the grant: do not take the "
-    "action; report it. Call this immediately BEFORE any irreversible external action"
+    "owner_generation is still null after at most two more tries from the swg_reacquire, the "
+    "coordinator cannot confirm the grant: do not take the action; report it. Call this "
+    "immediately BEFORE any irreversible external action"
 )
 
 
@@ -1021,8 +1054,8 @@ def test_the_gate_description_says_how_to_recover_a_missing_comparand() -> None:
 
 def test_the_gate_description_says_what_a_file_with_no_recorded_content_needs() -> None:
     """The one hold a reacquire and a new read never clear. The description says
-    so before "swg_reacquire, re-read, re-decide", which would go round for
-    ever, and before an older host's cut."""
+    so before it gives the recovery of every other hold, which would go round
+    for ever here, and before an older host's cut."""
     gate = _flat(_registered_descriptions()["swg_gate"])
     clause = (
         "hold_cause=content_claim_absent means the coordinator records no content for the file: only a "
@@ -1030,6 +1063,34 @@ def test_the_gate_description_says_what_a_file_with_no_recorded_content_needs() 
     )
 
     assert gate.index(clause) < gate.index("On a deny: do NOT take the action") < _OLDER_HOST_CUT
+    assert gate.index(clause) < gate.index("For any other stale_view that next_step is: swg_read every file")
+
+
+#: FROZEN: what each description says about the reads swg_gate relies on.
+_WHAT_ENDS_A_READ = (
+    ("swg_gate", "On a deny: do NOT take the action — follow its next_step. A swg_reacquire or swg_write_cas by any "
+     "caller of this server makes swg_gate refuse every other file until it is read again."),
+    ("swg_gate", "For any other stale_view that next_step is: swg_read every file you decided from, swg_reacquire "
+     "once and read them all again only if a read returned owner_generation=null, re-decide, and gate each file "
+     "again. A swg_reacquire does not clear the null of a file at version 0, which is not managed, nor of any file "
+     "on a coordinator from before 0.17.0 or the Claude Code plugin's, which do not report what this tool needs."),
+    ("swg_gate", "On any refusal of this tool: if you began an effect key for this action, its begin answered "
+     "durable=true and you have not fired it, then, unless another caller of this server may hold it, settle it "
+     "rejected when you stop, decide not to act, or would now send another payload. Never fire under it once "
+     "settled: to act after all, begin its next retry key once that settle answers state=rejected."),
+    ("swg_reacquire", "It also makes swg_gate refuse every other file read before it, by any caller of this server, "
+     "until that file is read again."),
+    ("swg_write_cas", "and swg_gate then refuses every other file read before it until that file is read again."),
+    ("swg_effect_settle", "Only the session that began the key settles it, so settle before this server stops: a "
+     "restarted one is another session and cannot."),
+)
+
+
+@pytest.mark.parametrize("tool, sentence", _WHAT_ENDS_A_READ, ids=["gate", "gate-step", "gate-key", "reacquire", "write-cas", "settle"])
+def test_the_descriptions_say_what_a_call_ends_for_the_callers_of_this_server(tool: str, sentence: str) -> None:
+    """An agent that recovers its inputs one at a time, or gates after a
+    compare-and-swap, is refused every round without these."""
+    assert _flat(_registered_descriptions()[tool]).count(sentence) == 1
 
 
 def test_the_gate_requires_both_comparands_before_it_runs() -> None:
@@ -1063,18 +1124,17 @@ def test_the_status_description_says_how_to_tell_your_own_holds() -> None:
 _FIRST_RULES = (
     "swg_write is DENIED (reason=stale_view, recover=reacquire) if the file changed since you read it, "
     "by a peer's commit or an out-of-band edit.",
-    "Recover with swg_reacquire, then write FROM the fresh bytes it returns.",
+    "Recover with swg_reacquire, then write FROM the bytes it returns.",
     "Right before you swg_write an existing file, swg_read (or swg_reacquire) it and build from that: a "
     "change since an older read may be erased unwarned.",
     "Right before ANY irreversible external action you decided from a swg_read, call swg_gate with the "
     "version and owner_generation that read returned.",
-    "On a deny do not take the action: swg_reacquire, re-read, re-decide.",
-    "Fire it only when a begin succeeds with state=unknown and durable=true and you have not fired it yet; "
-    "then settle it with swg_effect_settle.",
+    "On a deny do not take the action: re-read every input, then re-decide.",
+    "Fire it only when a begin succeeds with state=unknown and durable=true and you have not fired it yet or "
+    "since settled it; then settle it with swg_effect_settle.",
     "On durable=false, look for the effect at its target before you settle.",
-    "Every caller of this server shares one owner for its effect keys.",
-    "The owner is this server's session.",
-    "Settle rejected only when the action did not happen and cannot still happen: a timeout or a missing "
+    "Every caller of this server shares one owner for its effect keys: this server's session.",
+    "Settle rejected only when the action did not happen and cannot still happen: a timeout or missing "
     "answer is not proof, and another caller of this server, or a call already sent, may still make it happen.",
     "When another caller of this server may hold the key, or you cannot tell, report the key instead of "
     "settling it.",
@@ -1207,7 +1267,7 @@ _WHOLE_SENTENCES = (
     ),
     (
         "swg_effect_begin",
-        "A basis takes 1 to 64 inputs, each file once, with the version swg_read returned; a link "
+        "A basis takes 1 to 64 inputs, each file once; a link "
         "inside the workspace names the file it links to.",
     ),
     (
@@ -1224,6 +1284,12 @@ _WHOLE_SENTENCES = (
     (
         "swg_effect_settle",
         "The caller whose swg_effect_begin was admitted holds the key and settles it.",
+    ),
+    (
+        "swg_effect_settle",
+        "A lookup that finds nothing is no proof unless it shows every write the target has applied, which a "
+        "search or a list that can lag behind does not, and an effect the target has only accepted or queued may "
+        "still happen or fail: do not settle the key until you can tell, and report it if you cannot.",
     ),
 )
 
@@ -1247,7 +1313,13 @@ def test_no_text_calls_every_retryable_false_a_stop_or_sends_a_refused_read_to_r
     assert "swg_reacquire, then swg_read again" not in descriptions["swg_read"]
     waiting, lasting = descriptions["swg_read"].split("If it stays denied past that,", 1)
     assert "with no swg_reacquire, whatever recover and detail say" in waiting
-    assert "swg_reacquire, swg_write what it returns" in lasting
+    holder_first, recording = lasting.split("swg_reacquire, swg_write what it returns", 1)
+    assert "call swg_status" in holder_first
+    assert (
+        "wait about a minute and swg_read again, and report it after 30 minutes. Otherwise the bytes on disk were "
+        "never recorded"
+    ) in holder_first, "the recovery is for a file nobody holds"
+    assert "then swg_read" in recording
 
 
 def test_an_answer_the_server_builds_itself_with_an_unexplained_verb_is_given_a_next_step() -> None:
@@ -1273,7 +1345,7 @@ def test_the_instructions_say_who_owns_a_key_and_who_shares_a_hold() -> None:
     text = _flat(INSTRUCTIONS)
 
     assert "Every caller of this server shares its holds." in text
-    assert text.index("The owner is this server's session.") < text.index("Settle rejected only when")
+    assert text.index("effect keys: this server's session.") < text.index("Settle rejected only when")
     assert "a write against its own last view of the file" in text
 
 

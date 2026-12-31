@@ -41,6 +41,7 @@ from ccs.adapters.claude_code.lifecycle import (
     read_port_from_file,
     stop_coordinator,
 )
+from ccs.adapters.claude_code.stale_worker import confirmed_worker_pid
 from ccs.adapters.claude_code.store_check import StoreCheckOutcome, check_store
 from ccs.cli import (
     coherence_coordinator,
@@ -289,6 +290,8 @@ def test_coordinator_reuse_probe_targets_routed_bind_host(
     monkeypatch.setattr(lifecycle, "tcp_probe", _capture_probe(seen, reachable=True))
     monkeypatch.setattr(coherence_coordinator.subprocess, "Popen", _fail_on_call("a spawn"))
 
+    # What a routed start must be given is not this test's question.
+    monkeypatch.setattr(coherence_coordinator, "_checked_tls", lambda _args: None)
     rc = coherence_coordinator.main([
         "--root", str(git_workspace), "--bind-host", "10.0.0.5", "--quiet",
     ])
@@ -1518,6 +1521,59 @@ def test_prepare_for_migration_does_not_end_a_lock_holder_that_is_not_a_coordina
     assert "its command line is not a detached coordinator's" in captured.err
     assert f"kill {holder.pid}" in captured.err
     assert holder.poll() is None
+
+
+_TLS_WORKER_OPTIONS = ("--bind-host", "127.0.0.1", "--tls-cert", "/certs/server.pem", "--tls-key", "/certs/server.key")
+
+
+def test_prepare_for_migration_ends_a_worker_started_with_a_certificate(
+    tmp_path: Path, start_child: Any, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The command line of a worker that serves https is a detached
+    coordinator's too."""
+    workspace = _new_workspace(tmp_path, secret=True)
+    holder = start_child(
+        [*_WORKER_ARGS, str(workspace), *_TLS_WORKER_OPTIONS],
+        SHIM_HOLD=str(workspace / ".coherence" / "server.pid"), SHIM_PORT=str(_closed_port()), SHIM_SLEEP="1",
+    )
+    assert confirmed_worker_pid(workspace) == holder.pid
+
+    rc = coherence_coordinator.main(["--root", str(workspace), "--prepare-for-migration"])
+
+    assert rc == 0, capsys.readouterr()
+    assert holder.wait(timeout=10) == -signal.SIGTERM
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        _TLS_WORKER_OPTIONS[:4],
+        (*_TLS_WORKER_OPTIONS[:2], *_TLS_WORKER_OPTIONS[4:]),
+        (*_TLS_WORKER_OPTIONS[2:], *_TLS_WORKER_OPTIONS[:2]),
+        (*_TLS_WORKER_OPTIONS[:2], *_TLS_WORKER_OPTIONS[4:], *_TLS_WORKER_OPTIONS[2:4]),
+        _TLS_WORKER_OPTIONS[:-1],
+        (*_TLS_WORKER_OPTIONS, "--quiet"),
+    ],
+    ids=["no-key", "no-certificate", "bind-host-last", "key-first", "no-key-path", "one-more"],
+)
+def test_a_worker_command_line_no_start_writes_is_not_confirmed(
+    tmp_path: Path, start_child: Any, options: tuple[str, ...]
+) -> None:
+    workspace = _new_workspace(tmp_path, secret=True)
+    start_child(
+        [*_WORKER_ARGS, str(workspace), *options],
+        SHIM_HOLD=str(workspace / ".coherence" / "server.pid"), SHIM_PORT=str(_closed_port()), SHIM_SLEEP="1",
+    )
+    assert confirmed_worker_pid(workspace) is None
+
+
+def test_a_serving_worker_is_confirmed_and_its_workspace_without_one_is_not(
+    tmp_path: Path, start_child: Any
+) -> None:
+    workspace = _new_workspace(tmp_path)
+    assert confirmed_worker_pid(workspace) is None
+    worker = _start_worker(start_child, workspace, "--bind-host", "127.0.0.1")
+    assert confirmed_worker_pid(workspace) == worker.pid
 
 
 def test_prepare_for_migration_does_not_end_the_coordinator_of_another_workspace(
@@ -5046,7 +5102,7 @@ def test_no_detach_prints_a_backend_refusal_the_start_raises_after_the_cli_check
     which reads as "not in a git repository": it is printed, with exit 2."""
     checked: list[Path] = []
 
-    def pinned_after_the_check(root: Path) -> None:
+    def pinned_after_the_check(root: Path, _bind_host: str) -> None:
         checked.append(root)
         _pin_to_postgres(root)
 

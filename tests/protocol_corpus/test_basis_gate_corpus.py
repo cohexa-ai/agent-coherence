@@ -57,7 +57,7 @@ from tests.protocol_corpus.harness import (
 pytestmark = pytest.mark.protocol_corpus
 
 _FIXTURE_DIR = "basis_gate"
-_EXPECTED_FIXTURE_COUNT = 20
+_EXPECTED_FIXTURE_COUNT = 21
 
 # Frozen duplicate of the code's vocabulary: a set derived from the code would
 # move its own goalposts. Its cardinality is pinned separately so a same-size
@@ -105,6 +105,7 @@ _ROWS_BY_ROLE: dict[str, str] = {
     "unknown member key": "basis-check-refuses-an-unknown-member-key-400",
     "member at version zero": "basis-check-refuses-a-member-at-version-zero-400",
     "commit win": "basis-commit-win-target-in-basis",
+    "commit naming a coordinator epoch": "basis-commit-naming-a-coordinator-epoch-wins",
     "commit hold on a moved basis": "basis-commit-hold-basis-moved",
     "commit hold with a target block": "basis-commit-hold-target-refused-other-holder",
     "byte-identical re-save": "basis-check-hold-byte-identical-re-save",
@@ -284,6 +285,12 @@ def test_the_named_rows_exist_with_the_shape_each_pins() -> None:
 
     win = _body(by_name[_ROWS_BY_ROLE["commit win"]])
     assert win["answer"] == "proceed" and set(win["committed"]) == {"path", "version"}
+
+    named, unnamed = (
+        by_name[_ROWS_BY_ROLE[role]] for role in ("commit naming a coordinator epoch", "commit win")
+    )
+    assert named.request["body"] == {**unnamed.request["body"], "epoch_token": "5"}
+    assert named.expected == unnamed.expected
 
     moved = by_name[_ROWS_BY_ROLE["commit hold on a moved basis"]]
     assert moved.request["path"] == _COMMIT_ROUTE

@@ -6,6 +6,10 @@
 -- on the database, and no default privileges or event triggers grant on the
 -- schema, tables or functions it creates.
 
+-- Until this transaction ends, a name written without a schema below is found
+-- in pg_catalog only, whatever else is on the path.
+SET LOCAL search_path = pg_catalog, pg_temp;
+
 CREATE SCHEMA ccs_spike;
 
 -- tenant_id leads every key and every function's parameters. It is the
@@ -32,7 +36,9 @@ CREATE TABLE ccs_spike.artifacts (
 -- state holds one of the four stable state names, so a short code such as
 -- 'M' fails loudly instead of slipping past the index below; transient_state,
 -- when set, one of the six transient names. A grant into MODIFIED or
--- EXCLUSIVE records its tick; a sweep reclaim records its cause beside it.
+-- EXCLUSIVE records its time; a sweep reclaim records its cause and time
+-- beside it; a transient records when it was marked. Each of these is in whole
+-- seconds of the store's clock, never a caller's.
 CREATE TABLE ccs_spike.agent_states (
     tenant_id             text NOT NULL,
     artifact_id           text NOT NULL,
@@ -105,7 +111,12 @@ CREATE INDEX session_meta_by_handle ON ccs_spike.session_meta (tenant_id, reap_h
 -- latest token, so a caller that never heard its commit's answer finds out
 -- here whether it landed, even after later commits replaced that token. A
 -- token used again on the same artifact keeps the latest version it wrote.
--- Nothing here prunes these rows.
+-- won_version is 0 for a token that cancel_commit cancelled: no write landed
+-- with it, and none can. Every reader of this table has to tell the two apart.
+-- Nothing here prunes these rows; a removal of the artifact takes them with it.
+-- Whatever prunes them one day has to keep a token for as long as its commit
+-- may be asked about, and a cancelled one for as long as its commit may still
+-- reach the server.
 CREATE TABLE ccs_spike.commit_tokens (
     tenant_id    text NOT NULL,
     artifact_id  text NOT NULL,
@@ -258,15 +269,27 @@ CREATE TABLE IF NOT EXISTS ccs_spike.effect_records (
     CHECK (state = 'unknown' OR num_nulls(settled_at, settled_by, evidence_digest) = 0)
 );
 
--- Heartbeats: the highest tick each agent's callers sent, in the callers'
--- clock (the host's wall clock), never the server's. No foreign key: an agent
--- is not an artifact, so a removal leaves its heartbeat; a forget of the
--- agent removes it. The calling role may read this table: it holds no
--- secret, and every read names its tenant.
+-- Heartbeats: when each agent last sent one, in whole seconds of the store's
+-- clock, never a caller's. No foreign key: an agent is not an artifact, so a
+-- removal leaves its heartbeat; a forget of the agent removes it. The calling
+-- role may read this table: it holds no secret, and every read names its
+-- tenant.
 CREATE TABLE ccs_spike.heartbeats (
     tenant_id text NOT NULL,
     agent     text NOT NULL,
     last_tick bigint NOT NULL,
+    PRIMARY KEY (tenant_id, agent),
+    CHECK (tenant_id <> '__ccs_store__')
+);
+
+-- Forgotten agents: when each agent's records were last forgotten, by the
+-- store's clock, so a sweep can end a SHARED grant that landed while the
+-- forget ran. No foreign key: an agent is not an artifact. The calling role
+-- cannot read this table.
+CREATE TABLE IF NOT EXISTS ccs_spike.forgotten_agents (
+    tenant_id    text NOT NULL,
+    agent        text NOT NULL,
+    forgotten_at bigint NOT NULL,
     PRIMARY KEY (tenant_id, agent),
     CHECK (tenant_id <> '__ccs_store__')
 );
@@ -343,10 +366,11 @@ CREATE TABLE ccs_spike.foreign_write_uncoverable (
 );
 
 -- How many times each agent's commit of each artifact was refused, for each
--- refusal reason, counted by commit_cas and commit_all in the transaction
--- that refused. No foreign key: a removal leaves an artifact's counts, and
--- nothing else deletes them. The calling role may read the table: it holds no
--- secret, and every read names its tenant. Nothing in the script prunes it.
+-- refusal reason, counted by commit_cas, commit_all and commit_held in the
+-- transaction that refused. No foreign key: a removal leaves an artifact's
+-- counts, and nothing else deletes them. The calling role may read the table:
+-- it holds no secret, and every read names its tenant. Nothing in the script
+-- prunes it.
 CREATE TABLE ccs_spike.conflict_counters (
     tenant_id   text NOT NULL,
     artifact_id text NOT NULL,
@@ -356,7 +380,33 @@ CREATE TABLE ccs_spike.conflict_counters (
     PRIMARY KEY (tenant_id, artifact_id, agent, reason),
     CHECK (tenant_id <> '__ccs_store__')
 );
--- The commit decision: one SECURITY DEFINER plpgsql function owns all three
+
+-- The coordinator epoch: one number per tenant, which only rises. A
+-- coordinator's first bind to a tenant writes the row, and advance_epoch alone
+-- moves it. No foreign key: the number is the tenant's, not an artifact's. The
+-- calling role cannot read this table.
+CREATE TABLE IF NOT EXISTS ccs_spike.coordinator_epochs (
+    tenant_id text NOT NULL,
+    epoch     bigint NOT NULL,
+    PRIMARY KEY (tenant_id),
+    CHECK (tenant_id <> '__ccs_store__'),
+    CHECK (epoch > 0)
+);
+
+-- Coordinator epoch advances: for each one the number it set, the reason its
+-- caller gave, the login that called and the store's clock. A row is never
+-- changed and never removed. The calling role cannot read this table.
+CREATE TABLE IF NOT EXISTS ccs_spike.epoch_advances (
+    tenant_id   text NOT NULL,
+    epoch       bigint NOT NULL,
+    reason      text NOT NULL,
+    advanced_by text NOT NULL,
+    advanced_at bigint NOT NULL,
+    PRIMARY KEY (tenant_id, epoch),
+    CHECK (tenant_id <> '__ccs_store__'),
+    CHECK (reason ~ '[^[:space:]]' AND char_length(reason) <= 500)
+);
+-- The commit decision: one SECURITY DEFINER plpgsql function owns all four
 -- legs. It runs inside the calling statement's transaction; on an autocommit
 -- connection the whole decision is one transaction. No role but the owner
 -- may call it, so every commit reaches it through commit_cas below.
@@ -367,14 +417,17 @@ CREATE FUNCTION ccs_spike.decide_commit_cas(
     p_expected_version bigint,
     p_content_hash text,
     p_commit_token text,
-    p_size_tokens bigint DEFAULT NULL,
+    p_size_tokens bigint,
+    p_epoch_token text,
+    p_epoch_required boolean,
     OUT outcome text,
     OUT current_version bigint,
     OUT captured_generation bigint,
     OUT owner_gen bigint,
     OUT invalidated text[],
     OUT artifact_name text,
-    OUT artifact_size_tokens bigint
+    OUT artifact_size_tokens bigint,
+    OUT store_epoch bigint
 )
 RETURNS record
 LANGUAGE plpgsql
@@ -447,6 +500,28 @@ BEGIN
         outcome := 'stale_read_generation'; RETURN;
     END IF;
 
+    -- Epoch leg, last: only a commit that passed every other check asks for
+    -- the tenant's number.
+    IF p_epoch_token IS NOT NULL OR p_epoch_required IS NOT FALSE THEN
+        PERFORM pg_advisory_xact_lock_shared(hashtextextended('ccs_spike:epoch:' || p_tenant_id, 0));
+        SELECT e.epoch INTO store_epoch FROM coordinator_epochs e WHERE e.tenant_id = p_tenant_id;
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'ccs: the tenant has no coordinator epoch'
+                USING ERRCODE = 'CC010';
+        END IF;
+        IF p_epoch_token IS NULL THEN
+            outcome := 'epoch_required';
+        ELSIF (CASE WHEN p_epoch_token ~ '^[1-9][0-9]{0,18}$'
+                    THEN p_epoch_token::numeric > store_epoch ELSE true END) THEN
+            outcome := 'cas_unissuable';
+        ELSIF p_epoch_token::numeric < store_epoch THEN
+            outcome := 'epoch_stale';
+        END IF;
+    END IF;
+    IF outcome IS NOT NULL THEN
+        RETURN;
+    END IF;
+
     -- Win, in the same transaction as the decision. The version moves, every
     -- other agent holding a copy is invalidated (dropping its grant tick if it
     -- held the artifact for writing), and the committer ends SHARED, having
@@ -464,7 +539,12 @@ BEGIN
         RETURNING a.name, a.size_tokens INTO artifact_name, artifact_size_tokens;
     INSERT INTO commit_tokens AS t (tenant_id, artifact_id, commit_token, won_version)
         SELECT p_tenant_id, p_artifact_id, p_commit_token, v_version + 1 WHERE p_commit_token IS NOT NULL
-        ON CONFLICT (tenant_id, artifact_id, commit_token) DO UPDATE SET won_version = excluded.won_version;
+        ON CONFLICT (tenant_id, artifact_id, commit_token) DO UPDATE SET won_version = excluded.won_version
+            WHERE t.won_version <> 0;
+    IF NOT FOUND AND p_commit_token IS NOT NULL THEN
+        RAISE EXCEPTION 'ccs: the commit was cancelled'
+            USING ERRCODE = 'CC011';
+    END IF;
     WITH moved AS (
         UPDATE agent_states s
             SET state = 'INVALID',
@@ -485,8 +565,8 @@ $ccs$;
 -- The public commit, called as one SELECT: the decision's answer, unchanged,
 -- and when the decision refused, one more count of that refusal under the
 -- artifact, the committer and the reason, in the same transaction, so a
--- refusal and its count land together or not at all. A win and corruption
--- are not counted.
+-- refusal and its count land together or not at all. A win, corruption and a
+-- number the store never gave out are not counted.
 CREATE FUNCTION ccs_spike.commit_cas(
     p_tenant_id text,
     p_artifact_id text,
@@ -494,14 +574,17 @@ CREATE FUNCTION ccs_spike.commit_cas(
     p_expected_version bigint,
     p_content_hash text,
     p_commit_token text,
-    p_size_tokens bigint DEFAULT NULL,
+    p_size_tokens bigint,
+    p_epoch_token text,
+    p_epoch_required boolean,
     OUT outcome text,
     OUT current_version bigint,
     OUT captured_generation bigint,
     OUT owner_gen bigint,
     OUT invalidated text[],
     OUT artifact_name text,
-    OUT artifact_size_tokens bigint
+    OUT artifact_size_tokens bigint,
+    OUT store_epoch bigint
 )
 RETURNS record
 LANGUAGE plpgsql
@@ -511,13 +594,15 @@ SET search_path = ccs_spike, pg_temp
 AS $ccs$
 BEGIN
     SELECT d.outcome, d.current_version, d.captured_generation, d.owner_gen, d.invalidated,
-           d.artifact_name, d.artifact_size_tokens
+           d.artifact_name, d.artifact_size_tokens, d.store_epoch
         INTO outcome, current_version, captured_generation, owner_gen, invalidated,
-             artifact_name, artifact_size_tokens
+             artifact_name, artifact_size_tokens, store_epoch
         FROM ccs_spike.decide_commit_cas(
-            p_tenant_id, p_artifact_id, p_agent, p_expected_version, p_content_hash, p_commit_token, p_size_tokens
+            p_tenant_id, p_artifact_id, p_agent, p_expected_version, p_content_hash, p_commit_token, p_size_tokens,
+            p_epoch_token, p_epoch_required
         ) d;
-    IF outcome IN ('version_mismatch', 'other_holder', 'stale_read_generation') THEN
+    IF outcome IN ('version_mismatch', 'other_holder', 'stale_read_generation',
+                   'epoch_stale', 'epoch_required') THEN
         INSERT INTO conflict_counters AS c (tenant_id, artifact_id, agent, reason, count)
             VALUES (p_tenant_id, p_artifact_id, p_agent, outcome, 1)
             ON CONFLICT (tenant_id, artifact_id, agent, reason) DO UPDATE SET count = c.count + 1;
@@ -545,6 +630,8 @@ CREATE FUNCTION ccs_spike.commit_cas_if_basis(
     p_size_tokens bigint,
     p_basis_ids text[],
     p_basis_versions bigint[],
+    p_epoch_token text,
+    p_epoch_required boolean,
     OUT outcome text,
     OUT current_version bigint,
     OUT captured_generation bigint,
@@ -553,7 +640,8 @@ CREATE FUNCTION ccs_spike.commit_cas_if_basis(
     OUT artifact_name text,
     OUT artifact_size_tokens bigint,
     OUT moved_ids text[],
-    OUT moved_versions bigint[]
+    OUT moved_versions bigint[],
+    OUT store_epoch bigint
 )
 RETURNS record
 LANGUAGE plpgsql
@@ -585,11 +673,12 @@ BEGIN
         outcome := 'basis_moved'; RETURN;
     END IF;
     SELECT c.outcome, c.current_version, c.captured_generation, c.owner_gen, c.invalidated,
-           c.artifact_name, c.artifact_size_tokens
+           c.artifact_name, c.artifact_size_tokens, c.store_epoch
         INTO outcome, current_version, captured_generation, owner_gen, invalidated,
-             artifact_name, artifact_size_tokens
+             artifact_name, artifact_size_tokens, store_epoch
         FROM ccs_spike.commit_cas(
-            p_tenant_id, p_artifact_id, p_agent, p_expected_version, p_content_hash, p_commit_token, p_size_tokens
+            p_tenant_id, p_artifact_id, p_agent, p_expected_version, p_content_hash, p_commit_token, p_size_tokens,
+            p_epoch_token, p_epoch_required
         ) c;
 END;
 $ccs$;
@@ -601,9 +690,12 @@ $ccs$;
 -- of legs as commit_cas: corruption on any member ends the call at once,
 -- counting nothing, and any refused member refuses the batch, returning every
 -- refused member with its pair and writing nothing but one more count of each
--- member's refusal, as commit_cas counts one. Otherwise every member takes a
--- won commit's writes. No member write adds a writer, so the call opens no
--- subtransaction.
+-- member's refusal, as commit_cas counts one. A member that must be new is
+-- refused as a version mismatch once the artifact has recorded content or a
+-- second version: a first read records content without moving the version. When
+-- no member is refused, the one number the batch names is checked, and a refusal
+-- of it is every member's. Otherwise every member takes a won commit's writes.
+-- No member write adds a writer, so the call opens no subtransaction.
 CREATE FUNCTION ccs_spike.commit_all(
     p_tenant_id text,
     p_agent text,
@@ -611,7 +703,10 @@ CREATE FUNCTION ccs_spike.commit_all(
     p_expected_versions bigint[],
     p_content_hashes text[],
     p_size_tokens bigint[],
-    p_commit_tokens text[]
+    p_commit_tokens text[],
+    p_must_be_new boolean[],
+    p_epoch_token text,
+    p_epoch_required boolean
 )
 RETURNS TABLE (
     member text,
@@ -621,7 +716,8 @@ RETURNS TABLE (
     owner_gen bigint,
     invalidated text[],
     artifact_name text,
-    artifact_size_tokens bigint
+    artifact_size_tokens bigint,
+    store_epoch bigint
 )
 LANGUAGE plpgsql
 VOLATILE
@@ -632,16 +728,22 @@ DECLARE
     v_order int[];
     v_i int;
     v_versions bigint[];
+    v_captured bigint[];
+    v_owners bigint[];
     v_version bigint;
+    v_content_hash text;
     v_refused boolean := false;
     v_refused_ids text[] := '{}';
     v_refused_reasons text[] := '{}';
 BEGIN
     -- A comparison with NULL is never true, so a member without an expected
-    -- version would pass both version checks; refuse the batch first.
+    -- version, or without a word on whether it must be new, would pass its
+    -- check; refuse the batch first.
     IF p_expected_versions IS NULL OR array_position(p_expected_versions, NULL) IS NOT NULL
-       OR cardinality(p_expected_versions) IS DISTINCT FROM cardinality(p_artifact_ids) THEN
-        RAISE EXCEPTION 'ccs: no expected version for a member of the batch'
+       OR cardinality(p_expected_versions) IS DISTINCT FROM cardinality(p_artifact_ids)
+       OR p_must_be_new IS NULL OR array_position(p_must_be_new, NULL) IS NOT NULL
+       OR cardinality(p_must_be_new) IS DISTINCT FROM cardinality(p_artifact_ids) THEN
+        RAISE EXCEPTION 'ccs: no expected version, or no word on whether it must be new, for a member of the batch'
             USING ERRCODE = 'CC002';
     END IF;
     -- A member named twice would be decided twice at one version and then
@@ -663,8 +765,8 @@ BEGIN
 
     FOREACH v_i IN ARRAY v_order LOOP
         member := p_artifact_ids[v_i];
-        SELECT a.version, a.owner_generation, s.read_generation
-            INTO STRICT current_version, owner_gen, captured_generation
+        SELECT a.version, a.owner_generation, a.content_hash, s.read_generation
+            INTO STRICT current_version, owner_gen, v_content_hash, captured_generation
             FROM artifacts a
             LEFT JOIN agent_states s
               ON s.tenant_id = a.tenant_id AND s.artifact_id = a.artifact_id AND s.agent = p_agent
@@ -674,7 +776,8 @@ BEGIN
             outcome := 'corruption';
             RETURN NEXT;
             RETURN;
-        ELSIF p_expected_versions[v_i] < current_version THEN
+        ELSIF p_expected_versions[v_i] < current_version
+              OR (p_must_be_new[v_i] AND (current_version > 1 OR coalesce(v_content_hash, '') <> '')) THEN
             outcome := 'version_mismatch';
         ELSIF EXISTS (
             SELECT 1 FROM agent_states h
@@ -692,7 +795,43 @@ BEGIN
             RETURN NEXT;
         END IF;
         v_versions[v_i] := current_version;
+        v_captured[v_i] := captured_generation;
+        v_owners[v_i] := owner_gen;
     END LOOP;
+    -- The epoch last, once for the batch. A number the store never gave out is
+    -- returned for every member and, like corruption, counted for none.
+    IF NOT v_refused THEN
+        IF p_epoch_token IS NOT NULL OR p_epoch_required IS NOT FALSE THEN
+            PERFORM pg_advisory_xact_lock_shared(hashtextextended('ccs_spike:epoch:' || p_tenant_id, 0));
+            SELECT e.epoch INTO store_epoch FROM coordinator_epochs e WHERE e.tenant_id = p_tenant_id;
+            IF NOT FOUND THEN
+                RAISE EXCEPTION 'ccs: the tenant has no coordinator epoch'
+                    USING ERRCODE = 'CC010';
+            END IF;
+            IF p_epoch_token IS NULL THEN
+                outcome := 'epoch_required';
+            ELSIF (CASE WHEN p_epoch_token ~ '^[1-9][0-9]{0,18}$'
+                        THEN p_epoch_token::numeric > store_epoch ELSE true END) THEN
+                outcome := 'cas_unissuable';
+            ELSIF p_epoch_token::numeric < store_epoch THEN
+                outcome := 'epoch_stale';
+            END IF;
+        END IF;
+        IF outcome IS NOT NULL THEN
+            v_refused := true;
+            FOREACH v_i IN ARRAY v_order LOOP
+                member := p_artifact_ids[v_i];
+                current_version := v_versions[v_i];
+                captured_generation := v_captured[v_i];
+                owner_gen := v_owners[v_i];
+                IF outcome <> 'cas_unissuable' THEN
+                    v_refused_ids := v_refused_ids || member;
+                    v_refused_reasons := v_refused_reasons || outcome;
+                END IF;
+                RETURN NEXT;
+            END LOOP;
+        END IF;
+    END IF;
     -- Count the refused members only here, once no later member can still
     -- turn the batch into corruption, which counts nothing.
     IF v_refused THEN
@@ -717,7 +856,12 @@ BEGIN
             RETURNING a.name, a.size_tokens INTO artifact_name, artifact_size_tokens;
         INSERT INTO commit_tokens AS t (tenant_id, artifact_id, commit_token, won_version)
             SELECT p_tenant_id, member, p_commit_tokens[v_i], v_version + 1 WHERE p_commit_tokens[v_i] IS NOT NULL
-            ON CONFLICT (tenant_id, artifact_id, commit_token) DO UPDATE SET won_version = excluded.won_version;
+            ON CONFLICT (tenant_id, artifact_id, commit_token) DO UPDATE SET won_version = excluded.won_version
+                WHERE t.won_version <> 0;
+        IF NOT FOUND AND p_commit_tokens[v_i] IS NOT NULL THEN
+            RAISE EXCEPTION 'ccs: the commit was cancelled'
+                USING ERRCODE = 'CC011';
+        END IF;
         WITH moved AS (
             UPDATE agent_states s
                 SET state = 'INVALID',
@@ -751,9 +895,11 @@ $ccs$;
 --   * taking MODIFIED or EXCLUSIVE, or a read claim from outside them,
 --     captures the owner generation as the agent's claim; nothing else
 --     touches the claim;
---   * taking MODIFIED or EXCLUSIVE records the grant tick and clears the
---     reclaim cause; leaving them drops the tick;
+--   * taking MODIFIED or EXCLUSIVE records the grant's time and clears the
+--     reclaim cause; leaving them drops the time;
 --   * any state but INVALID, when observed, records the version seen.
+-- Both times are the store's clock, read once the anchor is held, so a call
+-- that waited is stamped when it went on. The caller's tick is ignored.
 -- Returns win, other_holder (another agent holds the artifact for writing;
 -- it is never demoted) or not_held (a commit's promotion of an agent that no
 -- longer holds the artifact for writing), with the claim and owner generation
@@ -788,6 +934,7 @@ DECLARE
     v_prior_trigger text;
     v_prior_tick bigint;
     v_prior_observed bigint;
+    v_now bigint;
     v_prev_me boolean;
     v_new_me boolean;
     v_granted bigint;
@@ -811,6 +958,7 @@ BEGIN
         LEFT JOIN agent_states s
           ON s.tenant_id = a.tenant_id AND s.artifact_id = a.artifact_id AND s.agent = p_agent
         WHERE a.tenant_id = p_tenant_id AND a.artifact_id = p_artifact_id;
+    v_now := floor(extract(epoch FROM clock_timestamp()))::bigint;
     v_prev_me := coalesce(v_prior IN ('MODIFIED', 'EXCLUSIVE'), false);
     v_new_me := p_state IN ('MODIFIED', 'EXCLUSIVE');
 
@@ -829,14 +977,14 @@ BEGIN
     IF (v_new_me AND NOT v_prev_me) OR (p_captures_claim AND p_state <> 'INVALID' AND NOT v_prev_me) THEN
         captured_generation := owner_gen;
     END IF;
-    v_granted := CASE WHEN v_new_me AND NOT v_prev_me THEN p_tick
+    v_granted := CASE WHEN v_new_me AND NOT v_prev_me THEN v_now
                       WHEN v_prev_me AND NOT v_new_me THEN NULL
                       ELSE v_prior_granted END;
     v_reclaim_trigger := CASE WHEN v_new_me AND NOT v_prev_me THEN NULL
                               WHEN v_prev_me AND p_state = 'INVALID' AND p_reclaims THEN p_trigger
                               ELSE v_prior_trigger END;
     v_reclaim_tick := CASE WHEN v_new_me AND NOT v_prev_me THEN NULL
-                           WHEN v_prev_me AND p_state = 'INVALID' AND p_reclaims THEN p_tick
+                           WHEN v_prev_me AND p_state = 'INVALID' AND p_reclaims THEN v_now
                            ELSE v_prior_tick END;
     v_observed := CASE WHEN p_state <> 'INVALID' AND p_observed THEN v_version ELSE v_prior_observed END;
 
@@ -887,8 +1035,10 @@ $ccs$;
 -- refused first (stale_read_generation), then an agent whose grant another
 -- writer revoked (not_held: its row is INVALID); an agent with no row is
 -- admitted, as the fence admits an absent claim. Without one, the write is
--- unconditional. A missing artifact is a loud error either way.
-CREATE FUNCTION ccs_spike.set_artifact_and_content(
+-- unconditional. A missing artifact is a loud error either way. It takes no
+-- coordinator epoch and compares none: commit_held calls it after its own
+-- checks, and a direct call is not compared.
+CREATE FUNCTION ccs_spike.persist_artifact(
     p_tenant_id text,
     p_artifact_id text,
     p_fence_agent text,
@@ -942,8 +1092,60 @@ BEGIN
         WHERE a.tenant_id = p_tenant_id AND a.artifact_id = p_artifact_id;
     INSERT INTO commit_tokens AS t (tenant_id, artifact_id, commit_token, won_version)
         SELECT p_tenant_id, p_artifact_id, p_commit_token, p_version WHERE p_commit_token IS NOT NULL
-        ON CONFLICT (tenant_id, artifact_id, commit_token) DO UPDATE SET won_version = excluded.won_version;
+        ON CONFLICT (tenant_id, artifact_id, commit_token) DO UPDATE SET won_version = excluded.won_version
+            WHERE t.won_version <> 0;
+    IF NOT FOUND AND p_commit_token IS NOT NULL THEN
+        RAISE EXCEPTION 'ccs: the commit was cancelled'
+            USING ERRCODE = 'CC011';
+    END IF;
     outcome := 'win';
+END;
+$ccs$;
+
+-- Cancel a commit whose answer was lost: say the version its token won
+-- (recorded), or make sure that it never lands (cancelled). Its caller cannot
+-- read that off the store. The commit may still wait for a lock, or not have
+-- been read by the server at all, and neither shows, so a token that is not
+-- there proves nothing. This writes the token itself, as cancelled, unless it is
+-- there: a commit that comes to write it afterwards is refused and changes
+-- nothing. One that wrote it and is still open is waited for. Asking again gives
+-- the same answer. The anchor row is locked against a removal, so that no row is
+-- left behind for a removed artifact, of which nothing can be said (missing).
+-- That waits too for a commit under a basis that names the artifact and for an
+-- effect begin on it, which lock the anchor for themselves, and for no other
+-- commit. It commits with synchronous_commit on, whatever the session asks for: a
+-- cancel lost in a crash would let the commit land after all, and a win it reports
+-- is on disk by then.
+CREATE FUNCTION ccs_spike.cancel_commit(
+    p_tenant_id text,
+    p_artifact_id text,
+    p_commit_token text,
+    OUT outcome text,
+    OUT won_version bigint
+)
+RETURNS record
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = ccs_spike, pg_temp
+AS $ccs$
+BEGIN
+    PERFORM set_config('synchronous_commit', 'on', true);
+    IF p_commit_token IS NULL THEN
+        RAISE EXCEPTION 'ccs: no commit token to cancel'
+            USING ERRCODE = 'CC002';
+    END IF;
+    PERFORM 1 FROM anchor n
+        WHERE n.tenant_id = p_tenant_id AND n.artifact_id = p_artifact_id
+        FOR KEY SHARE;
+    IF NOT FOUND THEN
+        outcome := 'missing'; RETURN;
+    END IF;
+    INSERT INTO commit_tokens AS t (tenant_id, artifact_id, commit_token, won_version)
+        VALUES (p_tenant_id, p_artifact_id, p_commit_token, 0)
+        ON CONFLICT (tenant_id, artifact_id, commit_token) DO UPDATE SET won_version = t.won_version
+        RETURNING nullif(t.won_version, 0) INTO won_version;
+    outcome := CASE WHEN won_version IS NULL THEN 'cancelled' ELSE 'recorded' END;
 END;
 $ccs$;
 
@@ -1081,8 +1283,10 @@ END;
 $ccs$;
 
 -- Mark or clear an agent's in-flight transient state, in the same lock chain.
--- Marking creates an INVALID row when the agent has none; a missing artifact
--- is a loud error. Clearing a missing artifact or row changes nothing.
+-- A mark is stamped with the store's clock once the anchor is held, whatever
+-- tick the caller sent. Marking creates an INVALID row when the agent has
+-- none; a missing artifact is a loud error. Clearing a missing artifact or row
+-- changes nothing.
 CREATE FUNCTION ccs_spike.set_agent_transient(
     p_tenant_id text,
     p_artifact_id text,
@@ -1104,7 +1308,7 @@ BEGIN
             USING ERRCODE = 'CC001';
     END IF;
     INSERT INTO agent_states AS s (tenant_id, artifact_id, agent, state, transient_state, transient_tick)
-        VALUES (p_tenant_id, p_artifact_id, p_agent, 'INVALID', p_transient, p_tick)
+        VALUES (p_tenant_id, p_artifact_id, p_agent, 'INVALID', p_transient, floor(extract(epoch FROM clock_timestamp()))::bigint)
         ON CONFLICT (tenant_id, artifact_id, agent) DO UPDATE
             SET transient_state = excluded.transient_state, transient_tick = excluded.transient_tick;
 END;
@@ -1494,8 +1698,8 @@ BEGIN
         RAISE EXCEPTION 'ccs: the name % is registered already', p_name
             USING ERRCODE = 'CC006';
     END IF;
-    SELECT coalesce(max(r.last_owner_generation) + 1, 0) INTO v_generation
-        FROM removed_names r WHERE r.tenant_id = p_tenant_id AND r.name = p_name;
+    v_generation := (SELECT coalesce(max(r.last_owner_generation) + 1, 0)
+        FROM removed_names r WHERE r.tenant_id = p_tenant_id AND r.name = p_name);
     INSERT INTO artifacts (tenant_id, artifact_id, name, version, owner_generation, content_hash, size_tokens,
                            updated_at)
         VALUES (p_tenant_id, p_artifact_id, p_name, p_version, v_generation, p_content_hash, p_size_tokens, now());
@@ -1584,12 +1788,61 @@ BEGIN
         RETURN v_found;
     END IF;
     INSERT INTO anchor (tenant_id, artifact_id) VALUES (p_tenant_id, p_new_artifact_id);
-    SELECT coalesce(max(r.last_owner_generation) + 1, 0) INTO v_generation
-        FROM removed_names r WHERE r.tenant_id = p_tenant_id AND r.name = p_name;
+    v_generation := (SELECT coalesce(max(r.last_owner_generation) + 1, 0)
+        FROM removed_names r WHERE r.tenant_id = p_tenant_id AND r.name = p_name);
     INSERT INTO artifacts (tenant_id, artifact_id, name, version, owner_generation, content_hash, size_tokens,
                            updated_at)
         VALUES (p_tenant_id, p_new_artifact_id, p_name, 1, v_generation, p_content_hash, NULL, now());
     RETURN p_new_artifact_id;
+END;
+$ccs$;
+
+-- Record the content of an artifact that has none, from a read, and return
+-- whether this call did. The anchor comes first, as for every writer, so a
+-- claim, a commit or a removal in flight is waited out and then seen. An owner
+-- generation past the one the artifact was registered at means that a write
+-- claim was reclaimed, released or handed off since. A read_generation is set
+-- on every agent that holds a claim, and stays when a take-over cut off
+-- half-way ends it without moving the owner generation. Either may have left
+-- part of an edit on disk. The last writer and the update time stay, since
+-- nobody wrote the artifact.
+CREATE FUNCTION ccs_spike.record_first_content(
+    p_tenant_id text,
+    p_artifact_id text,
+    p_agent text,
+    p_content_hash text
+)
+RETURNS boolean
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = ccs_spike, pg_temp
+AS $ccs$
+BEGIN
+    IF p_artifact_id IS NULL OR p_agent IS NULL OR p_content_hash IS NULL THEN
+        RAISE EXCEPTION 'ccs: no id, reader or hash for a first content'
+            USING ERRCODE = 'CC002';
+    END IF;
+    UPDATE anchor SET forced_writes = forced_writes + 1
+        WHERE tenant_id = p_tenant_id AND artifact_id = p_artifact_id;
+    IF NOT FOUND THEN
+        RETURN false;
+    END IF;
+    UPDATE artifacts a SET content_hash = p_content_hash
+        WHERE a.tenant_id = p_tenant_id AND a.artifact_id = p_artifact_id
+          AND a.version = 1 AND coalesce(a.content_hash, '') = ''
+          AND a.owner_generation = (SELECT coalesce(max(r.last_owner_generation) + 1, 0)
+              FROM removed_names r WHERE r.tenant_id = p_tenant_id AND r.name = a.name)
+          AND EXISTS (
+              SELECT 1 FROM agent_states s
+              WHERE s.tenant_id = a.tenant_id AND s.artifact_id = a.artifact_id
+                AND s.agent = p_agent AND s.state = 'SHARED'
+          )
+          AND NOT EXISTS (
+              SELECT 1 FROM agent_states s
+              WHERE s.tenant_id = a.tenant_id AND s.artifact_id = a.artifact_id AND s.read_generation IS NOT NULL
+          );
+    RETURN FOUND;
 END;
 $ccs$;
 
@@ -1792,11 +2045,11 @@ BEGIN
 END;
 $ccs$;
 
--- Keep the highest heartbeat tick an agent's callers sent: a lower tick, sent
--- late or by a caller whose clock runs behind, leaves the higher one. The
--- tick stored is the caller's, never the server's clock, since a sweep
--- compares it with a tick of its own. A missing agent or tick is refused
--- before anything is written.
+-- Stamp an agent's heartbeat with the store's clock, which is what a sweep
+-- compares it with. The caller's tick is ignored. The clock is read once the
+-- agent's row is held, so a heartbeat that waited behind another is never
+-- stamped earlier than it, and a stamp left ahead of the clock is replaced. A
+-- missing agent or tick is refused before anything is written.
 CREATE FUNCTION ccs_spike.record_heartbeat(
     p_tenant_id text,
     p_agent text,
@@ -1813,14 +2066,15 @@ BEGIN
         RAISE EXCEPTION 'ccs: no agent or tick for a heartbeat'
             USING ERRCODE = 'CC002';
     END IF;
-    INSERT INTO heartbeats AS h (tenant_id, agent, last_tick) VALUES (p_tenant_id, p_agent, p_tick)
-        ON CONFLICT (tenant_id, agent) DO UPDATE SET last_tick = greatest(h.last_tick, excluded.last_tick);
+    INSERT INTO heartbeats (tenant_id, agent, last_tick) VALUES (p_tenant_id, p_agent, floor(extract(epoch FROM clock_timestamp()))::bigint)
+        ON CONFLICT (tenant_id, agent) DO UPDATE SET last_tick = floor(extract(epoch FROM clock_timestamp()))::bigint;
 END;
 $ccs$;
 
--- Record a reclamation's trigger and the caller's tick on one agent's row,
--- after the artifact's anchor. An artifact with no anchor, or an agent with
--- no row on it, changes nothing and raises nothing.
+-- Record a reclamation's trigger on one agent's row, stamped with the store's
+-- clock after the artifact's anchor. The caller's tick is ignored. An
+-- artifact with no anchor, or an agent with no row on it, changes nothing and
+-- raises nothing.
 CREATE FUNCTION ccs_spike.record_last_reclamation(
     p_tenant_id text,
     p_artifact_id text,
@@ -1844,7 +2098,7 @@ BEGIN
     IF NOT FOUND THEN
         RETURN;
     END IF;
-    UPDATE agent_states s SET last_reclaim_trigger = p_trigger, last_reclaim_tick = p_tick
+    UPDATE agent_states s SET last_reclaim_trigger = p_trigger, last_reclaim_tick = floor(extract(epoch FROM clock_timestamp()))::bigint
         WHERE s.tenant_id = p_tenant_id AND s.artifact_id = p_artifact_id AND s.agent = p_agent;
 END;
 $ccs$;
@@ -1856,12 +2110,17 @@ $ccs$;
 -- follows, in a statement of its own that sees what such a grant committed,
 -- over every row of the agent: a MODIFIED or EXCLUSIVE row anywhere refuses
 -- the call, which then changes nothing. Otherwise the rows on the anchored
--- artifacts go, except one that records a sweep reclaim, which stays,
--- INVALID. The agent's heartbeat goes, and every notice queued for it, under
+-- artifacts go, except two kinds, which stay, INVALID: one that records a
+-- sweep reclaim, and, on an artifact at version 1 with no content recorded,
+-- the last one whose read generation is still the owner generation, which
+-- record_first_content refuses on.
+-- The agent's heartbeat goes, and every notice queued for it, under
 -- its notice lock, taken after the anchors as every holder of that lock
 -- allows: none waits for an anchor while it holds it. A row on an artifact
 -- whose anchor this call did not take, granted after the agent's rows were
--- read, is never touched.
+-- read, is never touched here: the call leaves a mark, stamped with the
+-- store's clock, by which the sweep ends a SHARED one. The later stamp wins.
+-- The reserved tenant, which no sweep moves, gets no mark.
 CREATE FUNCTION ccs_spike.forget_agent(
     p_tenant_id text,
     p_agent text
@@ -1903,7 +2162,18 @@ BEGIN
     END IF;
     DELETE FROM agent_states s
         WHERE s.tenant_id = p_tenant_id AND s.agent = p_agent AND s.artifact_id = ANY(v_anchored)
-          AND s.last_reclaim_trigger IS NULL;
+          AND s.last_reclaim_trigger IS NULL
+          AND NOT EXISTS (
+              SELECT 1 FROM artifacts a
+              WHERE a.tenant_id = s.tenant_id AND a.artifact_id = s.artifact_id
+                AND a.version = 1 AND coalesce(a.content_hash, '') = ''
+                AND a.owner_generation = s.read_generation
+                AND NOT EXISTS (
+                    SELECT 1 FROM agent_states o
+                    WHERE o.tenant_id = a.tenant_id AND o.artifact_id = a.artifact_id
+                      AND o.agent <> s.agent AND o.read_generation = a.owner_generation
+                )
+          );
     GET DIAGNOSTICS v_removed = ROW_COUNT;
     UPDATE agent_states s SET state = 'INVALID'
         WHERE s.tenant_id = p_tenant_id AND s.agent = p_agent AND s.artifact_id = ANY(v_anchored)
@@ -1911,7 +2181,135 @@ BEGIN
     DELETE FROM heartbeats h WHERE h.tenant_id = p_tenant_id AND h.agent = p_agent;
     PERFORM pg_advisory_xact_lock(hashtextextended('preemption notice:' || p_tenant_id || ':' || p_agent, 0));
     DELETE FROM pending_notices n WHERE n.tenant_id = p_tenant_id AND n.agent = p_agent;
+    INSERT INTO forgotten_agents AS f (tenant_id, agent, forgotten_at)
+        SELECT p_tenant_id, p_agent, floor(extract(epoch FROM clock_timestamp()))::bigint WHERE p_tenant_id <> '__ccs_store__'
+        ON CONFLICT (tenant_id, agent) DO UPDATE SET forgotten_at = greatest(f.forgotten_at, excluded.forgotten_at);
     RETURN v_removed;
+END;
+$ccs$;
+
+-- The pairs a sweep would act on, in the order every batch shares. A pair is
+-- judged again before it is moved, so a listed pair may be left alone. The
+-- thresholds are seconds; a missing one, one that is not finite or one below
+-- 1 is refused. It first drops each mark of a forgotten agent that is past its
+-- horizon and that no row of the agent still needs.
+CREATE FUNCTION ccs_spike.sweep_candidates(
+    p_tenant_id text,
+    p_transient_sec double precision,
+    p_heartbeat_sec double precision,
+    p_max_hold_sec double precision
+)
+RETURNS TABLE (artifact_id text, agent text)
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = ccs_spike, pg_temp
+AS $ccs$
+BEGIN
+    IF NOT coalesce(p_transient_sec >= 1 AND p_transient_sec < 'Infinity'
+                    AND p_heartbeat_sec >= 1 AND p_heartbeat_sec < 'Infinity'
+                    AND p_max_hold_sec >= 1 AND p_max_hold_sec < 'Infinity', false) THEN
+        RAISE EXCEPTION 'ccs: a sweep threshold is missing, not finite or below 1 second'
+            USING ERRCODE = 'CC002';
+    END IF;
+    DELETE FROM forgotten_agents f
+        WHERE f.tenant_id = p_tenant_id
+          AND floor(extract(epoch FROM now()))::bigint - f.forgotten_at >= 300
+          AND NOT EXISTS (
+              SELECT 1 FROM agent_states s
+              WHERE s.tenant_id = f.tenant_id AND s.agent = f.agent
+                AND (s.state = 'SHARED' OR s.transient_state IS NOT NULL
+                     OR (s.state IN ('MODIFIED', 'EXCLUSIVE')
+                         AND (s.granted_at_tick IS NULL
+                              OR s.granted_at_tick <= f.forgotten_at + 300)))
+          );
+    RETURN QUERY
+        SELECT s.artifact_id, s.agent
+        FROM agent_states s
+        LEFT JOIN heartbeats h ON h.tenant_id = s.tenant_id AND h.agent = s.agent
+        LEFT JOIN forgotten_agents f ON f.tenant_id = s.tenant_id AND f.agent = s.agent
+        WHERE s.tenant_id = p_tenant_id
+          AND CASE WHEN s.transient_state IS NOT NULL THEN
+                       CASE WHEN floor(extract(epoch FROM now()))::bigint - s.transient_tick >= p_transient_sec THEN 'timeout' END
+                   WHEN s.state IN ('MODIFIED', 'EXCLUSIVE') THEN
+                       CASE WHEN h.last_tick IS NULL OR floor(extract(epoch FROM now()))::bigint - h.last_tick >= p_heartbeat_sec
+                                THEN 'reclaim_heartbeat'
+                            WHEN s.granted_at_tick IS NULL THEN 'no_grant_time'
+                            WHEN floor(extract(epoch FROM now()))::bigint - s.granted_at_tick >= p_max_hold_sec THEN 'reclaim_max_hold' END
+                   WHEN s.state = 'SHARED' AND f.agent IS NOT NULL THEN 'forgotten'
+                   END IS NOT NULL
+        ORDER BY s.artifact_id COLLATE "C", s.agent COLLATE "C";
+END;
+$ccs$;
+
+-- Judge one pair under its artifact's anchor and move it to INVALID when it
+-- is due, the owner generation and the state in one transaction. The pair is
+-- read after the wait for the anchor, so a grant, a release or a heartbeat
+-- that landed during the wait is seen; it is judged by the clock at the start
+-- of the call, so the wait itself never makes a stamp look old. Returns the
+-- trigger it moved the pair under, 'no_grant_time' for a write grant with
+-- no grant time, which it leaves as it is, or NULL when it left the pair
+-- alone, as it does for an artifact with no anchor. Thresholds as for
+-- sweep_candidates.
+CREATE FUNCTION ccs_spike.sweep_pair(
+    p_tenant_id text,
+    p_artifact_id text,
+    p_agent text,
+    p_transient_sec double precision,
+    p_heartbeat_sec double precision,
+    p_max_hold_sec double precision
+)
+RETURNS text
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = ccs_spike, pg_temp
+AS $ccs$
+DECLARE
+    v_verdict text;
+BEGIN
+    IF NOT coalesce(p_transient_sec >= 1 AND p_transient_sec < 'Infinity'
+                    AND p_heartbeat_sec >= 1 AND p_heartbeat_sec < 'Infinity'
+                    AND p_max_hold_sec >= 1 AND p_max_hold_sec < 'Infinity', false) THEN
+        RAISE EXCEPTION 'ccs: a sweep threshold is missing, not finite or below 1 second'
+            USING ERRCODE = 'CC002';
+    END IF;
+    UPDATE anchor SET forced_writes = forced_writes + 1
+        WHERE tenant_id = p_tenant_id AND artifact_id = p_artifact_id;
+    IF NOT FOUND THEN
+        RETURN NULL;
+    END IF;
+    SELECT CASE WHEN s.transient_state IS NOT NULL THEN
+                    CASE WHEN floor(extract(epoch FROM now()))::bigint - s.transient_tick >= p_transient_sec THEN 'timeout' END
+                WHEN s.state IN ('MODIFIED', 'EXCLUSIVE') THEN
+                    CASE WHEN h.last_tick IS NULL OR floor(extract(epoch FROM now()))::bigint - h.last_tick >= p_heartbeat_sec
+                             THEN 'reclaim_heartbeat'
+                         WHEN s.granted_at_tick IS NULL THEN 'no_grant_time'
+                         WHEN floor(extract(epoch FROM now()))::bigint - s.granted_at_tick >= p_max_hold_sec THEN 'reclaim_max_hold' END
+                WHEN s.state = 'SHARED' AND f.agent IS NOT NULL THEN 'forgotten'
+                END
+        INTO v_verdict
+        FROM agent_states s
+        LEFT JOIN heartbeats h ON h.tenant_id = s.tenant_id AND h.agent = s.agent
+        LEFT JOIN forgotten_agents f ON f.tenant_id = s.tenant_id AND f.agent = s.agent
+        WHERE s.tenant_id = p_tenant_id AND s.artifact_id = p_artifact_id AND s.agent = p_agent;
+    -- What each trigger means, from the registry's own trigger sets. A verdict
+    -- that is no trigger matches no row, so it moves nothing. The transition
+    -- stamps the store's clock itself, so the tick it is sent is a bare 0.
+    PERFORM set_agent_state(p_tenant_id, p_artifact_id, p_agent, 'INVALID', t.trigger, 0,
+                            t.bumps_epoch, t.reclaims, t.captures_claim, false, true)
+        FROM (VALUES
+            ('forgotten', false, false, false),
+            ('reclaim_heartbeat', true, true, false),
+            ('reclaim_max_hold', true, true, false),
+            ('timeout', true, false, false)
+        ) AS t(trigger, bumps_epoch, reclaims, captures_claim)
+        WHERE t.trigger = v_verdict;
+    IF v_verdict = 'timeout' THEN
+        UPDATE agent_states s SET transient_state = NULL, transient_tick = NULL
+            WHERE s.tenant_id = p_tenant_id AND s.artifact_id = p_artifact_id AND s.agent = p_agent;
+    END IF;
+    RETURN v_verdict;
 END;
 $ccs$;
 
@@ -2189,6 +2587,320 @@ BEGIN
 END;
 $ccs$;
 
+-- The tenant's coordinator epoch, written at the store's clock in whole
+-- seconds when the tenant has none, so a store provisioned again starts above
+-- the numbers the one before it gave out, once this clock is past the last of
+-- them. It is not if it was set back, if it runs behind the clock that gave
+-- them out, or if the number had been advanced more often than once a second.
+-- Of two first calls one writes, and both return its number. The read comes
+-- first: an insert that meets the row would wait for an advance in flight.
+CREATE FUNCTION ccs_spike.start_epoch(
+    p_tenant_id text
+)
+RETURNS bigint
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = ccs_spike, pg_temp
+AS $ccs$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM coordinator_epochs e WHERE e.tenant_id = p_tenant_id) THEN
+        INSERT INTO coordinator_epochs (tenant_id, epoch) VALUES (p_tenant_id, floor(extract(epoch FROM clock_timestamp()))::bigint)
+            ON CONFLICT (tenant_id) DO NOTHING;
+    END IF;
+    RETURN current_epoch(p_tenant_id);
+END;
+$ccs$;
+
+-- The tenant's coordinator epoch, as last committed: a read never waits for an
+-- advance in flight. A tenant with no number is refused, since no number
+-- would be true of it.
+CREATE FUNCTION ccs_spike.current_epoch(
+    p_tenant_id text
+)
+RETURNS bigint
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = ccs_spike, pg_temp
+AS $ccs$
+DECLARE
+    v_epoch bigint;
+BEGIN
+    SELECT e.epoch INTO v_epoch FROM coordinator_epochs e WHERE e.tenant_id = p_tenant_id;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'ccs: the tenant has no coordinator epoch'
+            USING ERRCODE = 'CC010';
+    END IF;
+    RETURN v_epoch;
+END;
+$ccs$;
+
+-- Advance the tenant's coordinator epoch and record why, in one step. The new
+-- number is one above the last or the store's clock, whichever is higher. So it
+-- always rises, two advances never return one number, and the first advance of
+-- a store restored from a dump is above every number given out since that
+-- dump, on the condition start_epoch names. First it takes the tenant's epoch
+-- lock alone, to the end of the transaction. So it waits for every commit that
+-- has compared the number and is still open, and such a commit that comes after
+-- waits and then compares the new one: no commit lands after an advance it did
+-- not see. Of two advances the second waits and, once the first has committed,
+-- works from its number and reads the clock again. It takes no lock but that
+-- and the row, and changes nothing else. It commits with synchronous_commit on,
+-- whatever the session asks for. The login is session_user: in here
+-- current_user is the owner.
+CREATE FUNCTION ccs_spike.advance_epoch(
+    p_tenant_id text,
+    p_reason text
+)
+RETURNS bigint
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = ccs_spike, pg_temp
+AS $ccs$
+DECLARE
+    v_epoch bigint;
+BEGIN
+    PERFORM set_config('synchronous_commit', 'on', true);
+    PERFORM pg_advisory_xact_lock(hashtextextended('ccs_spike:epoch:' || p_tenant_id, 0));
+    UPDATE coordinator_epochs e SET epoch = greatest(e.epoch + 1, floor(extract(epoch FROM clock_timestamp()))::bigint)
+        WHERE e.tenant_id = p_tenant_id
+        RETURNING e.epoch INTO v_epoch;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'ccs: the tenant has no coordinator epoch to advance'
+            USING ERRCODE = 'CC010';
+    END IF;
+    INSERT INTO epoch_advances (tenant_id, epoch, reason, advanced_by, advanced_at)
+        VALUES (p_tenant_id, v_epoch, p_reason, session_user, floor(extract(epoch FROM clock_timestamp()))::bigint);
+    RETURN v_epoch;
+END;
+$ccs$;
+
+-- Take the artifact for writing: the checks and the grant in one call, after a
+-- forced write of its anchor, so no other write or handoff lands in between.
+-- In this order:
+--   * the giver of a live handoff is refused, by the session that gave it
+--     (handed_off: the successor and the version at transfer);
+--   * when asked to take a free artifact only, one another agent holds for
+--     writing is refused (other_holder: that agent);
+--   * every other agent's copy goes INVALID and is marked with what it was;
+--   * the caller goes EXCLUSIVE, and a handoff that was live is labelled
+--     completed when its successor writes, overtaken when anyone else does, at
+--     the caller's time, as every handoff's times are.
+-- Returns the version, and each agent ended with the state it had. A refusal
+-- changes nothing but the anchor's count. A missing artifact is a loud error.
+CREATE FUNCTION ccs_spike.acquire_write(
+    p_tenant_id text,
+    p_artifact_id text,
+    p_agent text,
+    p_identity text,
+    p_if_unheld boolean,
+    p_labelled_at double precision,
+    OUT outcome text,
+    OUT current_version bigint,
+    OUT holder text,
+    OUT successor text,
+    OUT version_at_transfer bigint,
+    OUT ended_agents text[],
+    OUT ended_states text[]
+)
+RETURNS record
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = ccs_spike, pg_temp
+AS $ccs$
+DECLARE
+    v_giver text;
+    v_agent text;
+    v_state text;
+BEGIN
+    UPDATE anchor SET forced_writes = forced_writes + 1
+        WHERE tenant_id = p_tenant_id AND artifact_id = p_artifact_id;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'ccs: no anchor row for artifact %', p_artifact_id
+            USING ERRCODE = 'CC001';
+    END IF;
+    SELECT a.version, t.giver, t.successor, t.version_at_transfer
+        INTO STRICT current_version, v_giver, successor, version_at_transfer
+        FROM artifacts a
+        LEFT JOIN transfer_records t
+          ON t.tenant_id = a.tenant_id AND t.artifact_id = a.artifact_id
+         AND t.version_at_transfer = a.version AND t.status NOT IN ('declined', 'withdrawn')
+        WHERE a.tenant_id = p_tenant_id AND a.artifact_id = p_artifact_id;
+    IF v_giver = p_identity THEN
+        outcome := 'handed_off'; RETURN;
+    END IF;
+    IF p_if_unheld THEN
+        SELECT s.agent INTO holder FROM agent_states s
+            WHERE s.tenant_id = p_tenant_id AND s.artifact_id = p_artifact_id
+              AND s.agent <> p_agent AND s.state IN ('MODIFIED', 'EXCLUSIVE');
+        IF FOUND THEN
+            outcome := 'other_holder'; RETURN;
+        END IF;
+    END IF;
+
+    ended_agents := '{}'; ended_states := '{}';
+    FOR v_agent, v_state IN
+        SELECT s.agent, s.state FROM agent_states s
+            WHERE s.tenant_id = p_tenant_id AND s.artifact_id = p_artifact_id
+              AND s.agent <> p_agent AND s.state <> 'INVALID'
+            ORDER BY s.agent COLLATE "C"
+    LOOP
+        PERFORM set_agent_transient(p_tenant_id, p_artifact_id, v_agent, CASE v_state WHEN 'SHARED' THEN 'SIA' WHEN 'EXCLUSIVE' THEN 'EIA' WHEN 'MODIFIED' THEN 'MSA' END, 0);
+        PERFORM set_agent_state(p_tenant_id, p_artifact_id, v_agent, 'INVALID', 'write', 0, false, false, false);
+        ended_agents := ended_agents || v_agent;
+        ended_states := ended_states || v_state;
+    END LOOP;
+    -- No other agent holds the artifact any more, and none can before this call
+    -- ends, so the transition does not refuse the grant.
+    SELECT g.outcome, g.holder INTO STRICT outcome, holder
+        FROM set_agent_state(p_tenant_id, p_artifact_id, p_agent, 'EXCLUSIVE', 'write', 0, false, false, false) g;
+    PERFORM clear_agent_transient(p_tenant_id, p_artifact_id, p_agent);
+    IF successor = p_identity THEN
+        PERFORM set_transfer_status(p_tenant_id, p_artifact_id, 'completed', NULL, p_labelled_at);
+    ELSIF successor IS NOT NULL THEN
+        PERFORM set_transfer_status(p_tenant_id, p_artifact_id, 'overtaken', p_identity, p_labelled_at);
+    END IF;
+END;
+$ccs$;
+
+-- Commit under a write grant: the checks, the new version and what it ends in
+-- one call, after a forced write of the artifact's anchor, so nothing else on
+-- the artifact lands in between. In this order:
+--   * the giver of a live handoff is refused, by the session that gave it
+--     (handed_off: the successor and the version at transfer);
+--   * an agent that does not hold the artifact for writing is refused
+--     (not_held: the state it has, and the last reclaim of its grant);
+--   * a claim behind the owner generation is refused (stale_read_generation);
+--   * a version other than the one the caller read is refused
+--     (version_mismatch: the version there is), the grant untouched;
+--   * the coordinator epoch the caller names is checked as commit_cas checks
+--     it, the grant untouched (epoch_required, cas_unissuable or
+--     epoch_stale: the store's number);
+--   * the next version is written, every other agent's copy goes INVALID and is
+--     marked with what it was, and the committer goes MODIFIED, its own mark
+--     cleared.
+-- Returns the version, the claim and owner generation it decided on, and each
+-- agent ended with the state it had. A refusal changes nothing but the
+-- anchor's count. Only epoch_stale and epoch_required are counted as
+-- conflicts, in the transaction that refused. A missing artifact is a loud
+-- error.
+CREATE FUNCTION ccs_spike.commit_held(
+    p_tenant_id text,
+    p_artifact_id text,
+    p_agent text,
+    p_identity text,
+    p_expected_version bigint,
+    p_content_hash text,
+    p_size_tokens bigint,
+    p_commit_token text,
+    p_epoch_token text,
+    p_epoch_required boolean,
+    OUT outcome text,
+    OUT current_version bigint,
+    OUT captured_generation bigint,
+    OUT owner_gen bigint,
+    OUT successor text,
+    OUT version_at_transfer bigint,
+    OUT held_state text,
+    OUT reclaim_trigger text,
+    OUT reclaim_tick bigint,
+    OUT ended_agents text[],
+    OUT ended_states text[],
+    OUT store_epoch bigint
+)
+RETURNS record
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = ccs_spike, pg_temp
+AS $ccs$
+DECLARE
+    v_name text;
+    v_giver text;
+    v_agent text;
+    v_state text;
+BEGIN
+    UPDATE anchor SET forced_writes = forced_writes + 1
+        WHERE tenant_id = p_tenant_id AND artifact_id = p_artifact_id;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'ccs: no anchor row for artifact %', p_artifact_id
+            USING ERRCODE = 'CC001';
+    END IF;
+    SELECT a.name, a.version, a.owner_generation, t.giver, t.successor, t.version_at_transfer,
+           s.state, s.read_generation, s.last_reclaim_trigger, s.last_reclaim_tick
+        INTO STRICT v_name, current_version, owner_gen, v_giver, successor, version_at_transfer,
+             held_state, captured_generation, reclaim_trigger, reclaim_tick
+        FROM artifacts a
+        LEFT JOIN transfer_records t
+          ON t.tenant_id = a.tenant_id AND t.artifact_id = a.artifact_id
+         AND t.version_at_transfer = a.version AND t.status NOT IN ('declined', 'withdrawn')
+        LEFT JOIN agent_states s
+          ON s.tenant_id = a.tenant_id AND s.artifact_id = a.artifact_id AND s.agent = p_agent
+        WHERE a.tenant_id = p_tenant_id AND a.artifact_id = p_artifact_id;
+    IF v_giver = p_identity THEN
+        outcome := 'handed_off'; RETURN;
+    END IF;
+    IF held_state IS NULL OR held_state NOT IN ('MODIFIED', 'EXCLUSIVE') THEN
+        outcome := 'not_held'; RETURN;
+    END IF;
+    IF captured_generation < owner_gen THEN
+        outcome := 'stale_read_generation'; RETURN;
+    END IF;
+    -- DISTINCT, so a missing expected version is refused too.
+    IF current_version IS DISTINCT FROM p_expected_version THEN
+        outcome := 'version_mismatch'; RETURN;
+    END IF;
+    IF p_epoch_token IS NOT NULL OR p_epoch_required IS NOT FALSE THEN
+        PERFORM pg_advisory_xact_lock_shared(hashtextextended('ccs_spike:epoch:' || p_tenant_id, 0));
+        SELECT e.epoch INTO store_epoch FROM coordinator_epochs e WHERE e.tenant_id = p_tenant_id;
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'ccs: the tenant has no coordinator epoch'
+                USING ERRCODE = 'CC010';
+        END IF;
+        IF p_epoch_token IS NULL THEN
+            outcome := 'epoch_required';
+        ELSIF (CASE WHEN p_epoch_token ~ '^[1-9][0-9]{0,18}$'
+                    THEN p_epoch_token::numeric > store_epoch ELSE true END) THEN
+            outcome := 'cas_unissuable';
+        ELSIF p_epoch_token::numeric < store_epoch THEN
+            outcome := 'epoch_stale';
+        END IF;
+    END IF;
+    IF outcome IN ('epoch_stale', 'epoch_required') THEN
+        INSERT INTO conflict_counters AS c (tenant_id, artifact_id, agent, reason, count)
+            VALUES (p_tenant_id, p_artifact_id, p_agent, outcome, 1)
+            ON CONFLICT (tenant_id, artifact_id, agent, reason) DO UPDATE SET count = c.count + 1;
+    END IF;
+    IF outcome IS NOT NULL THEN
+        RETURN;
+    END IF;
+
+    -- Every check has passed under the anchor this call holds, so the persist
+    -- is asked for no check of its own.
+    current_version := current_version + 1;
+    PERFORM persist_artifact(p_tenant_id, p_artifact_id, NULL, v_name, current_version,
+                         p_content_hash, p_size_tokens, p_agent, p_commit_token);
+    ended_agents := '{}'; ended_states := '{}';
+    FOR v_agent, v_state IN
+        SELECT s.agent, s.state FROM agent_states s
+            WHERE s.tenant_id = p_tenant_id AND s.artifact_id = p_artifact_id
+              AND s.agent <> p_agent AND s.state <> 'INVALID'
+            ORDER BY s.agent COLLATE "C"
+    LOOP
+        PERFORM set_agent_transient(p_tenant_id, p_artifact_id, v_agent, CASE v_state WHEN 'SHARED' THEN 'SIA' WHEN 'EXCLUSIVE' THEN 'EIA' WHEN 'MODIFIED' THEN 'MSA' END, 0);
+        PERFORM set_agent_state(p_tenant_id, p_artifact_id, v_agent, 'INVALID', 'commit', 0, false, false, false);
+        ended_agents := ended_agents || v_agent;
+        ended_states := ended_states || v_state;
+    END LOOP;
+    SELECT g.outcome INTO STRICT outcome
+        FROM set_agent_state(p_tenant_id, p_artifact_id, p_agent, 'MODIFIED', 'commit', 0, false, false, false) g;
+    PERFORM clear_agent_transient(p_tenant_id, p_artifact_id, p_agent);
+END;
+$ccs$;
+
 -- The version of this script, so a binding can refuse a store it was not
 -- written for.
 CREATE FUNCTION ccs_spike.schema_version()
@@ -2197,16 +2909,17 @@ LANGUAGE sql
 IMMUTABLE
 SECURITY DEFINER
 SET search_path = ccs_spike, pg_temp
-AS $ccs$ SELECT 2 $ccs$;
+AS $ccs$ SELECT 5 $ccs$;
 
 -- Revoke and grant in the same transaction as the CREATE, so PUBLIC never
 -- has an EXECUTE window.
-REVOKE ALL ON FUNCTION ccs_spike.decide_commit_cas(text, text, text, bigint, text, text, bigint) FROM PUBLIC;
-REVOKE ALL ON FUNCTION ccs_spike.commit_cas(text, text, text, bigint, text, text, bigint) FROM PUBLIC;
-REVOKE ALL ON FUNCTION ccs_spike.commit_cas_if_basis(text, text, text, bigint, text, text, bigint, text[], bigint[]) FROM PUBLIC;
-REVOKE ALL ON FUNCTION ccs_spike.commit_all(text, text, text[], bigint[], text[], bigint[], text[]) FROM PUBLIC;
+REVOKE ALL ON FUNCTION ccs_spike.decide_commit_cas(text, text, text, bigint, text, text, bigint, text, boolean) FROM PUBLIC;
+REVOKE ALL ON FUNCTION ccs_spike.commit_cas(text, text, text, bigint, text, text, bigint, text, boolean) FROM PUBLIC;
+REVOKE ALL ON FUNCTION ccs_spike.commit_cas_if_basis(text, text, text, bigint, text, text, bigint, text[], bigint[], text, boolean) FROM PUBLIC;
+REVOKE ALL ON FUNCTION ccs_spike.commit_all(text, text, text[], bigint[], text[], bigint[], text[], boolean[], text, boolean) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.set_agent_state(text, text, text, text, text, bigint, boolean, boolean, boolean, boolean, boolean) FROM PUBLIC;
-REVOKE ALL ON FUNCTION ccs_spike.set_artifact_and_content(text, text, text, text, bigint, text, bigint, text, text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION ccs_spike.persist_artifact(text, text, text, text, bigint, text, bigint, text, text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION ccs_spike.cancel_commit(text, text, text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.capture_version_vector(text, text, text[], text, bigint) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.session_cut(text, text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.session_owner(text, text) FROM PUBLIC;
@@ -2228,11 +2941,14 @@ REVOKE ALL ON FUNCTION ccs_spike.clear_agent_transient(text, text, text) FROM PU
 REVOKE ALL ON FUNCTION ccs_spike.register_artifact(text, text, text, bigint, text, bigint) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.remove_artifact(text, text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.resolve_or_register(text, text, text, text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION ccs_spike.record_first_content(text, text, text, text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.bind_caller_principal(text, text, text, text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.get_caller_principal(text, text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.record_heartbeat(text, text, bigint) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.record_last_reclamation(text, text, text, text, bigint) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.forget_agent(text, text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION ccs_spike.sweep_candidates(text, double precision, double precision, double precision) FROM PUBLIC;
+REVOKE ALL ON FUNCTION ccs_spike.sweep_pair(text, text, text, double precision, double precision, double precision) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.record_preemption_notice(text, text, text, text, double precision) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.pop_preemption_notice(text, text, text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.pop_pending_notices(text, text, bigint) FROM PUBLIC;
@@ -2245,6 +2961,11 @@ REVOKE ALL ON FUNCTION ccs_spike.effect_read(text, text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.effect_basis_view(text, text[], text[]) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.effect_begin_apply(text, text, text, text, text, text, text, double precision, text[], text[], jsonb) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.effect_settle_apply(text, text, text, double precision, text, text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION ccs_spike.start_epoch(text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION ccs_spike.current_epoch(text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION ccs_spike.advance_epoch(text, text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION ccs_spike.acquire_write(text, text, text, text, boolean, double precision) FROM PUBLIC;
+REVOKE ALL ON FUNCTION ccs_spike.commit_held(text, text, text, text, bigint, text, bigint, text, text, boolean) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.schema_version() FROM PUBLIC;
 
 -- The store-incarnation sentinel: one id, minted by the server, on an
@@ -2258,11 +2979,12 @@ INSERT INTO ccs_spike.agent_states (tenant_id, artifact_id, agent, state, read_g
     FROM ccs_spike.artifacts
     WHERE tenant_id = '__ccs_store__' AND artifact_id = '__ccs_store_incarnation__';
 
-GRANT EXECUTE ON FUNCTION ccs_spike.commit_cas(text, text, text, bigint, text, text, bigint) TO CURRENT_USER;
-GRANT EXECUTE ON FUNCTION ccs_spike.commit_cas_if_basis(text, text, text, bigint, text, text, bigint, text[], bigint[]) TO CURRENT_USER;
-GRANT EXECUTE ON FUNCTION ccs_spike.commit_all(text, text, text[], bigint[], text[], bigint[], text[]) TO CURRENT_USER;
+GRANT EXECUTE ON FUNCTION ccs_spike.commit_cas(text, text, text, bigint, text, text, bigint, text, boolean) TO CURRENT_USER;
+GRANT EXECUTE ON FUNCTION ccs_spike.commit_cas_if_basis(text, text, text, bigint, text, text, bigint, text[], bigint[], text, boolean) TO CURRENT_USER;
+GRANT EXECUTE ON FUNCTION ccs_spike.commit_all(text, text, text[], bigint[], text[], bigint[], text[], boolean[], text, boolean) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.set_agent_state(text, text, text, text, text, bigint, boolean, boolean, boolean, boolean, boolean) TO CURRENT_USER;
-GRANT EXECUTE ON FUNCTION ccs_spike.set_artifact_and_content(text, text, text, text, bigint, text, bigint, text, text) TO CURRENT_USER;
+GRANT EXECUTE ON FUNCTION ccs_spike.persist_artifact(text, text, text, text, bigint, text, bigint, text, text) TO CURRENT_USER;
+GRANT EXECUTE ON FUNCTION ccs_spike.cancel_commit(text, text, text) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.capture_version_vector(text, text, text[], text, bigint) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.session_cut(text, text) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.session_owner(text, text) TO CURRENT_USER;
@@ -2284,11 +3006,14 @@ GRANT EXECUTE ON FUNCTION ccs_spike.clear_agent_transient(text, text, text) TO C
 GRANT EXECUTE ON FUNCTION ccs_spike.register_artifact(text, text, text, bigint, text, bigint) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.remove_artifact(text, text) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.resolve_or_register(text, text, text, text) TO CURRENT_USER;
+GRANT EXECUTE ON FUNCTION ccs_spike.record_first_content(text, text, text, text) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.bind_caller_principal(text, text, text, text) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.get_caller_principal(text, text) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.record_heartbeat(text, text, bigint) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.record_last_reclamation(text, text, text, text, bigint) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.forget_agent(text, text) TO CURRENT_USER;
+GRANT EXECUTE ON FUNCTION ccs_spike.sweep_candidates(text, double precision, double precision, double precision) TO CURRENT_USER;
+GRANT EXECUTE ON FUNCTION ccs_spike.sweep_pair(text, text, text, double precision, double precision, double precision) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.record_preemption_notice(text, text, text, text, double precision) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.pop_preemption_notice(text, text, text) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.pop_pending_notices(text, text, bigint) TO CURRENT_USER;
@@ -2301,6 +3026,11 @@ GRANT EXECUTE ON FUNCTION ccs_spike.effect_read(text, text) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.effect_basis_view(text, text[], text[]) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.effect_begin_apply(text, text, text, text, text, text, text, double precision, text[], text[], jsonb) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.effect_settle_apply(text, text, text, double precision, text, text) TO CURRENT_USER;
+GRANT EXECUTE ON FUNCTION ccs_spike.start_epoch(text) TO CURRENT_USER;
+GRANT EXECUTE ON FUNCTION ccs_spike.current_epoch(text) TO CURRENT_USER;
+GRANT EXECUTE ON FUNCTION ccs_spike.advance_epoch(text, text) TO CURRENT_USER;
+GRANT EXECUTE ON FUNCTION ccs_spike.acquire_write(text, text, text, text, boolean, double precision) TO CURRENT_USER;
+GRANT EXECUTE ON FUNCTION ccs_spike.commit_held(text, text, text, text, bigint, text, bigint, text, text, boolean) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.schema_version() TO CURRENT_USER;
 GRANT SELECT ON ccs_spike.artifacts, ccs_spike.agent_states, ccs_spike.commit_tokens, ccs_spike.workspace_checkpoints, ccs_spike.workspace_checkpoint_members, ccs_spike.transfer_records, ccs_spike.heartbeats, ccs_spike.pending_notices, ccs_spike.foreign_write_counters, ccs_spike.foreign_write_observations, ccs_spike.foreign_write_uncoverable, ccs_spike.conflict_counters TO CURRENT_USER;
 GRANT USAGE ON SCHEMA ccs_spike TO CURRENT_USER;

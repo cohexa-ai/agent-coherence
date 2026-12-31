@@ -39,9 +39,27 @@ two-connection race against a shared durable store, but not a cross-process
 one, since both handles share the process and the OS page cache. The kit's
 ``SqliteFactory`` opens those handles without the store's single-writer lock,
 which would otherwise refuse the second, so what they prove is what the
-store's own transactions arbitrate. A multi-process arm is left to the first
-networked backend; the coordinator's cross-process path is exercised over HTTP
-by the end-to-end suites, which test the server, not the registry.
+store's own transactions arbitrate. The coordinator's cross-process path is
+exercised over HTTP by the end-to-end suites, which test the server, not the
+registry.
+
+**Two scenarios need a second process.**
+:func:`~ccs.testing.backend_conformance.kit.assert_liveness_is_backend_sourced`
+is for a backend whose store keeps the time
+(:attr:`ccs.coordinator.backend_contract.LivenessSource.BACKEND_SOURCED`). It
+opens the store from a process whose clock is an hour out, so the backend also
+passes a :class:`~ccs.testing.backend_conformance.kit.StoreClockArm`.
+:func:`~ccs.testing.backend_conformance.kit.assert_epoch_stale_rejected_inside_step`
+is for a registry that declares ``compares_coordinator_epoch = True``. It
+commits in one process while another advances the store's number, so the
+backend also passes what opens the store there. Two more scenarios for such a
+registry run in one process: a commit that names no number where one is
+required, and one that names a number the store never gave out.
+
+**One scenario asks the store.**
+:func:`~ccs.testing.backend_conformance.kit.assert_arbitration_path_has_zero_retries`
+is for a backend whose store can count the commits it was asked to decide. The
+backend passes what reads that number.
 
 Reasons are matched as ``reason == CONSTANT`` against the wire-stable constants
 in :mod:`ccs.core.exceptions` and the ``ConflictDetail`` literal set, never as

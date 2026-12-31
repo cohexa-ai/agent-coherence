@@ -157,10 +157,21 @@ check takes several minutes per bin, so run it when you change
 One more check, **Real Postgres**, runs on every pull request but is not
 required. It starts a Postgres server pinned by image digest and runs the
 `real_substrate` tests in `tests/adapters/test_coherent_row.py`,
+`tests/conformance/test_cross_process_coordinator.py`,
+`tests/conformance/test_pg_epoch.py`,
+`tests/conformance/test_pg_epoch_compare.py`,
+`tests/conformance/test_pg_fan_in.py`,
+`tests/conformance/test_pg_generation_bump_race.py`,
+`tests/conformance/test_pg_lost_commit.py`,
+`tests/conformance/test_pg_three_leg_negative_controls.py`,
+`tests/conformance/test_pg_tier1.py`,
 `tests/conformance/test_tier_honesty.py`,
-`tests/coordinator/test_postgres_provisioning.py` and
-`tests/coordinator/test_postgres_registry.py` with only `CCS_TEST_PG_DSN`
-set. Those tests skip themselves without their variables, so a guard,
+`tests/coordinator/test_postgres_liveness.py`,
+`tests/coordinator/test_postgres_provisioning.py`,
+`tests/coordinator/test_postgres_registry.py`,
+`tests/coordinator/test_registry_parity.py`,
+`tests/test_registry_selection.py` and
+`tests/two_host/test_one_machine.py` with only `CCS_TEST_PG_DSN` set. Those tests skip themselves without their variables, so a guard,
 `tools/real_postgres_guard.py`, then reads the run's JUnit report: each test it
 lists as must-pass has to have passed, and each test it allows to skip has to
 have skipped for the reason it names. A red run does not block a merge by
@@ -169,18 +180,35 @@ merging themselves.
 
 To run it locally, use a Postgres you can throw away and a separate virtual
 environment for psycopg, so the main `.venv` keeps matching what the default
-CI jobs install. The provisioning tests create and drop NOLOGIN roles named
-`ccs_prov_it_*`, which belong to the whole server, and the registry tests
-create and drop a `ccs_reg_it` schema, so do not point them at a shared one:
+CI jobs install. The tests create and drop schemas and roles under fixed
+`ccs_*` names, and roles belong to the whole server, so do not point them at a
+shared one. The dump tests run `pg_dump`, `pg_restore` and `psql` from `PATH`
+and fail unless each is version 17, the server's own:
 
 ```bash
 docker run -d --name ccs-pg-local -p 127.0.0.1:55432:5432 -e POSTGRES_HOST_AUTH_METHOD=trust postgres:17.12-trixie
 until docker exec ccs-pg-local pg_isready -h 127.0.0.1 -U postgres; do sleep 1; done
 python3 -m venv /tmp/ccs-pg-venv && /tmp/ccs-pg-venv/bin/pip install -e ".[dev,coherent-row]"
-CCS_TEST_PG_DSN=postgresql://postgres@127.0.0.1:55432/postgres /tmp/ccs-pg-venv/bin/pytest -m real_substrate -n 0 --junitxml=/tmp/real-postgres.xml tests/adapters/test_coherent_row.py tests/conformance/test_tier_honesty.py tests/coordinator/test_postgres_provisioning.py tests/coordinator/test_postgres_registry.py
+CCS_TEST_PG_DSN=postgresql://postgres@127.0.0.1:55432/postgres /tmp/ccs-pg-venv/bin/pytest -m real_substrate -n 0 --junitxml=/tmp/real-postgres.xml tests/adapters/test_coherent_row.py tests/conformance/test_cross_process_coordinator.py tests/conformance/test_pg_epoch.py tests/conformance/test_pg_epoch_compare.py tests/conformance/test_pg_fan_in.py tests/conformance/test_pg_generation_bump_race.py tests/conformance/test_pg_lost_commit.py tests/conformance/test_pg_three_leg_negative_controls.py tests/conformance/test_pg_tier1.py tests/conformance/test_tier_honesty.py tests/coordinator/test_postgres_liveness.py tests/coordinator/test_postgres_provisioning.py tests/coordinator/test_postgres_registry.py tests/coordinator/test_registry_parity.py tests/test_registry_selection.py tests/two_host/test_one_machine.py
 python3 tools/real_postgres_guard.py --junit-xml /tmp/real-postgres.xml
 docker rm -f ccs-pg-local
 ```
+
+`make conformance-pg` runs only the races between separate processes, the commits
+whose answer is lost and the coordinator epoch's tests, in about two minutes. It
+needs the same server still running, that environment activated and
+`CCS_TEST_PG_DSN` exported.
+
+`make pg-commit-budget` measures how often one file can be committed on that
+server, in about five minutes, and needs `pgbench` on `PATH` too. It prints the
+figures with the server's settings and never judges them. It fails when the
+store's own count of the commits differs from pgbench's, or when it could not
+tell. CI does not run it.
+
+A plain `pytest -q` leaves all of these tests out. What only a server can show
+about the Postgres registry is counted there as skipped, and `pytest -q -rs`
+prints each such claim with the tests that prove it
+(`tests/conformance/test_pg_tier_declaration.py`).
 
 To add a file to the job, name it in the job's pytest step and in the two
 lists that pin those files (`REAL_PG_FILES` in

@@ -172,7 +172,8 @@ def test_the_settle_help_says_rejected_only_when_the_effect_cannot_still_happen(
 ) -> None:
     """The reconciler's operator reads ``--help``, not the guide: a key a
     lookup found nothing for may still be fired by a worker that is running,
-    or by a call already sent, so the help names both."""
+    or by a call already sent, and the lookup may miss a write or show one
+    that is only queued, so the help names each."""
     with pytest.raises(SystemExit) as stopped:
         coherence_effect.settle_main(["--help"])
 
@@ -182,6 +183,8 @@ def test_the_settle_help_says_rejected_only_when_the_effect_cannot_still_happen(
     assert "When you cannot tell, do not settle it." in shown
     assert "no worker that may fire it is still running" in shown
     assert "no call already sent can still land" in shown
+    assert "a lookup that found nothing shows every write the outside system has applied" in shown
+    assert "Do not settle one the outside system has only accepted or queued" in shown
 
 
 def test_the_printed_identity_starts_a_coordinator_and_the_raw_session_refuses_it(

@@ -47,13 +47,11 @@ from ccs.core.basis import EffectBasisMember
 from ccs.core.effect_wire import BeginOutcome
 from ccs.core.exceptions import (
     HOLD_INPUT_VANISHED,
-    BackendBindRefused,
     CasVersionConflict,
     CoherenceDirRefused,
     CoherenceError,
     EffectInputInvalid,
     HandoffPathsInvalid,
-    PolicyFileRefused,
     RefuseModeUnsupported,
     WorkspacePathRefused,
 )
@@ -108,24 +106,24 @@ merge content.
 
 1. swg_write is DENIED (reason=stale_view, recover=reacquire) if the file
 changed since you read it, by a peer's commit or an out-of-band edit. Recover
-with swg_reacquire, then write FROM the fresh bytes it returns. Right
+with swg_reacquire, then write FROM the bytes it returns. Right
 before you swg_write an existing file, swg_read (or swg_reacquire) it and build
 from that: a change since an older read may be erased unwarned.
 2. swg_write_cas answers a stale compare-and-set as a TYPED CONFLICT, never an
 auto-merge: read, merge, retry.
 3. Right before ANY irreversible external action you decided from a swg_read,
 call swg_gate with the version and owner_generation that read returned. On a
-deny do not take the action: swg_reacquire, re-read, re-decide. Its verdict
+deny do not take the action: re-read every input, then re-decide. Its verdict
 holds only as of that call.
 
 EFFECT RECORD: before an irreversible action that must not happen twice,
 swg_effect_begin records it under a key naming it. Fire it only when a begin
-succeeds with state=unknown and durable=true and you have not fired it yet;
-then settle it with swg_effect_settle. On durable=false, look for the effect at
-its target before you settle. Every caller of this server shares one owner for
-its effect keys. The owner is this server's session. Settle rejected only when
-the action did not happen and cannot still happen: a timeout or a missing answer
-is not proof, and another caller of this server, or a call already sent, may
+succeeds with state=unknown and durable=true and you have not fired it yet or
+since settled it; then settle it with swg_effect_settle. On durable=false, look
+for the effect at its target before you settle. Every caller of this server
+shares one owner for its effect keys: this server's session. Settle rejected
+only when the action did not happen and cannot still happen: a timeout or
+missing answer is not proof, and another caller of this server, or a call already sent, may
 still make it happen. When another caller of this server may hold the key, or
 you cannot tell, report the key instead of settling it. Never begin under a new
 key to get past a refusal unless its next_step says so.
@@ -185,29 +183,33 @@ _READ_DESC = (
     "for this read; swg_gate and swg_effect_begin refuse it and say how to recover). "
     "The result also carries registration, "
     "the record the version was read from, when the coordinator reports one; pass "
-    "it in a swg_effect_begin basis. When the path has a handoff record "
-    "the result also carries handoff: the record as it concerns this session "
-    "(role giver, successor or bystander, the two session_agent_ids, "
-    "version_at_transfer, hold_shape, status, live); handoff_unknown=true "
-    "instead means the read was denied and the record could not be fetched. "
-    "The record is best-effort, so a result with "
-    "neither does not prove there is no record; swg_status lists every "
-    "record. A "
+    "it in a swg_effect_begin basis. A "
     "sticky-INVALID view returns fresh bytes but stays INVALID — use "
     "swg_reacquire to recover before writing. If the bytes on disk are not the "
     "current version's content, the read is DENIED (reason=stale_view, no "
     "version) or has owner_generation=null. A denial while a peer's commit reaches "
     "disk clears on its own: wait about a second and swg_read again, for up to about a minute, with no "
     "swg_reacquire, whatever recover and detail say. If it "
-    "stays denied past that, the bytes on disk were never recorded (an "
-    "out-of-band edit, a commit whose disk write failed, or a write whose commit "
-    "did not reach the coordinator); reading again does not clear it: swg_reacquire, "
+    "stays denied past that, call swg_status. While it shows the file, in any "
+    "spelling that opens it or under the path a link leads to, held_by another_agent, or held "
+    "is null, do not write the file, which would take it from an edit that may "
+    "be open: wait about a minute and swg_read again, and report it after 30 "
+    "minutes. Otherwise the bytes on disk were never recorded (an out-of-band "
+    "edit, a commit whose disk write failed, or a write whose commit did not "
+    "reach the coordinator); reading again does not clear it: swg_reacquire, "
     "swg_write what it returns (or your merge of it), then swg_read. On "
     "this package's coordinator a swg_write made sooner, while a peer's commit is "
     "still reaching disk, is refused with commit_landing and writes nothing; "
     "without that guard, as on the Claude Code plugin's coordinator (swg_status "
     "reports guards_commit_landing), it can be overwritten by that commit when it "
-    "lands." + _SCOPE_CLAUSE
+    "lands. When the path has a handoff record "
+    "the result also carries handoff: the record as it concerns this session "
+    "(role giver, successor or bystander, the two session_agent_ids, "
+    "version_at_transfer, hold_shape, status, live); handoff_unknown=true "
+    "instead means the read was denied and the record could not be fetched. "
+    "The record is best-effort, so a result with "
+    "neither does not prove there is no record; swg_status lists every "
+    "record." + _SCOPE_CLAUSE
 )
 _GATE_DESC = (
     "Verify a file is STILL unchanged and still under the same grant. Pass BOTH "
@@ -219,9 +221,9 @@ _GATE_DESC = (
     "owner_generation=null, or you no longer have its values, swg_reacquire, then "
     "swg_read every file you decided from (a reacquire of one ends the grant on the "
     "others), re-decide from those bytes, and gate each file with both comparands "
-    "its read returned. If owner_generation is still null, the coordinator cannot "
-    "confirm the grant: do not take the action; report it. "
-    "Call this "
+    "its read returned. If owner_generation is still null after at most two more tries "
+    "from the swg_reacquire, the coordinator cannot confirm the grant: do not take the "
+    "action; report it. Call this "
     "immediately BEFORE any irreversible external action you decided from that "
     "read (sending a webhook, opening a PR, running a deploy, posting a "
     "message). Returns decision=proceed, or DENIES with reason=stale_view if the "
@@ -231,7 +233,18 @@ _GATE_DESC = (
     "OR either comparand is unconfirmed. hold_cause=content_claim_absent means the "
     "coordinator records no content for the file: only a commit records it now, so "
     "follow the deny's next_step. On a deny: do NOT "
-    "take the action — swg_reacquire, re-read, re-decide." + _SCOPE_CLAUSE
+    "take the action — follow its next_step. A swg_reacquire or "
+    "swg_write_cas by any caller of this server makes swg_gate refuse every other file "
+    "until it is read again. On any refusal of this tool: if you began an effect key for "
+    "this action, its begin answered durable=true and you have not fired it, then, unless another "
+    "caller of this server may hold it, settle it rejected when you stop, decide not to act, or "
+    "would now send another payload. Never fire under it once settled: to act after all, begin its "
+    "next retry key once that settle answers state=rejected. For any other stale_view that next_step "
+    "is: swg_read every file you decided from, swg_reacquire once and read them all again only if a "
+    "read returned owner_generation=null, re-decide, and gate each file again. A swg_reacquire does "
+    "not clear the null of a file at version 0, which is not managed, nor of any file on a "
+    "coordinator from before 0.17.0 or the Claude Code plugin's, which do not report what this tool "
+    "needs." + _SCOPE_CLAUSE
 )
 _WRITE_DESC = (
     "Write a workspace text file (acquire -> write -> commit). In either mode the "
@@ -262,7 +275,9 @@ _WRITE_DESC = (
     "returned); "
     "commit_preempted, a mid-write preempt (disk may hold un-versioned bytes; "
     "reacquire_and_reconcile); commit_unconfirmed, the bytes are on disk but may be "
-    "unrecorded (recover=write_again); link_out_of_managed (refuse mode only), the "
+    "unrecorded (recover=write_again); epoch_stale, epoch_required or cas_unissuable, "
+    "the bytes are on disk but the coordinator refused to record them; "
+    "link_out_of_managed (refuse mode only), the "
     "path goes through a link to a file outside the managed files; handed_off, this "
     "session handed the path off; coordinator_failed, the coordinator failed while "
     "answering (recover=reacquire when an earlier attempt of this session still "
@@ -278,7 +293,9 @@ _REACQUIRE_DESC = (
     "lineage, NOT that your content was derived from what you read. It is also the "
     "step a swg_write refusal names with recover=reacquire or wait_then_reacquire. "
     "The re-mint drops every hold this session has: the write grant on every path, "
-    "not only this one, so other agents can then write those paths. To give back "
+    "not only this one, so other agents can then write those paths. It also makes "
+    "swg_gate refuse every other file read before it, by any caller of this server, "
+    "until that file is read again. To give back "
     "one path and keep the others, use swg_release." + _SCOPE_CLAUSE
 )
 _RELEASE_DESC = (
@@ -328,9 +345,12 @@ _STATUS_DESC = (
     "principal_claim (this session's caller-principal state: bound; unsupported "
     "= the coordinator issues none; unconfirmed = the last claim's answer was "
     "lost and the next call claims again by itself; refused = the session is "
-    "bound under another nonce, so every later swg_read/swg_write/swg_gate "
-    "answers the typed caller_principal_* deny with recover=restart_session "
-    "while the coordinator stays on; not_attempted = nothing claimed yet), "
+    "bound under another nonce, so every later call that writes, gives "
+    "back a hold, begins or settles is refused, with the typed "
+    "caller_principal_* deny and recover=restart_session while the coordinator "
+    "stays on (a refuse-mode swg_write can answer internal_error instead), and "
+    "swg_read, swg_gate and swg_reacquire get that deny too when this session "
+    "holds a principal; not_attempted = nothing claimed yet), "
     "caller_principal_absent_total and caller_principal_refused_total (the "
     "coordinator's counters; null, never 0, when it is unreachable or does not "
     "report them), registry_schema_version (the schema version of the "
@@ -365,7 +385,8 @@ _WRITE_CAS_DESC = (
     "only a COOPERATING agent (one session that stops); it is NOT livelock-proof against a "
     "fresh session or one that goes on. A call that reaches the coordinator drops "
     "every hold this session has: it starts a new attempt, which gives back the write grant swg_write took "
-    "on every path, as swg_reacquire does." + _SCOPE_CLAUSE
+    "on every path, as swg_reacquire does, and swg_gate then refuses every other file read "
+    "before it until that file is read again." + _SCOPE_CLAUSE
 )
 
 # Appended to each of the four handoff tools' descriptions: what a transfer
@@ -435,13 +456,14 @@ _WITHDRAW_DESC = (
 )
 
 _EFFECT_BEGIN_DESC = (
-    "Record an irreversible external effect (a webhook, a deploy) under a key, BEFORE you fire it, "
+    "Record an irreversible external effect under a key, BEFORE you fire it, "
     "so that it fires at most once under that key. The key names this one effect "
     "(billing/invoice-0042/charge), with the date or release it is for if it recurs, never you or "
     "the attempt. Every retry starts from this key: pass it on with the step, or ask for it. Every "
     "caller of this server shares one owner for its effect keys. Answers {key, state, durable}: "
     "state=unknown means the key is now recorded. When durable=true, fire the effect once, unless "
-    "you already fired it (a begin sent after a lost settle), then record its outcome with "
+    "you already fired it (a begin sent after a lost settle) or settled this key after "
+    "durable=true, then settle it with "
     "swg_effect_settle. But report the keys and do not fire a retry key (/2, /3) unless you know "
     "the key before it was settled rejected, nor an effect you fired before or began with "
     "durable=false (for this date or release if it recurs), unless you know it did not and cannot "
@@ -465,14 +487,15 @@ _EFFECT_BEGIN_DESC = (
     "then /3 in its place, and a firing you found did not happen and cannot still happen no longer "
     "counts as fired; "
     "effect_payload_mismatch, the key holds another payload's effect, whose state the answer "
-    "carries (recover=check_key); effect_basis_stale, an input moved or has no "
-    "owner_generation, as stale_members lists (recover=reread_and_decide); "
+    "carries (recover=check_key); effect_basis_stale, an input moved, has no "
+    "owner_generation or lacks the registration its read returned, as stale_members lists "
+    "(recover=reread_and_decide); "
     "effect_input_invalid, an input is outside its bounds: fix it, but when input=key and that key "
     "is a retry key or one you were given, do not change it, whatever the next_step says: report "
     "it (recover=fix_input). Pass payload, the exact text you will send, which is hashed here as "
     "UTF-8 and never stored or logged, and basis, each input your decision read as swg_read "
     "returned it: path, version, owner_generation, and registration when that read returned "
-    "it. A basis takes 1 to 64 inputs, each file once, with the version swg_read returned; a link "
+    "it. A basis takes 1 to 64 inputs, each file once; a link "
     "inside the workspace names the file it links to. With no input of your own, swg_read the "
     "managed file the step depends on and pass that; if there is none, report it and ask which "
     "managed file to pass, since an empty basis is refused. An input read at version 0 is not "
@@ -493,11 +516,15 @@ _EFFECT_SETTLE_DESC = (
     "server shares one owner for its effect keys, since every caller of one server process is "
     "one agent to the coordinator: when another caller of this server may hold the key, or you "
     "cannot tell, do not settle it; report the key, and do not fire the effect under it or any "
-    "other. Only the session that began the key settles it, and only while the coordinator "
+    "other. Only the session that began the key settles it, so settle before this server stops: a "
+    "restarted one is another session and cannot. Even that session settles only while the coordinator "
     "names no reconciler: a coordinator that names one refuses every session's settle with "
-    "effect_reconciler_only (recover=stop_and_report), and its reconciler settles. Answers "
-    "{key, state}. If a settle times out or gets no answer, send it again unchanged, once; if "
-    "that gets none too, report the key. Only commit_unconfirmed may have recorded the outcome; "
+    "effect_reconciler_only (recover=stop_and_report), and its reconciler settles. Never fire under "
+    "a key you settled after durable=true: to act after all, begin its next retry key once a "
+    "settle of it answered state=rejected (after durable=false, the first key, once the store is "
+    "fixed). Answers {key, state}. If a settle times out or gets no answer, send it again "
+    "unchanged, once; if "
+    "none again, do not fire: report the key. Only commit_unconfirmed may have recorded the outcome; "
     "follow a refusal's next_step or, with none, its recover verb: "
     "effect_not_found, no record under the key; if it is the key your begin "
     "admitted, the record was lost and the effect may have fired, so do not fire it again or "
@@ -508,7 +535,10 @@ _EFFECT_SETTLE_DESC = (
     "effect_input_invalid (recover=fix_input); effect_record_unsupported "
     "(recover=stop_and_report); commit_unconfirmed, the answer was lost, so do not fire: "
     "follow its next_step over the begin's own, since a begin of the key that is then admitted "
-    "means its record was lost (recover=begin_again)." + _SCOPE_CLAUSE
+    "means its record was lost (recover=begin_again). A lookup that finds nothing is no proof unless "
+    "it shows every write the target has applied, which a search or a list that can lag behind does "
+    "not, and an effect the target has only accepted or queued may still happen or fail: do not "
+    "settle the key until you can tell, and report it if you cannot." + _SCOPE_CLAUSE
 )
 
 _REACQUIRE_NOTE = "write FROM these exact bytes — the server enforces version lineage, not content derivation"
@@ -697,6 +727,10 @@ def _do_gate(
         # An explicit null (the schema refuses an omitted argument), so there is
         # nothing to verify. A stale_view deny here would name no end: on a
         # coordinator that reports no generations a reacquire never clears it.
+        # Two of those this server attaches to give null for every file: the
+        # Claude Code plugin's, which reports no generations, and a Python one
+        # from before 0.17.0, which does not say whether it records the file's
+        # content, so the volume does not count its number as confirmed.
         # The detail names the read the agent decided from because this check
         # cannot see which read a pair came from: a newer read's pair proceeds.
         return _client_error_result(
@@ -710,10 +744,14 @@ def _do_gate(
             "grant on the others), re-decide from those bytes, and gate each file with "
             "both comparands its read returned. If owner_generation is still null, the "
             "coordinator cannot confirm the grant: do not take the action; report it, and "
-            "name both possible causes: the file was changed outside the coordinator, which "
-            "one swg_write of its content, once checked, clears; or the coordinator does not "
-            "report what the gate needs, as one from before 0.17.0 until it is restarted on "
-            "the installed version, or the Claude Code plugin's own.",
+            "name the possible causes, which no swg_reacquire clears: the file is at version "
+            "0, so it is not managed; it is not managed and was changed outside the "
+            "coordinator, which one swg_write of its content, once checked, clears; or the "
+            "coordinator does not report what the gate needs, as one from before 0.17.0 until "
+            "it is restarted on the installed version, or the Claude Code plugin's own. Above "
+            "version 0, another agent may instead have written the file again after your "
+            "swg_reacquire: before you report it, repeat from the swg_reacquire, at most "
+            "twice more.",
         )
     try:
         check_fence(
@@ -734,10 +772,11 @@ def _do_gate(
             return _client_error_result("file_not_found", "check_path", str(exc))
         # Every other HOLD is a StaleView, so it maps through the SAME deny path
         # (and the same reason vocabulary) as every other refusal on this
-        # surface — the agent already knows how to read it. Never a soft
-        # "false", and retry-then-escalate is the correct advice for all of
-        # them but the one no retry clears, which gets its own next step (see
-        # the hold_cause table in the guide).
+        # surface, with one of the gate's own two next steps: one for a file
+        # with no recorded content, which only a commit clears, and one for
+        # every other cause, where a read clears the hold, is refused, or
+        # returns a null generation. Never a soft "false" (see the hold_cause table in the
+        # guide).
         result = gate_deny_result(exc)
         if cause is not None and isinstance(result.structuredContent, dict):
             # WHY it held, typed: the agent branches on a value, not on prose.
@@ -862,8 +901,7 @@ def _do_write_cas(
         if count > MAX_CAS_CONFLICTS:
             conflicts.pop(streak, None)
             return cas_exhausted_result(
-                f"{key}: {count} consecutive CAS conflicts in this session — stop "
-                "(the cooperating-agent livelock bound; coordinator-side fencing is v1.1)"
+                f"{key}: {count} consecutive CAS conflicts in this session — stop"
             )
         conflicts[streak] = count
         return deny_result(exc)
@@ -1021,6 +1059,10 @@ class EffectSettleCall:
     evidence: str
 
 
+#: How much of a refused basis path its refusal repeats.
+_SHOWN_PATH_CHARS = 200
+
+
 def _text_digest(input_name: str, text: str) -> str:
     """The SHA-256 hex digest of ``text``'s UTF-8 bytes. The text itself goes
     no further: it is never stored, sent or logged. A string with no UTF-8
@@ -1035,19 +1077,32 @@ def _text_digest(input_name: str, text: str) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _basis_path(config: SessionConfig, index: int, path: str) -> tuple[str, str]:
+    """A basis path as every tool checks one, then followed through any link to
+    the file a swg_read of it reads. Its refusal names the path, since a basis
+    can hold several: escaped, as it may be refused for what it contains, and a
+    long one by its place and its start."""
+    try:
+        passed = validate_uri(path, root=config.root)
+        return passed, resolve_link_key(passed, root=config.root)
+    except UriValidationError as exc:
+        shown = f"basis path {path!r}"
+        if len(path) > _SHOWN_PATH_CHARS:
+            shown = f"{_basis_member(index)}, whose path starts with {path[:_SHOWN_PATH_CHARS]!r}"
+        raise UriValidationError(f"{shown}: {exc}") from None
+
+
 def _basis_members(
     config: SessionConfig, basis: list[EffectBasisInput]
 ) -> tuple[tuple[EffectBasisMember, ...], dict[str, str]]:
     """``basis`` as the members the volume sends, and the path each member was
-    passed as. Each path is checked as every tool checks one, then followed
-    through any link to the file a swg_read of it reads, so the member reaches
-    that file's row, not the link's. A member outside its bounds is refused
-    with fixed text that never echoes a value."""
+    passed as. A path that is a link names the file it links to, so the member
+    reaches that file's row, not the link's. A member outside its bounds is
+    refused with fixed text that never echoes a value."""
     members: list[EffectBasisMember] = []
     passed_as: dict[str, str] = {}
     for index, item in enumerate(basis):
-        passed = validate_uri(item.path, root=config.root)
-        key = resolve_link_key(passed, root=config.root)
+        passed, key = _basis_path(config, index, item.path)
         try:
             members.append(EffectBasisMember(
                 key, item.version, owner_generation=item.owner_generation, registration=item.registration
@@ -1074,13 +1129,17 @@ class _UnmanagedInput(EffectInputInvalid):
     managed: refused like any input outside its bounds, with its own step."""
 
 
+def _basis_member(index: int) -> str:
+    return f"basis member {index} (counted from 0)"
+
+
 def _basis_member_unmanaged(index: int) -> str:
-    return f"basis member {index} is at version 0, which swg_read gives a file that is not managed"
+    return f"{_basis_member(index)} is at version 0, which swg_read gives a file that is not managed"
 
 
 def _basis_member_bounds(index: int) -> str:
     return (
-        f"basis member {index} is outside its bounds: its version must be a whole number from 1, "
+        f"{_basis_member(index)} is outside its bounds: its version must be a whole number from 1, "
         "its owner_generation a whole number from 0, and its registration the value "
         "swg_read returned"
     )
@@ -1135,15 +1194,16 @@ def _begun_text(durable: bool) -> str:
         "restart (durable=false): do not fire the effect. A store that admits the key "
         "may have lost an earlier attempt under it, so look for the effect at its "
         "target first, whatever key it went under: settle it confirmed with "
-        "swg_effect_settle if it is there, rejected only if the target shows it did "
-        "not happen and cannot still happen, and when you cannot tell, leave the key "
+        "swg_effect_settle if it is there and was applied, rejected only if the target shows it did "
+        "not happen and cannot still happen (a search or a list that can lag behind does not "
+        "show that), and when you cannot tell, leave the key "
         "unknown, report it to your user or host, and do not begin the effect again, on a fixed "
         "store either, until they say that it did not happen and cannot still happen. After a rejected settle, stop: "
         "tell your user or host that the effect was not fired and that this coordinator's "
         "store does not keep effect records across a restart. Begin it again only "
         "when they say that the store is fixed, and then from the effect's first key, even one you "
-        "settled: the fixed store may have lost these records, and only effect_key_rejected moves "
-        "you on to the next retry key"
+        "settled: the fixed store may have lost these records, and only effect_key_rejected, or "
+        "a refusal's own step, moves you on to the next retry key"
     )
 
 
@@ -1435,13 +1495,17 @@ _REFUSE_MODE_FIX = (
 
 
 def _serve_or_exit(server: FastMCP) -> None:
-    """Serve over stdio. Four refusals the lifespan's attach raises before
-    anything is served end on one stderr line and exit 2, as a refused
+    """Serve over stdio. A refusal the lifespan's attach raises before
+    anything is served ends on one stderr line and exit 2, as a refused
     ``.coherence`` does: a refuse-mode start the coordinator cannot honour,
     a policy file the start cannot load, lock or write (#499), whose text
     names the workspace and the file, a coordinator refused for the
-    registry backend this environment selects, and a coordinator start that
-    refuses ``.coherence``, its reconciler file included."""
+    registry backend this environment selects, a coordinator start that
+    refuses ``.coherence``, its reconciler file included, no coordinator to
+    attach to, as while one that runs as a service is down, and one that does
+    not enforce the server's globs. Only the attach raises a
+    ``CoherenceError`` this far: every tool answers with one instead. A store
+    the start cannot open raises as itself, with a traceback."""
     try:
         server.run(transport="stdio")
     except* RefuseModeUnsupported as refused:
@@ -1449,13 +1513,7 @@ def _serve_or_exit(server: FastMCP) -> None:
         reason = escape_nonprintable(str(refused.exceptions[0]))
         err(f"{SERVER_NAME}: refusing to start with SWG_ON_HELD=refuse: {reason} {_REFUSE_MODE_FIX}")
         raise SystemExit(2) from None
-    except* PolicyFileRefused as refused:
-        # The workspace path in this text can hold any character, and a host
-        # runs the server unattended: escaped, it cannot drive a terminal or
-        # split a log line.
-        err(f"{SERVER_NAME}: {escape_nonprintable(str(refused.exceptions[0]))}")
-        raise SystemExit(2) from None
-    except* (BackendBindRefused, CoherenceDirRefused) as refused:
+    except* CoherenceError as refused:
         # The refusal can name a path in the workspace, and a host runs the
         # server unattended: escaped, it cannot drive a terminal or split a
         # log line.

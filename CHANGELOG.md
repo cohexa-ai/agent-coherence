@@ -6,7 +6,347 @@ Alpha — APIs may change before `v1.0`.
 
 ## [Unreleased]
 
-**Upgrade note:** the Python coordinator now reads a committed policy file
+**Upgrade note for a store in Postgres:** the store moves from schema version 2
+to 5. Nothing upgrades it for you, and a start on an older store is refused
+(`BackendBindRefused`, cause `store_refused`). Upgrade the package for every
+workspace on the store, drain each one with `agent-coherence-coordinator
+--prepare-for-migration`, check that no coordinator is still connected, take a
+dump, then apply the script `render_upgrade_sql` renders, as the store's owner.
+An earlier release refuses the upgraded store, so the dump is the only way
+back. The guide's
+[Upgrade the store in Postgres](docs/guide.md#upgrade-the-store-in-postgres)
+gives each command. The same script takes a store from 0.17.x. A workspace on
+the default SQLite store needs no migration.
+
+**Upgrade note for a coordinator on a non-loopback address:**
+`CCS_TLS_TERMINATED`, `CCS_SERVE_INSECURE` and `CCS_REMOTE_INSECURE`, the
+settings that allow an unencrypted connection to a coordinator on a non-loopback
+address, stop working in this release. Coordinators on the default loopback
+address are not affected. In this order: stop the coordinator with the release you
+run now (`--bind-host <address> --prepare-for-migration`), since this one cannot
+drain a coordinator that speaks plain HTTP; upgrade that machine and every client,
+and unset the three settings; run `--rotate-secret` if the link was not encrypted,
+since the old secret stays valid until then; upgrade the store if it is in Postgres;
+start with `--tls-cert` and `--tls-key`; then give every client the new port, the
+secret, the CA file and `CCS_REMOTE_TLS=1`. A coordinator behind a TLS front on its
+own machine can stay on loopback instead; a front on another machine has to move
+there, or go. A client that already used https needs a CA's certificate in
+`CCS_REMOTE_CA_FILE`, not the server's own. Such a coordinator also needs its state
+in Postgres now: one that kept it in SQLite starts on a store you provision, which is
+empty. The versions, write grants, handoffs, checkpoints and effect records stay behind
+in `state.db`, and the files on disk are not touched. Postgres needs a workspace disk
+that folds no file names, so a coordinator on a macOS disk cannot serve beyond loopback
+in this release. On loopback, behind a TLS front on the same machine too, SQLite serves
+as before.
+The guide's
+[Move a remote coordinator to https](docs/guide.md#move-a-remote-coordinator-to-https)
+gives each command.
+
+### Added
+
+- **The coordinator runs as a service.** `agent-coherence-coordinator --serve
+  --root <workspace>` keeps it in the foreground on `127.0.0.1`, with no idle stop,
+  until `SIGTERM`, `SIGINT` or `--prepare-for-migration` stops it; its exit code says
+  whether a new start can help. `--print-unit USER` prints a hardened systemd unit for
+  a workspace, and `examples/coordinator_service` has a Compose file with a sample
+  executor. A served workspace holds `.coherence/service`, and while that file is
+  there no Python client starts a coordinator of its own: with the service down a
+  strict `CoherentVolume` raises `CoordinatorUnreachable`, `ensure_coordinator`
+  returns `-1`, and `agent-coherence-coordinator` and the `stale-write-guard-fs` server
+  exit `2`. No other workspace changes.
+  See [Running the coordinator as a service](docs/guide.md#running-the-coordinator-as-a-service).
+- **A coordinator beyond loopback serves https itself** (remote coordinator mode,
+  experimental and off by default). `agent-coherence-coordinator --bind-host
+  <address>` takes `--tls-cert` and `--tls-key`, or `CCS_SERVE_TLS_CERT_FILE` and
+  `CCS_SERVE_TLS_KEY_FILE`, and then answers nothing but https there, TLS 1.2 or
+  later. A file that cannot be used, such as a key others can read, a symlink or a
+  self-signed certificate, is refused on one line with exit `2` before a store is
+  opened; from Python, `ensure_coordinator` takes the pair as
+  `tls=TlsServerConfig(cert_file, key_file)`, from
+  `ccs.adapters.claude_code.server_tls`, and raises `TlsConfigError`. The files are
+  read at a start only, so a renewed certificate needs a restart. The
+  guide's [A coordinator that serves https](docs/guide.md#a-coordinator-that-serves-https)
+  has the setup, and `examples/cross_host/mint_certs.sh` mints a pair to try it.
+- **On Postgres, the store's clock decides which grants have gone stale.** The
+  store stamps each heartbeat, grant and reclaim with its own clock and judges
+  each grant the sweep ends by it, so a coordinator host whose clock is wrong
+  neither ends the grant of an agent that is still sending requests nor keeps
+  that of one that stopped. The operator view of `/status` carries the store's
+  time in a new key, `store_clock_unix_ts`: compare the grant and heartbeat
+  times with it, not with your own clock. A SQLite-backed coordinator and a
+  degraded answer never send the key. The guide's
+  [The store keeps the time](docs/guide.md#the-store-keeps-the-time) section
+  has the limits.
+- **`render_upgrade_sql` upgrades a Postgres store from any earlier schema
+  version in one run**, in one transaction, keeping every row and the store's
+  id. It refuses, changing nothing, a caller that does not own the schema, a
+  login the store was not provisioned for and a store that lacks a table of its
+  version. It replaces every function, so it also repairs a store that lacks
+  one, other than `schema_version` or `register_artifact`. A second run changes
+  nothing.
+- **On Postgres, `coordinator_epoch` is a number that only rises,** one for each
+  tenant, kept in the store. It was the store's id. It starts at the store's clock
+  in seconds, a restart leaves it as it is, and
+  `PostgresArtifactRegistry.advance_epoch(reason)`, or the store function of that
+  name, raises it and records the reason, the login and the time. An advance ends
+  no grant and no session. After restoring a store from a dump, advance it once.
+  The members are the `CoordinatorEpochStore` capability of
+  `ccs.coordinator.registry_protocol`, which a backend of your own may offer and need
+  not. The guide's [The coordinator epoch](docs/guide.md#the-coordinator-epoch)
+  section has the command and the limits.
+- **A volume over https names, in each commit, the `coordinator_epoch` its read was
+  answered with** (remote coordinator mode, experimental). It sends
+  `want_coordinator_epoch` with a read or a write grant, and returns the answer's
+  number as `epoch_token`. A read the coordinator denied keeps its number when the
+  bytes it gave are the content on record. Requests over plain HTTP are unchanged.
+- **On Postgres, a commit that names an old `coordinator_epoch` is refused,** in the
+  store's own step, so no commit lands under a number that was already advanced. A
+  coordinator on a non-loopback address also refuses a commit that names none, so
+  upgrade its clients before it. A client on the coordinator's own machine names none
+  and is not stopped by an advance. The reasons are `epoch_stale`, `epoch_required`
+  and, for a number the store has no record of giving out, `cas_unissuable`. They
+  reach a caller through the errors a lost compare-and-swap raises already, and as
+  `EpochRefused`, `CasUnissuable` and, from a volume's `write()`,
+  `CommitEpochRefused`, a `CommitPreempted`, all in `ccs.core.exceptions`. Over HTTP
+  the answer adds both numbers in `epochs`. SQLite compares nothing. The guide's
+  [The number a commit names](docs/guide.md#the-number-a-commit-names) has the calls,
+  the HTTP keys and the limits.
+- **`agent-coherence-coordinator --advance-epoch --reason TEXT`** advances the
+  `coordinator_epoch` of a workspace on Postgres, so that every remote client reads
+  again before it writes. It refuses a store that is not the one the workspace is
+  pinned to, starts and stops nothing, and exits `0` when it advanced, `2` when it did
+  not and `3` when it cannot tell.
+- **`CoherentVolume.atomic_publish` creates files together.** Name a file at version 0
+  and the batch lands only if the file is not on your disk and the coordinator has no
+  content on record for it. A refused batch says which file and why, in the `reason` of
+  `CasVersionConflict`. Over HTTP, `/session/begin` takes `must_be_new` and answers
+  `new_files`, and a write of `/session/commit_all` takes `must_be_new`.
+- **A workspace restore over HTTP names a number too.** `/workspace/restore/status`
+  answers the store's `coordinator_epoch`, and `/workspace/restore/register` takes it
+  as `epoch_token`: a restore that began before an advance is refused before it claims
+  the checkpoint.
+- **`CoordinatorService.enforce_liveness` runs one sweep by the clock the
+  registry's times are on:** the two passes there were, on a registry that
+  keeps its callers' ticks, or the store's own sweep. It takes the three
+  timeouts as `thresholds`, a `LivenessThresholds` from
+  `ccs.coordinator.registry_protocol`.
+- **The conformance kit checks whose clock a backend's times are on.** A
+  registry class states it in the class attribute `liveness_record`, and
+  `assert_declared_liveness_source_matches_contract` checks the class against
+  that record, also after opening the store again when your factory has a
+  `reopen(registry)`. **What changes for a backend of your own:** a class with
+  no record now fails that scenario. One that stores the ticks its callers send
+  adds one line, `liveness_record = R18_LIVENESS_SOURCE`, imported from
+  `ccs.coordinator.backend_contract`. A backend whose store keeps the time can
+  also run the new `assert_liveness_is_backend_sourced`, which takes grants and
+  sweeps from a process whose clock is an hour out.
+- **The Postgres registry says what it does and what nobody checked.** The class
+  attribute `tier_record` on
+  `ccs.coordinator.postgres.registry.PostgresArtifactRegistry` can be read
+  without a store. It states the isolation level, the row that puts commits to
+  one file in order, the order in which a commit is refused, the timeouts of one
+  statement, the server settings that a commit's survival of a crash rests on,
+  and one provisional measurement with its setup. Its `exemptions` list what is
+  missing or was not tested. The types are in `ccs.coordinator.backend_contract`.
+  A backend of your own needs no such record.
+- **The conformance kit can race two connections to a database server.** It gave
+  a backend with no store file one handle, whose own lock kept two writers apart,
+  so a commit that reads and then writes could pass. A factory whose every call
+  opens the same store now sets `opens_one_store = True` and gets a second one.
+  With `hold_basis_write(target)` it can also run the scenario that stops a
+  commit between its basis compare and its write. A backend that keeps hashes and
+  no bodies declares `RestartDeclaration.SURVIVES_HASH_ONLY`. All three are
+  optional: a factory written for an earlier release runs as before. The guide's
+  [Backend conformance kit](docs/guide.md#backend-conformance-kit) section
+  describes them.
+- **The conformance kit checks a backend that compares the coordinator epoch.** For a
+  registry that declares `compares_coordinator_epoch = True`,
+  `assert_epoch_stale_rejected_inside_step` commits in one process while another
+  advances the number, `assert_absent_epoch_rejected_on_routed_write` commits without
+  one, and `assert_unissuable_comparand_is_rejected` names numbers the store never
+  gave out. No other registry has to run them.
+- **The conformance kit can check that a registry sends a commit once**
+  (`assert_arbitration_path_has_zero_retries`), for a backend whose store can count
+  the commits it was asked to decide.
+
+### Changed
+
+- **Beyond loopback the bearer travels only over verified https.** A coordinator
+  refuses to start on a non-loopback `--bind-host` without a certificate and key,
+  and a client raises `InsecureTransportRefused` for a request to a non-loopback
+  host over plain HTTP, whichever way its endpoint was built. `--tls-cert` and
+  `--tls-key` replace `CCS_TLS_TERMINATED` and `CCS_SERVE_INSECURE`;
+  `CCS_REMOTE_TLS=1`, with `CCS_REMOTE_CA_FILE` for a private CA, replaces
+  `CCS_REMOTE_INSECURE`. Each side's refusal names its own when they are still set;
+  beside https, each gives one warning per process.
+- **A coordinator beyond loopback needs a store in Postgres.** On the default SQLite
+  store its start is refused before a store is opened, with exit `2`, or
+  `BackendBindRefused`, cause `config`, from Python: such a coordinator needs a
+  `coordinator_epoch` with every commit, and SQLite does not compare it. On loopback
+  either store serves.
+- **`CCS_REMOTE_CA_FILE` may hold only certificate-authority certificates**, and a
+  server that presents one of them is refused before the bearer is sent. A client
+  whose file holds the server's own certificate needs the CA's there instead.
+- **`agent-coherence-coordinator --bind-host` checks who answers before it reports
+  a port.** When the coordinator already on the address speaks plain HTTP or serves
+  another certificate, the start exits `2` and says how to stop it. This command's
+  own requests to that coordinator use verified https, so it needs
+  `CCS_REMOTE_CA_FILE` when the CA is private.
+- **A start that selects Postgres is refused when its settings leave no sweep**
+  (`BackendBindRefused`, cause `config`): `sweep_interval_sec` is `0`, or
+  `transient_timeout_sec`, `grant_heartbeat_timeout_sec` or
+  `grant_max_hold_sec` is below `1`, or one of the four is not finite. Only the
+  sweep ends the grant of an agent that went silent. Set the interval above `0`
+  and each of the three to `1` or more. Such a start still serves on SQLite.
+- **On the Postgres registry, `enforce_transient_timeouts` and
+  `enforce_stable_grant_timeouts` raise `LivenessSourceMismatch`** (new in
+  `ccs.core.exceptions`) and sweep nothing: they judge by the caller's clock.
+  A `CoordinatorService` you run yourself on that registry calls
+  `enforce_liveness` instead.
+- **On Postgres, `granted_at_unix_ts`, `last_heartbeat_unix_ts` and
+  `reclaimed_at_unix_ts` in `/status`, and `at_tick` in a refused commit's
+  reason, are the store's clock**, where they were the coordinator host's. So is
+  `tick` in the sweep's log line, which has none when the store's clock could
+  not be read. On SQLite nothing changes.
+- **On Postgres, taking a file for writing is one call to the store.** The
+  coordinator sent several: reads of the file, its handoff and its holders, two
+  for each other agent's copy, and the grant itself. The store now does all of
+  it in one transaction, so a call that fails partway no longer leaves the
+  readers' copies ended with no writer. The order of the refusals and what each
+  one says are unchanged, and on SQLite nothing changes. A registry of your own
+  may offer the same as the `WriteAcquireStore` capability of
+  `ccs.coordinator.registry_protocol`, by naming `acquire_write` in its class
+  attribute `one_step_operations`, and need not. One that names it and does not
+  have it, or whose attribute cannot be read, has every request to take a file
+  for writing refused with `StoreStepUnavailable` (new in `ccs.core.exceptions`).
+- **On Postgres, a commit under a write grant is one call to the store.** This is
+  the commit a file edit makes. The coordinator sent several: the new version,
+  then two for each reader's copy, then the writer's own state. The store now does
+  all of it in one transaction, so a commit that fails partway records nothing,
+  and none ends a copy or a write grant taken after its version landed. The order
+  of the refusals and what each one says are unchanged. One is new: when the file
+  moved to another version after the coordinator read it and the writer still
+  holds the grant, the commit is refused with `CasRetryable`, cause
+  `commit_version_moved`, and nothing is recorded. The writer's next commit needs
+  no new read. On SQLite nothing changes. A registry of your own may offer the
+  same as the `HeldCommitStore` capability, by naming `commit_held` in
+  `one_step_operations`, and need not.
+- **The backend contract names two constructions that look like the one atomic
+  step and are not:** one `UPDATE` guarded by the version, and a merge. They are
+  in `R9_ATOMIC_BOUNDARY.anti_patterns`. It also says that a Tier 1 backend
+  decides a version compare per file and never per workspace, and that
+  `abort_guard` orders the callers of one registry only, so what must hold
+  against another registry is decided inside the atomic step. It no longer says
+  that a closed Postgres registry reconnects: it refuses the call.
+- **The guide says that a pooler which shares server connections between
+  clients is not supported in front of the Postgres store.** The timeouts belong
+  to one server connection. Connect straight to the server.
+- **Sweep passes are spaced at random.** Each wait is between half of
+  `sweep_interval_sec` and all of it, on SQLite and Postgres, so coordinators
+  that started together do not keep reading one store together. A pass is never
+  later than before.
+- **On Postgres, the coordinator finds out about a commit whose answer from the
+  store was lost before it answers the client.** It connects again and has the store
+  cancel the commit. One that had landed is a win; one that had not can never land,
+  is sent again, and gets the store's answer to that. Each was answered as outcome
+  unknown before. The guide's [Limits](docs/guide.md#limits) says when it still is,
+  and what waits meanwhile. The store is asked for 2 seconds and the one step that is
+  open then; for a registry you build yourself the 2 seconds are
+  `PostgresRegistryConfig.lost_commit_timeout_ms`. Called directly, that registry
+  raises `CasRetryable` with the cause `commit_cancelled` when a commit was cancelled
+  and not sent again: nothing landed. A win found this way may name copies that had
+  ended before, so a restore's `invalidated_peers` can be higher than it would be.
+
+### Fixed
+
+- **The `stale-write-guard-fs` server refuses two more starts on one line.** With no
+  coordinator to attach to, as while one that runs as a service is down, or with one
+  that does not enforce the server's globs, it ended with a traceback and exit `1`. It
+  now says why on one line of stderr and exits `2`, as for its other refused starts. A
+  start that cannot open `.coherence/state.db` still ends with a traceback.
+- **The docs say more exactly who may share an effect identity, what a lookup
+  must show before a settle, and that an effect is not fired after it.** The
+  guide and `CoordinatorService.effect_begin` said that an identity that begins
+  keys is used by one process at a time. Two threads or tasks of one process
+  that share it can settle each other's keys too, so they now say one worker at
+  a time. A lookup that finds nothing proves a `rejected` settle only when it
+  shows every write the target has applied: a search or a list that can lag
+  behind does not. A call the target has only accepted or queued is not settled
+  `confirmed` yet. Once a worker has asked to settle a key, it never fires the
+  effect under that key, whatever the answer or a later read shows. The
+  library's texts now spell the retry key as the MCP texts do: the effect's
+  first key plus `/2`, then `/3` in its place. They said "a new key", from
+  which two workers could make two keys. When the begin of the effect's latest
+  key answered `durable` `False`, the retry after its `rejected` settle starts
+  again from the effect's first key, on a store that keeps its records. Only the
+  worker whose begin was admitted can tell that this is the case, so the guide
+  now says that it alone retries the effect. The messages of a keyed `gate()`
+  follow the same rules. Those for a key already settled `rejected`, or settled
+  with another payload, only said to read the record. What each call accepts and
+  records is unchanged.
+- **A refused read no longer tells an agent to write over another agent's open
+  edit.** An edit that is open has its bytes on disk before its commit, so
+  another agent's `swg_read` of the file is refused with `stale_view`. After
+  about a minute, the `swg_read` description and the refusal's text told that
+  agent to write what `swg_reacquire` returned. Unless the server runs with
+  `SWG_ON_HELD=refuse`, that write took the file: the half-done bytes were
+  recorded, and the editing agent's own commit was refused. The texts now say to
+  find out who holds the file first, with `swg_status`. While another agent
+  holds it, or `swg_status` cannot tell, the agent does not write it: it reads
+  again each minute, and reports it after 30 minutes. The read returns content
+  once the edit is committed. The `view_wedged` step of `swg_write_cas`, the
+  `swg_gate` step for a file with no recorded content, and the step of a write
+  refused while another commit's bytes are still to reach disk say the same.
+  `CoherentVolume`'s `split_pair` read refusal and the `split_pair` hold of
+  `gate()` gave the same advice. They now say to look at
+  `agent-coherence-status --root ROOT` first, after a `reacquire()` that gives
+  back the caller's own holds, and to wait while a session holds the file or the
+  file is not listed. The hold of `gate()` for a file with no recorded content
+  already asked who holds it, and now gives the same steps. The message of `CommitLanding` sends a caller whose reads are
+  still refused after 60 seconds to that text. Refusal reasons, recover verbs,
+  `retryable` values and what each call accepts are unchanged.
+- **A read no longer records what a cut-off edit left on disk.** When a session
+  edits a file another session is editing, the coordinator ends the first edit
+  and then grants the second. If it stopped or failed between the two, neither
+  edit was open, and the next read that sent the file's hash could record a
+  half-done edit as the file's content, so a gate proceeded on it. No read
+  records the content then; a commit does. This concerns a file first met without
+  a hash, on SQLite in 0.18.0. For such a file the coordinator now keeps the last
+  state that shows the edit, as `INVALID`, even when the agent that made it ends.
+- **On Postgres, the first read that sends a file's hash records the content of
+  a file that has none recorded,** as on SQLite since 0.18.0. A file first met
+  without a hash, such as one a Bash command read, held every gate with
+  `content_claim_absent` until someone wrote it through the coordinator, and that
+  write made every other reader read again. Now the next read that sends the hash
+  records it, and the version does not move. As on SQLite, a recorded hash is never
+  replaced by a read, and none is recorded once an edit of the file was admitted.
+  From that read on, a change made outside the coordinator is reported, and in
+  strict mode refused. `PostgresArtifactRegistry.record_first_content` returned
+  `False` in every case; it now answers whether it recorded the hash. The upgrade
+  above adds the store function behind it.
+- **On Postgres, ending an identity no longer leaves a read behind.** A read
+  granted to an identity while the coordinator was forgetting it could stay
+  listed for good. The store now remembers an ended identity for at least 300
+  seconds, and the sweep ends such a read.
+- **An agent whose name several threads register at once reads what other agents
+  write.** Two of those threads could each set the agent up. It then read through
+  one setup while other agents' changes were announced to the other, so it kept
+  its first copy. A name is now set up once. This applies to
+  `CoherenceAdapterCore` and the LangGraph, CrewAI, AutoGen and OpenAI Agents
+  adapters. `CCSStore` runs one call at a time and was not affected.
+- **The Docker demo of the remote coordinator builds again.** Its image copies
+  `examples/`, which the repository's `.dockerignore` leaves out.
+
+## [0.18.0] - 2026-12-29
+
+**`gate()` takes an idempotency key and returns that key's record; `gate()`, `check_fence()` and `swg_gate` hold on a file whose content the coordinator has never recorded, and the next read that sends the file's hash records it; `agent-coherence-action-lookback` counts past actions that fired after an input changed; and a write that raises, threads that share an agent, or a workspace restore no longer leave an agent reading, or building on, content that has since changed.**
+
+**Upgrade note:** the registry schema is unchanged (11), and so is the Postgres
+store's (2), so a 0.17.1 store opens as it is and needs no migration. From
+0.16.1 or earlier, follow the 0.17.0 upgrade note below: back up `.coherence/`
+before the first start. Upgrade the coordinator and its clients together, and
+pair this release with plugin 0.8.1, which reads policy files with the same
+bounds. The Python coordinator now reads a committed policy file
 (`.coherence/tracked.yaml`, `ignored.yaml` or `strict_mode.yaml`) only up to
 64 KiB (65536 bytes). A larger file loads as no entries and counts as one
 rejected pattern naming it. So does a file whose text is longer than 65536
@@ -52,6 +392,27 @@ Claude Code plugin runs by default, which reports no ownership generation; no
 write and no restart clears that. Against both, `gate()` and `check_fence()`
 hold with `generation_unconfirmed`, and `swg_gate` refuses the `null`
 `owner_generation` that `swg_read` returns there with `missing_comparand`.
+Also check these, where they apply to you (each is under **Fixed**):
+
+- A file first met without a hash, such as one a Bash command read, now has
+  its content recorded by the next read that sends one. From then on, a change
+  made to it outside the coordinator is reported, and in strict mode
+  `write_cas()`, `write_cas_at()`, a one-file `atomic_publish()` and
+  `swg_write_cas` refuse it.
+- A volume class of your own passed to `gate()` or `check_fence()` must keep
+  `_last_read_unrecorded`.
+- A restore store of your own passed to `WorkspaceVersioner` must add
+  `end_reads_of_restored_file` and accept `reads_ended` on
+  `set_workspace_checkpoint_member_restore`. A repeated
+  `POST /workspace/restore/register` can answer with `invalidated` above 0.
+- A write through `CoherentVolume` keeps the file's permission bits, and fails,
+  leaving the file as it was, when it cannot read or set them.
+- `agent-coherence-migrate-rules --apply` exits `2`, changing nothing, when its
+  lock file's name is a link or when the new settings file cannot be given the
+  old one's permission bits.
+- After a write raises, the other agents' copies are dropped, so their next
+  read fetches. While a `state_log` or `content_audit_log` callback keeps
+  raising, that read can raise too, where it used to answer from the old copy.
 
 ### Added
 
@@ -84,8 +445,8 @@ hold with `generation_unconfirmed`, and `swg_gate` refuses the `null`
   [`gate()`](docs/guide.md#with-a-key) section describes the states and what to
   do in each, and what a key does not prove.
 - **`agent-coherence-action-lookback` counts past actions that fired after a
-  declared input changed between decision and fire.** It is step 0 of the
-  evaluation runbook. It reads two CSV exports, fired actions and input
+  declared input changed between decision and fire.** It reads two CSV
+  exports, fired actions and input
   changes, and prints one JSON report of counts: actions that fired after a
   declared input changed, by input; actions with no declared input changed;
   "cannot tell" by reason wherever a timestamp or the change history cannot
@@ -170,9 +531,29 @@ hold with `generation_unconfirmed`, and `swg_gate` refuses the `null`
     ask a gate first;
   - a substrate key first registered by a commit that lost follows the same
     rule: in strict mode, a later change to it made outside the coordinator
-    raises `ViewWedged`;
-  - a workspace restore that puts back the recorded content registers nothing
-    for that file, so a session that read the content it replaced is not told.
+    raises `ViewWedged`.
+- **A workspace restore now ends the reads of content it replaced when that
+  content came from outside the coordinator.** Such a restore puts back the
+  content the coordinator has on record, so the file's version did not move and
+  no session was told: one that had read the replaced content kept its read, and
+  its next edit was admitted, in strict mode too. Each session holding a file
+  now loses its read when a restore writes that file. Strict mode refuses its
+  next edit until it reads the file again, and warn mode warns at its next read,
+  as after a commit. A restore that finds the file already right ends no read.
+  **What changes for a caller:**
+  - a session that had read only the captured content is asked to read again as
+    well;
+  - a client that writes the files itself ends their reads each time it
+    registers a member that is not recorded `restored`, and each time it records
+    one `restored`, `held_unconfirmed` or `target_lost`. A request sent twice
+    asks the readers again, so `POST /workspace/restore/register` can answer a
+    retry with `invalidated` above 0;
+  - a restore store of your own passed to `WorkspaceVersioner` must add
+    `end_reads_of_restored_file` and accept `reads_ended` on
+    `set_workspace_checkpoint_member_restore`.
+
+  Not stopped: an edit admitted before the restore, and a compare-and-swap write
+  that is checked by version alone.
 - **A read no longer ends the same session's edit of the file.** When one
   session sent a read and an edit of one file at the same time, the read could
   finish last and turn the edit's write claim into a read grant. The edit then
@@ -189,6 +570,71 @@ hold with `generation_unconfirmed`, and `swg_gate` refuses the `null`
   Code plugin's Node coordinator), `commit()` raises `CommitUnconfirmed` with
   "The change is made" in its message: the bytes are in the store, so do not
   make the change again.
+- **A refused `swg_gate` says how to recover every input together.** Its
+  `stale_view` refusal, the server instructions and the tool descriptions told
+  an agent to call `swg_reacquire` first. A `swg_reacquire`, or a
+  `swg_write_cas` of any file, ends the reads `swg_gate` relies on for every
+  other file, for every caller of the server. Two inputs recovered one at a time
+  and gated afterwards never both passed, and two callers that each reacquired
+  first could refuse each other for ever. The refusal now carries a `next_step`:
+  read every input again, reacquire once only if a read returns
+  `owner_generation` `null`, then read them all again, decide again and gate
+  each file, and stop after a fourth refused round. The hold on a file with no
+  recorded content (`content_claim_absent`) keeps its own procedure, which goes
+  first when several files were refused, since it ends by reading every input
+  again, and now says how to clear a refused read of another file, which it
+  used to answer by starting over without end. Both also say to settle
+  `rejected` an effect key begun for the action and never fired. The server
+  instructions and the begin, settle and gate descriptions now say never to fire
+  under a key you settled after `durable` `true`, which could send the effect a
+  second time beside an agent on the next retry key.
+  `effect_reconciler_only` now says not to fire the effect under any key until
+  the key is settled. The
+  `missing_comparand` refusal names the cases a `swg_reacquire` does not clear,
+  a coordinator from before 0.17.0 among them, and repeats the recovery at most
+  twice more before the agent reports. This entry changes no `reason`,
+  `recover`, `retryable` or `hold_cause`.
+- **The MCP server's restart advice says what a restart does to effect keys.** A
+  restarted server is a new session, and only the session that began a key
+  settles it, so a restart left every open key to a reconciler, and no refusal
+  said so. When the coordinator is gone, `coordinator_unavailable` from every
+  tool but `swg_effect_settle` now tells the agent to settle first each key
+  whose outcome it knows, which a coordinator that was only slow still records,
+  and to name the others in its report. The agent then asks `swg_status`: when
+  the coordinator answers there with its tracked paths, it was only slow and no
+  restart is needed. A `swg_effect_settle` refused this way is then sent once
+  more, and after a `swg_write` the agent releases the path, since the write may
+  have taken its write grant. A refused session (`recover:
+  restart_session`) now carries a `next_step` with the same report, from every
+  tool that can answer it. `effect_not_owner` says what to do when the key is
+  already settled, when it is not, and when the server restarted.
+- **`effect_payload_mismatch` no longer strands a step whose payload was
+  reworded.** It told an agent to stop and report on a key settled `rejected`,
+  with no way on. An agent that has the exact payload the key was begun with now
+  begins the key once more with it and follows that answer. Otherwise it still
+  stops and reports, and the refusal now says when the next retry key may be
+  begun: once a person says that the rejected record is of this effect, and that
+  it did not happen and cannot still happen.
+- **Three refusal details say what they left out.** The detail of an
+  `invalid_path` begin names the basis path it refuses. The refusal of a read
+  while another session's commit reaches disk, from `CoherentVolume` and
+  `swg_read`, says to read again with no `reacquire()`, which drops every hold
+  and can return the old content, and says when one is needed. The
+  `cas_exhausted` detail no longer names a planned version.
+- **`effect_basis_stale` from `swg_effect_begin` names an input passed without
+  its `registration`.** After a `swg_read` refused because the file was edited
+  outside the coordinator, and one that succeeds once the edit is undone, a
+  begin that passes the second read's `version` and `owner_generation` without
+  its `registration` is refused. The refusal named only an input that moved or
+  that had no `owner_generation`. Its `next_step`, the tool's description and
+  the guide now name this cause too, and the `next_step` says to pass the
+  `registration` the last read returned. The `next_step` also stops an agent
+  whose inputs keep moving after a fourth refused begin of the key.
+- **`effect_input_invalid` from `swg_effect_begin` says not to shorten a retry
+  key.** Its `next_step` told an agent to fix the input and send the call again.
+  For a retry key over 255 bytes, or a key the agent was given, that made
+  another key, whose begin is admitted, so the effect could run under two keys.
+  It now says to report such a key and not to fire.
 - **`swg_effect_begin` refuses an input with no `owner_generation`.** For
   about 5 seconds after a session's own commit, and at any time on a tracked file
   outside `SWG_MANAGED`, `swg_read` can return bytes that are not the content of
@@ -585,6 +1031,30 @@ hold with `generation_unconfirmed`, and `swg_gate` refuses the `null`
   returns `True` for each agent whose grant the change had taken. A write also
   no longer raises "dictionary changed size during iteration" after it has
   landed when another thread registers an agent meanwhile.
+- **An agent does not go back to an old copy that another thread has just
+  dropped.** A write by another agent, or a crash recovery reclaim, could land
+  on another thread while the agent was reading or writing the same item. The
+  agent then stored its older copy again after the drop. Under `eager` and
+  `broadcast` the next write by another agent corrected it. Under the others no
+  later write did: the agent read the old value until it wrote the item itself
+  under `lazy`, the default, and until the copy expired under `lease` and
+  `access_count`. A copy that a fetch or a write brings is now stored before
+  another agent's write or a reclaim can land, and a read answered from the copy
+  no longer puts back one that was dropped meanwhile. This applies to
+  `CoherenceAdapterCore` and the LangGraph, CrewAI, AutoGen and OpenAI Agents
+  adapters. On the last, `peer_mutated_since_read()` missed the later changes;
+  it now returns `True` for them. `CCSStore` runs one call at a time and was not
+  affected.
+- **`CoherenceAdapterCore.write_cas()` no longer loses an accepted write.** When
+  several threads acted as one agent, or another agent wrote under `eager` or
+  `broadcast`, `make_content` could be given the new version of the agent's copy
+  while the text was still the old one. What it built on that text was accepted,
+  and the other update, also accepted, was gone without an error. The text is
+  now stored before its version. `make_content` can still see a text newer than
+  its version; that commit is refused and tried again.
+- **The provisioning and upgrade scripts for a Postgres store set their
+  transaction's `search_path` to `pg_catalog`,** so a name they do not qualify
+  is found there whatever the session's own path is.
 - **`agent-coherence-migrate-rules --apply` keeps the settings file's permission
   bits.** It replaces `.claude/settings.local.json`. The new file now gets the
   old one's read, write and execute bits before any content goes in, and its

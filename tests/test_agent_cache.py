@@ -5,7 +5,11 @@
 
 from __future__ import annotations
 
+import threading
+from collections.abc import Callable
 from uuid import uuid4
+
+import pytest
 
 from ccs.agent.cache import ArtifactCache
 from ccs.core.states import MESIState
@@ -121,3 +125,45 @@ def test_invalidate_all_does_not_create_placeholders() -> None:
 
     unknown = uuid4()
     assert cache.get(unknown) is None
+
+
+def test_put_if_unchanged_replaces_only_the_entry_that_was_read() -> None:
+    cache = ArtifactCache()
+    aid = uuid4()
+    first, second, third = (
+        ArtifactCacheEntry(artifact_id=aid, state=MESIState.SHARED, local_version=version) for version in (1, 2, 3)
+    )
+    assert cache.put_if_unchanged(aid, first, second) is False
+    assert cache.get(aid) is None
+
+    cache.put(aid, first)
+    assert cache.put_if_unchanged(aid, first, second) is True
+    assert cache.put_if_unchanged(aid, first, third) is False
+    assert cache.get(aid) is second
+
+    cache.invalidate(aid)
+    assert cache.put_if_unchanged(aid, second, third) is False
+    assert cache.get(aid).state == MESIState.INVALID
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda cache, entry: cache.put(entry.artifact_id, entry),
+        lambda cache, entry: cache.put_if_unchanged(entry.artifact_id, entry, entry),
+        lambda cache, entry: cache.invalidate(entry.artifact_id),
+        lambda cache, entry: cache.invalidate_all(),
+    ],
+    ids=["put", "put_if_unchanged", "invalidate", "invalidate_all"],
+)
+def test_a_change_waits_for_a_holder_of_the_lock(change: Callable[[ArtifactCache, ArtifactCacheEntry], None]) -> None:
+    cache = ArtifactCache()
+    entry = ArtifactCacheEntry(artifact_id=uuid4(), state=MESIState.SHARED, local_version=1)
+    cache.put(entry.artifact_id, entry)
+    other = threading.Thread(target=change, args=(cache, entry), daemon=True)
+    with cache.lock:
+        other.start()
+        other.join(0.05)
+        assert other.is_alive()
+    other.join(10)
+    assert not other.is_alive()

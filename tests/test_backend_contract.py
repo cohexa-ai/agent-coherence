@@ -28,8 +28,14 @@ Protocol edit cannot move the goalposts this test guards (the same discipline
 from __future__ import annotations
 
 import re
+from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
 
 from ccs.coordinator.backend_contract import (
+    BACKEND_SOURCED_LIVENESS,
     EFFECT_CLASSIFICATION,
     MEMBER_CLASSIFICATION,
     R9_ATOMIC_BOUNDARY,
@@ -41,8 +47,10 @@ from ccs.coordinator.backend_contract import (
     STATELESSNESS_INVENTORY,
     TIER_DECLARATIONS,
     Disposition,
+    LivenessSource,
     MemberClass,
     Tier,
+    is_liveness_record,
 )
 
 # The 80-member expected surface, imported from the parity test's FROZEN
@@ -254,6 +262,15 @@ def test_tier_declarations_cover_both_tiers() -> None:
     assert TIER_DECLARATIONS[Tier.TIER_2].ha_qualifies is False
 
 
+def test_tier_1_decides_a_version_cas_per_artifact() -> None:
+    """Tier 2's text says so in its first words. Tier 1's has to say it too: a
+    version kept for a whole workspace would refuse writers of other files."""
+    assert (
+        "A version CAS is decided per artifact, never per workspace, and a refused one moves nothing."
+        in TIER_DECLARATIONS[Tier.TIER_1].backend_must_provide
+    )
+
+
 # ---------------------------------------------------------------------------
 # R9 atomic boundary — fence admit-on-absent reproduced exactly
 # ---------------------------------------------------------------------------
@@ -290,6 +307,46 @@ def test_r9_reference_semantics_include_the_same_lock_sweep() -> None:
     note = R9_ATOMIC_BOUNDARY.liveness_eviction_note.lower()
     assert "separate" in note and "sweep" in note
     assert "not read inside commit_cas" in note
+    # True of a backend that keeps the time as well: it sweeps by itself.
+    assert "a commit compares no stamp with a clock" in note
+    assert "where the backend keeps the time" in note
+
+
+def test_r9_names_two_constructions_that_are_not_the_atomic_step() -> None:
+    """One UPDATE guarded by the version decides its other checks on an old
+    snapshot, and a merge gives each of the three values a winner of its own.
+    The first names the test that shows it, which has to exist."""
+    single_update, merge = R9_ATOMIC_BOUNDARY.anti_patterns
+    for phrase in (
+        "UPDATE ... WHERE version = ?", "Its version check is atomic", "READ COMMITTED",
+        "the holder check misses a grant", "the check for a reclaimed claim misses a reclaim",
+        "PostgreSQL 18 manual, 13.2.1", "(7.8.4)",
+    ):
+        assert phrase in single_update, phrase
+    test, path = re.search(r"(test_\w+) shows in (tests/\S+\.py)\.", single_update).groups()
+    assert f"def {test}(" in (Path(__file__).parent.parent / path).read_text(encoding="utf-8")
+
+    assert "CRDT" in merge and "last writer wins" in merge
+    assert "for the version, the grant state or the owner generation" in merge
+
+
+@pytest.mark.parametrize(
+    ("member", "states"),
+    [
+        ("abort_guard", "each call made inside it is a transaction of its own"),
+        ("get_state_map", "a grant that would make a second writer is refused by a unique index"),
+        ("get_state_map", "of two coordinators asked for a free file one is refused, naming the other's writer"),
+        ("get_state_map", "A fetch still reads it and grants in a later call"),
+        ("get_transfer_record", "a giver whose handoff landed through another coordinator is refused"),
+        ("get_transfer_record", "A compare-and-swap commit still reads the record first and lands in a later call"),
+        ("close", "the Postgres registry opens no new connection for it"),
+    ],
+)
+def test_the_contract_states_what_the_postgres_registry_does(member: str, states: str) -> None:
+    """``abort_guard`` orders the callers of one registry, so the two checks
+    the service makes inside it say what a second coordinator can do to them.
+    ``close`` is terminal on every registry that has it."""
+    assert states in MEMBER_CLASSIFICATION[member].rationale
 
 
 # ---------------------------------------------------------------------------
@@ -297,20 +354,80 @@ def test_r9_reference_semantics_include_the_same_lock_sweep() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_r18_liveness_source_names_shipped_source_as_non_ha() -> None:
-    """R18: the shipped source is caller-supplied logical ticks under a single
-    coordinator; it does NOT survive N coordinators."""
-    assert R18_LIVENESS_SOURCE.conforming_sources
+def test_r18_states_whose_clock_and_what_a_backend_must_meet() -> None:
+    """R18: the caller-tick source is one coordinator's clock; a backend that
+    keeps the time takes durations and never an instant; a lease of its own
+    conforms only under a stated condition."""
     assert "caller-supplied" in R18_LIVENESS_SOURCE.shipped_source.lower()
     assert "single coordinator" in R18_LIVENESS_SOURCE.shipped_source.lower()
+    assert "the store's own clock" in BACKEND_SOURCED_LIVENESS.shipped_source.lower()
+    for record in (R18_LIVENESS_SOURCE, BACKEND_SOURCED_LIVENESS):
+        requirement = record.requirement.lower()
+        assert "a caller sends durations, never instants" in requirement
+        assert "not stored and not compared" in requirement
+        assert "never recomputed from a clock" in requirement
+        (lease,) = [source for source in record.conforming_sources if "lease" in source]
+        assert "only" in lease and "survives_authority_failover = True" in lease
+        assert "LivenessSourceMismatch" in record.non_conforming
+
+
+@pytest.mark.parametrize(
+    ("value", "is_record"),
+    [
+        (R18_LIVENESS_SOURCE, True),
+        (BACKEND_SOURCED_LIVENESS, True),
+        (None, False),
+        (LivenessSource.CALLER_TICKS, False),
+        (SimpleNamespace(source=LivenessSource.CALLER_TICKS, survives_authority_failover=False), False),
+        (replace(R18_LIVENESS_SOURCE, source="caller_ticks"), False),
+        (replace(R18_LIVENESS_SOURCE, survives_authority_failover=None), False),
+        (replace(R18_LIVENESS_SOURCE, survives_authority_failover=1), False),
+    ],
+    ids=["caller-ticks", "backend-sourced", "none", "a-bare-source", "a-look-alike", "untyped-source", "unstated", "not-a-bool"],
+)
+def test_only_a_whole_record_counts_as_a_liveness_declaration(value: object, is_record: bool) -> None:
+    assert is_liveness_record(value) is is_record
 
 
 def test_r12_epoch_backend_is_monotonic_int_local_stays_uuid() -> None:
-    """R12: backend epoch is a monotonic-increasing integer; the shipped local
-    epoch stays an opaque uuid4 string; the migration is deferred."""
+    """R12: a backend's epoch is an integer that only rises; the shipped local
+    epoch stays an opaque uuid4 string."""
     assert "monotonic" in R12_EPOCH.backend_contract.lower()
     assert "uuid4" in R12_EPOCH.shipped_local.lower()
-    assert "deferred" in R12_EPOCH.migration_scope.lower()
+
+
+def test_r12_names_every_event_that_advances_the_epoch_and_what_does_not() -> None:
+    """The one event a shipped registry carries out is the explicit advance,
+    and the text says so for each of the others."""
+    assert [event for event, _ in R12_EPOCH.advancing_events] == [
+        "an explicit advance",
+        "a second coordinator taking over a tenant",
+        "another server taking over the store",
+    ]
+    explicit, *others = (what for _, what in R12_EPOCH.advancing_events)
+    assert "advance_epoch" in explicit and "PostgresArtifactRegistry" in explicit
+    assert all("No shipped registry does this" in what for what in others)
+    assert "read again" in R12_EPOCH.advance_cost
+    assert "PostgresArtifactRegistry compares it in the step that commits" in R12_EPOCH.advance_cost
+    assert "names none, and an advance does not stop it" in R12_EPOCH.advance_cost
+    for not_one in ("restart", "reconnect", "first bind"):
+        assert not_one in R12_EPOCH.backend_contract, not_one
+
+
+def test_r12_states_the_rule_after_a_restore_beside_its_limits() -> None:
+    assert "advance every tenant's epoch once" in R12_EPOCH.restore_rule
+    assert "clock was set back" in R12_EPOCH.restore_rule
+    assert "runs behind the clock of the server that gave them out" in R12_EPOCH.restore_rule
+    assert "one a second" in R12_EPOCH.restore_rule
+
+
+def test_r12_a_token_the_store_never_issued_is_neither_stale_nor_absent() -> None:
+    """Moving a workspace from SQLite leaves its clients holding a uuid4
+    label, and upgrading a Postgres store leaves them its id. No comparison
+    with a number can call either older."""
+    for unissued in ("uuid4 label", "the store's own id", "a number above the store's own"):
+        assert unissued in R12_EPOCH.unissued_token, unissued
+    assert "neither stale nor absent" in R12_EPOCH.unissued_token
 
 
 def test_r13_content_posture_is_hash_only_with_declared_retention() -> None:
