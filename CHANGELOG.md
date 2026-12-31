@@ -466,6 +466,17 @@ Also check these, where they apply to you (each is under **Fixed**):
 
 ### Fixed
 
+- **A first Postgres start that finds the workspace already pinned is refused
+  instead of replacing the pin ([#800](https://github.com/cohexa-ai/agent-coherence/issues/800)).**
+  When `.coherence` was removed and recreated while a first Postgres start was
+  being built, a second first start could pin the workspace too, and the last
+  pin written won, so one start served from a tenant the pin no longer named.
+  The pin is now published without replacing an existing one, and a start
+  that finds a pin already there is refused `store_refused` with that pin
+  unchanged. On a file system without hard links the pin is created
+  exclusively at its final name and written, so a reader could briefly see an
+  empty file while it is written; the reader retries that window briefly.
+
 - **`gate()`, `check_fence()` and `swg_gate` hold on a file whose content the
   coordinator has never recorded.** The coordinator holds no content for a file
   it first met without a hash: a Bash command that reads it in a Claude Code

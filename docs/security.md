@@ -890,13 +890,18 @@ Postgres ([The workspace pin](guide.md#the-workspace-pin)).
 |---|---|---|---|
 | Backend pin | `<workspace>/.coherence/registry-backend.json` | `0600` | The pin's format, `postgres`, the workspace's tenant, the workspace root as the disk spells it, a host stamp (the SHA-256 of the machine id and the hostname, never either one) and the bound store's id. Never the URL, the user or the password |
 
-A start writes it through a private temporary file renamed into place, syncing
-both, so a reader finds no pin or the whole pin. It is never rewritten, and
-nothing in the library removes it. A start reads it without following a
-link, and refuses one that is a link, not a regular file, or not exactly a
-pin it would write (`pin_unreadable`). The store's id is the one every
-coordinator reads from the store at bind; it names the store and grants
-nothing.
+A start publishes it through a private temporary file without replacing an
+existing pin, syncing the file and its directory, so a first start that finds
+a pin already there is refused `store_refused` and the pin is left unchanged.
+On the hard-link publish path a reader finds no pin or the whole pin. On a
+file system that refuses hard links the pin is created exclusively at its
+final name and then written, so a reader could briefly see an empty file
+while it is written; the reader retries that window briefly before refusing
+it (`pin_unreadable`). It is never rewritten, and nothing in the library
+removes it. A start reads it without following a link, and refuses one that
+is a link, not a regular file, or not exactly a pin it would write
+(`pin_unreadable`). The store's id is the one every coordinator reads from
+the store at bind; it names the store and grants nothing.
 
 ### Effect-outcome records
 
