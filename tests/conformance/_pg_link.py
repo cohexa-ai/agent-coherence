@@ -226,6 +226,7 @@ class FaultyLink:
             raise EOFError
         client.sendall(b"S")
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
         context.load_cert_chain(self.tls.certificate, self.tls.key)
         return context.wrap_socket(client, server_side=True)
 
@@ -236,8 +237,10 @@ class FaultyLink:
         server.sendall(_ASKS_FOR_TLS)
         if _exactly(server, 1) != b"S":
             raise EOFError
+        context = ssl.create_default_context(cafile=self.tls.ca)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
         try:
-            return ssl.create_default_context(cafile=self.tls.ca).wrap_socket(server, server_hostname=self.server[0])
+            return context.wrap_socket(server, server_hostname=self.server[0])
         except ssl.SSLCertVerificationError as error:
             # This relay can never work. ``close`` has to know it before the client's link ends.
             self._errors.append(error)

@@ -730,6 +730,7 @@ def _serve_one(plain: socket.socket, context: ssl.SSLContext, seen: list[bytes])
 def server(certificates: Path) -> Iterator[Any]:
     """Where a server for one connection listens, and what it was sent."""
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.load_cert_chain(certificates / "server.pem", certificates / "server.key")
     listener = socket.create_server(("127.0.0.1", 0))
     seen: list[bytes] = []
@@ -748,10 +749,12 @@ def server(certificates: Path) -> Iterator[Any]:
 
 def _log_in(port: int, ca: Path) -> bytes:
     """What a client gets for one query, after a login with a password through the relay."""
+    context = ssl.create_default_context(cafile=ca)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
     with socket.create_connection(("127.0.0.1", port), timeout=10) as plain:
         plain.sendall(bytes.fromhex("0000000804d2162f"))
         assert _read(plain, 1) == b"S"
-        with ssl.create_default_context(cafile=ca).wrap_socket(plain, server_hostname="127.0.0.1") as link:
+        with context.wrap_socket(plain, server_hostname="127.0.0.1") as link:
             link.sendall((12).to_bytes(4, "big") + b"startup!")
             assert _frame(link) == _login(_ASKS)
             link.sendall(_typed(b"p", b"first"))
