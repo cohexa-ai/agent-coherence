@@ -1345,6 +1345,7 @@ MUST_PASS = frozenset(
         (_LOST, "test_a_commit_that_landed_is_a_win_after_the_caller_gave_up"),
         (_LOST, "test_a_late_win_does_not_make_the_committer_current_again[commit_cas]"),
         (_LOST, "test_a_late_win_does_not_make_the_committer_current_again[commit_held]"),
+        (_PAR, "test_a_commit_is_decided_once_whatever_the_answer_on_postgres"),
         # the coordinator epoch: the kit's scenarios, and clients of a coordinator
         (_PAR, "test_no_commit_misses_an_advance_of_the_coordinator_epoch_on_postgres"),
         (_PAR, "test_a_commit_without_an_epoch_is_refused_where_one_is_required_on_postgres"),

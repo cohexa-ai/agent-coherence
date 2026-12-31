@@ -154,6 +154,9 @@ gives each command.
   advances the number, `assert_absent_epoch_rejected_on_routed_write` commits without
   one, and `assert_unissuable_comparand_is_rejected` names numbers the store never
   gave out. No other registry has to run them.
+- **The conformance kit can check that a registry sends a commit once**
+  (`assert_arbitration_path_has_zero_retries`), for a backend whose store can count
+  the commits it was asked to decide.
 
 ### Changed
 

@@ -11925,6 +11925,13 @@ scenarios register the same file names.
   is a `StoreClockArm`: `open_registry`, a callable that pickles and opens a
   registry on the same store, and `set_heartbeat_back(agent_id, seconds)`,
   which moves an agent's last heartbeat earlier in the store itself.
+- `assert_arbitration_path_has_zero_retries(factory, commits_decided)` is only
+  for a backend whose store can count the commits it was asked to decide.
+  `commits_decided()` reads that number from the store: every commit that reached
+  it, whatever refused it, and one that failed. One commit that wins, one off an
+  old version and one against another agent's write grant must each add one, through
+  `commit_cas`, `commit_cas_if_basis` and `commit_all`: a registry that sends a
+  refused commit again by itself fails.
 - Three scenarios are only for a registry whose store compares the coordinator
   epoch a commit names, and says so with `compares_coordinator_epoch = True`.
   Such a registry offers `current_epoch()`, `advance_epoch(reason)` and
