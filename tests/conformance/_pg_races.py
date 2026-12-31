@@ -14,12 +14,14 @@ shipped store a race that never overlapped ends just like one that did. So
 contender needs, each contender is seen waiting for it from the server's side,
 and only then does the transaction commit. A contender that returns while the
 lock is held refutes the test, and one never seen waiting cannot tell; both
-fail.
+fail. :func:`held_in_turn` does the same for calls that must arrive one after
+the other.
 
 :func:`weaken` removes one leg of the shipped commit decision from a store, and
 :func:`weaken_held_commit` one check of the commit under a write grant. The
 shipped binding runs on it unchanged, so a test can show that the leg, and not
-something else, refuses a write.
+something else, refuses a write. :func:`weaken_sweep` takes the anchor's lock
+from the store's sweep.
 """
 
 from __future__ import annotations
@@ -38,11 +40,12 @@ from uuid import UUID, uuid4
 import pytest
 
 from ccs.coordinator.postgres._arbitration import _TransitionFlags
-from ccs.coordinator.postgres._vocab import _epoch_check
+from ccs.coordinator.postgres._vocab import _EPOCH_LOCK_KEY_SQL, GRANT_TRANSITION_FUNCTION, _epoch_check
 from ccs.coordinator.postgres.provisioning import DECIDE_FUNCTION, render_provisioning_sql
 from ccs.coordinator.postgres.registry import PostgresArtifactRegistry, PostgresRegistryConfig
+from ccs.coordinator.registry_protocol import HeldCommitRequest
 from ccs.core.states import MESIState
-from ccs.core.types import Artifact
+from ccs.core.types import Artifact, CommitAllEntry, EpochClaim, MultiCommitConflict, MultiCommitResult
 from ccs.testing.process_harness import ContenderSpec, ProcessRaceHarness, run_in_subprocess
 from tests.coordinator._pg_app_role import AppRoleStore, app_role_store, owner_dsn
 
@@ -75,6 +78,17 @@ FENCE_LEG = """\
         outcome := 'stale_read_generation'; RETURN;
     END IF;
 """
+# The statement with which a sweep and the transition it calls lock the anchor,
+# and the same one taking no lock.
+ANCHOR_WRITE = """\
+    UPDATE anchor SET forced_writes = forced_writes + 1
+        WHERE tenant_id = p_tenant_id AND artifact_id = p_artifact_id;
+"""
+ANCHOR_READ = """\
+    PERFORM 1 FROM anchor
+        WHERE tenant_id = p_tenant_id AND artifact_id = p_artifact_id;
+"""
+UNLOCKED_TRANSITION = f"{GRANT_TRANSITION_FUNCTION}_unlocked"
 # The indent of the coordinator epoch's comparison in each of the store's commits.
 _EPOCH_CHECK_AT = {DECIDE_FUNCTION: 4, "commit_held": 4, "commit_all": 8}
 
@@ -105,10 +119,14 @@ def function_without_epoch_check(name: str, schema: str) -> str:
 
 
 def _without(leg: str, shipped: str) -> str:
+    return _with_instead("", leg, shipped)
+
+
+def _with_instead(new: str, leg: str, shipped: str) -> str:
     found = shipped.count(leg)
     if found != 1:
         raise ValueError(f"the leg is in the shipped function {found} times, not once")
-    return shipped.replace(leg, "").replace("CREATE FUNCTION", "CREATE OR REPLACE FUNCTION", 1)
+    return shipped.replace(leg, new).replace("CREATE FUNCTION", "CREATE OR REPLACE FUNCTION", 1)
 
 
 # --- the store -------------------------------------------------------------------------
@@ -256,6 +274,19 @@ def weaken_epoch_check(store: RaceStore, function: str) -> None:
         conn.execute(function_without_epoch_check(function, store.roles.schema))
 
 
+def weaken_sweep(store: RaceStore) -> None:
+    """Let the store's sweep read the anchor where it writes it, so that the
+    anchor's lock no longer makes it wait. The transition it calls writes the
+    anchor too, so the sweep gets a copy that does not; every other caller
+    keeps the shipped one."""
+    schema, transition = store.roles.schema, GRANT_TRANSITION_FUNCTION
+    unlocked = _with_instead(ANCHOR_READ, ANCHOR_WRITE, shipped_function(transition, schema))
+    sweep = _with_instead(ANCHOR_READ, ANCHOR_WRITE, shipped_function("sweep_pair", schema))
+    with store.owner() as conn:
+        conn.execute(_with_instead(f"{schema}.{UNLOCKED_TRANSITION}(", f"{schema}.{transition}(", unlocked))
+        conn.execute(_with_instead(f"PERFORM {UNLOCKED_TRANSITION}(", f"PERFORM {transition}(", sweep))
+
+
 # --- contenders ------------------------------------------------------------------------
 
 
@@ -282,6 +313,47 @@ class Commit:
             artifact_id=self.artifact, agent_id=self.agent, expected_version=read.version, content="",
             content_hash=self.agent.hex,
         )
+
+
+COMMIT_CALLS = ("commit_cas", "commit_cas_if_basis", "commit_all", "commit_held")
+
+
+@dataclass(frozen=True)
+class CommitCall:
+    """A commit of one file through one of the store's four calls, off version
+    1 unless said otherwise."""
+
+    call: str
+    artifact: UUID
+    agent: UUID
+    claim: EpochClaim | None = None
+    version: int = 1
+
+    def send(self, registry: PostgresArtifactRegistry) -> Any:
+        """The version it landed, or the refusal the call answered. A refusal
+        that the binding raises is raised."""
+        target = {"artifact_id": self.artifact, "agent_id": self.agent}
+        given = {"expected_version": self.version, "content_hash": "new"}
+        if self.call == "commit_held":
+            registry.commit_held(HeldCommitRequest(**target, identity=self.agent, **given), epoch_claim=self.claim)
+            return self.version + 1
+        if self.call == "commit_all":
+            batch = {self.artifact: CommitAllEntry(**given)}
+            return version_or_refusal(registry.commit_all(self.agent, batch, epoch_claim=self.claim), self.artifact)
+        if self.call == "commit_cas_if_basis":
+            basis = {self.artifact: self.version}
+            answer = registry.commit_cas_if_basis(basis, **target, **given, epoch_claim=self.claim)
+            return version_or_refusal(answer, self.artifact)
+        return version_or_refusal(registry.commit_cas(**target, **given, epoch_claim=self.claim), self.artifact)
+
+
+def version_or_refusal(answer: Any, artifact: UUID) -> Any:
+    """What a commit answered for one file: the version it landed, or its refusal."""
+    if isinstance(answer, MultiCommitResult):
+        return answer.versions[artifact]
+    if isinstance(answer, MultiCommitConflict):
+        return answer.per_artifact[artifact]
+    return answer[0].version if isinstance(answer, tuple) else answer
 
 
 @dataclass(frozen=True)
@@ -371,6 +443,15 @@ def agent_row_of(store: RaceStore, artifact: UUID, agent: UUID) -> Hold:
     )
 
 
+def epoch_lock_of(store: RaceStore) -> Hold:
+    """The lock that an advance of the coordinator epoch holds. A commit that
+    names a number, or has to, takes it after its other checks and before it
+    writes the new version. Any other commit does not take it, and no sweep
+    does."""
+    key = _EPOCH_LOCK_KEY_SQL.format(sch=store.roles.schema).replace("p_tenant_id", "%s::text")
+    return Hold(f"SELECT pg_advisory_xact_lock({key})", (TENANT,))
+
+
 def commit_by(store: RaceStore, artifact: UUID, agent: UUID) -> Hold:
     """The agent's commit off version 1, as :class:`Commit` makes it."""
     return Hold(
@@ -428,6 +509,28 @@ def race_behind(store: RaceStore, hold: Hold, calls: Sequence[Call]) -> list[Ans
         require_waiting_behind(store, holder, names, race)
         holder.commit()
         return race.result()
+
+
+@contextmanager
+def held_in_turn(store: RaceStore, hold: Hold, calls: Sequence[Call]) -> Iterator[list[Future]]:
+    """Each call from a process of its own, sent once the one before it is seen
+    waiting behind ``hold``. All of them wait while the body runs. Then
+    ``hold`` commits, and each future has its call's :class:`Answer`."""
+    names = [f"turn{place}_{uuid4().hex[:12]}" for place in range(len(calls))]
+    with ThreadPoolExecutor(len(calls)) as pool, store.owner(autocommit=False) as holder:
+        holder.execute(*hold)
+        sent: list[Future] = []
+        for name, call in zip(names, calls, strict=True):
+            sent.append(pool.submit(run_alone, store, call, name))
+            require_waiting_behind(store, holder, names[: len(sent)], sent[-1])
+        yield sent
+        holder.commit()
+
+
+def run_alone(store: RaceStore, call: Call, name: str = "") -> Answer:
+    """One call from a process of its own, its connection named ``name``."""
+    (answer,) = run([ContenderSpec(contend, (store.opener(name), call))])
+    return answer
 
 
 def require_waiting_behind(store: RaceStore, holder: Any, names: list[str], race: Future) -> None:

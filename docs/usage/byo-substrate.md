@@ -452,6 +452,7 @@ pytest -m real_substrate -n 0 \
   tests/conformance/test_pg_epoch.py \
   tests/conformance/test_pg_epoch_compare.py \
   tests/conformance/test_pg_fan_in.py \
+  tests/conformance/test_pg_generation_bump_race.py \
   tests/conformance/test_pg_three_leg_negative_controls.py \
   tests/conformance/test_pg_tier1.py \
   tests/conformance/test_tier_honesty.py \
@@ -490,10 +491,11 @@ reads the run's JUnit report and fails the job unless:
   cross-process coordinator cases run with the coordinator's state in Postgres,
   the tests of the [coordinator epoch](../guide.md#the-coordinator-epoch), and the
   races on the coordinator's Postgres store, most of them between separate processes:
-  commits off one version, a commit against a new write grant, 8 and 16 sessions
-  on one artifact, as many asking for one free file, a giver's write that arrives
-  after its handoff, a write and a read that arrive, each on a connection of its
-  own, during a commit under a write grant, a commit ended by the statement
+  commits off one version, a commit against a new write grant, a commit
+  against the sweep that ends its grant, 8 and 16 sessions on one artifact, as
+  many asking for one free file, a giver's write that arrives after its
+  handoff, a write and a read that arrive, each on a connection of its own,
+  during a commit under a write grant, a commit ended by the statement
   timeout, and a control for each check of the commit decision, of the write
   grant and of the commit under it, where a store without that check, or with
   the check in a call of its own, admits the write the real one refuses. These
