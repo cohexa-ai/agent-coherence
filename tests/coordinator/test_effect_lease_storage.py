@@ -481,6 +481,23 @@ class TestWriteFences:
         assert store.get_effect_record(KEY).state == EFFECT_STATE_UNKNOWN
         assert _lease_columns(store) == columns
 
+    def test_the_takeover_of_a_settled_key(self, store, monkeypatch, clock) -> None:
+        attempt = leased(store)
+        unsettled = store.get_effect_record(KEY)
+        settle_attempt(store, attempt.attempt_id)
+        settled = store.get_effect_record(KEY)
+        columns = _lease_columns(store)
+        clock.now += 31
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "_read_effect_record", lambda _key: unsettled)
+            assert store.effect_takeover(KEY, taker=TAKER).lease_remaining == TTL
+            clock.now += 31
+            with pytest.raises(RuntimeError):
+                store.effect_takeover(KEY, taker=TAKER)
+        assert store.get_effect_record(KEY) == settled
+        assert settled.state != EFFECT_STATE_UNKNOWN
+        assert _lease_columns(store) == columns
+
 
 def test_a_begin_whose_commit_raised_leaves_the_key_held(store, clock) -> None:
     """The caller does not know its attempt id, so the key waits one full lease
