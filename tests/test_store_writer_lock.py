@@ -21,6 +21,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
 
@@ -243,17 +244,20 @@ def _has_open(path: Path) -> bool:
     return False
 
 
-def _opens_in_a_thread(db: Path) -> bool:
-    opener = threading.Thread(target=lambda: SqliteArtifactRegistry(db).close(), daemon=True)
-    opener.start()
-    opener.join(10)
-    return not opener.is_alive()
+def _ends_in_a_thread(work: Callable[[], None]) -> bool:
+    worker = threading.Thread(target=work, daemon=True)
+    worker.start()
+    worker.join(10)
+    return not worker.is_alive()
 
 
 @pytest.mark.filterwarnings("ignore::DeprecationWarning")  # fork() beside xdist's threads
 def test_a_child_forked_during_an_open_has_no_copy_of_the_lock(tmp_path: Path, monkeypatch) -> None:
     """Another thread has opened the lock file and not yet recorded it. Parent
-    and child can both open stores afterwards."""
+    and child can both lock stores afterwards.
+
+    The child opens no store: it was forked beside a thread that goes on into
+    SQLite, and can have a copy of a mutex of SQLite's that nobody frees."""
     db, opened = tmp_path / "state.db", threading.Event()
     open_lock_file = sqlite_registry._open_lock_file
 
@@ -273,12 +277,13 @@ def test_a_child_forked_during_an_open_has_no_copy_of_the_lock(tmp_path: Path, m
         try:
             signal.alarm(20)
             has_a_copy = _has_open(writer_lock_path(db))
-            status = 0 if not has_a_copy and _opens_in_a_thread(tmp_path / "child.db") else 1
+            can_lock = _ends_in_a_thread(lambda: sqlite_registry._take_writer_lock(tmp_path / "child.db").release())
+            status = 0 if can_lock and not has_a_copy else 1
         finally:
             os._exit(status)
     assert os.waitpid(pid, 0)[1] == 0
     opener.join(20)
-    assert _opens_in_a_thread(db)
+    assert _ends_in_a_thread(lambda: SqliteArtifactRegistry(db).close())
 
 
 def test_a_dead_parents_lock_does_not_survive_in_its_forked_child(tmp_path: Path) -> None:
