@@ -331,6 +331,7 @@ _NOTED = Outcome("noted")
         ({"ordinary": replace(LANDED, told="none")}, REFUTED),
         ({"checked": replace(_fence.OLD_GENERATION, version=1, content="its own")}, REFUTED),
         ({"checked": replace(_fence.OLD_GENERATION, content="other")}, REFUTED),
+        ({"ordinary": Outcome("none", content="other")}, REFUTED),
         # Told of a commit that the store does not have.
         ({"ordinary": _FALSE_SUCCESS}, REFUTED),
         ({"ordinary": _NOTED}, CANNOT_TELL),
