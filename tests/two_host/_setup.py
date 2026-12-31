@@ -17,8 +17,9 @@ import re
 import secrets
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
+from urllib.parse import urlsplit
 
 from ccs.coordinator.postgres.provisioning import render_provisioning_sql
 from tests.two_host._hosts import Agent, Hidden, Host, HostFailed
@@ -42,6 +43,23 @@ class Store:
         """What selects this store for the coordinator on ``host``, its connection named for the host."""
         url = self.url.reveal().replace("%s", f"{host.folder}/certs/ca.pem") + f"application_name={host.label}"
         return {"CCS_REMOTE_COORDINATOR": "1", "CCS_REGISTRY_URL": url, "CCS_REGISTRY_SCHEMA": self.schema}
+
+    @property
+    def server(self) -> tuple[str, int]:
+        """Where the server listens."""
+        at = urlsplit(self.url.reveal())
+        return at.hostname, at.port or 5432
+
+    @property
+    def tls(self) -> bool:
+        return "sslmode=verify-full" in self.url.reveal()
+
+    def behind(self, address: str, port: int) -> Store:
+        """The same store, for a coordinator that reaches it through a relay there.
+        The relay reads what it passes on, so a link without its certificate has to be plain."""
+        url = self.url.reveal() + ("" if self.tls else "sslmode=disable&gssencmode=disable&")
+        login = urlsplit(url).netloc
+        return replace(self, url=Hidden(url.replace(login, f"{login.rpartition('@')[0]}@{address}:{port}", 1)))
 
 
 def mint(hosts: tuple[Host, Host]) -> None:
@@ -144,10 +162,15 @@ class Coordinators:
             arg |= {"bind": host.address.reveal(), "certificate": f"{certs}/server.pem", "key": f"{certs}/server.key"}
         return self.agent(host, "serve", **arg)
 
-    def client(self, on: Host, role: str, at: Host) -> Agent:
+    @property
+    def pin(self) -> dict[str, str]:
+        """The first coordinator's pin, which a second one's names."""
+        return self.coordinators[self.hosts[0].label].hello["pin"].reveal()
+
+    def client(self, on: Host, role: str, at: Host, **more: Any) -> Agent:
         """A client on one host of the coordinator on another."""
         hello = self.coordinators[at.label].hello
-        arg = {"address": at.address.reveal(), "port": hello["port"], "secret": hello["secret"].reveal()}
+        arg = {"address": at.address.reveal(), "port": hello["port"], "secret": hello["secret"].reveal(), **more}
         if self._tls:
             arg |= {"ca": f"{on.folder}/certs/ca.pem"}
         return self.agent(on, role, root=f"{on.folder}/{role}-{self._tag}", **arg)
@@ -175,11 +198,6 @@ class Pair(Coordinators):
         self.start(first)
         self.start(second, first=self.pin)
         self.drivers = {on.label: self.client(on, "drive", at) for on, at in ((first, second), (second, first))}
-
-    @property
-    def pin(self) -> dict[str, str]:
-        """The first coordinator's pin, which the second one's names."""
-        return self.coordinators[self.hosts[0].label].hello["pin"].reveal()
 
 
 @contextmanager

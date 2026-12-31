@@ -28,7 +28,7 @@ from __future__ import annotations
 import datetime
 import os
 import secrets
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -136,9 +136,11 @@ def both_hosts() -> Iterator[Run]:
 
 
 @contextmanager
-def store_of(run: Run) -> Iterator[tuple[Agent, Hidden]]:
+def store_of(
+    run: Run, certificates: Callable[[tuple[Host, Host]], None] = mint
+) -> Iterator[tuple[Agent, Hidden]]:
     """This run's own Postgres server on the first host: its owner, and the way in for coordinators."""
-    mint(run.hosts)
+    certificates(run.hosts)
     with own_server(run.hosts) as (dsn, url):
         owner = Agent(run.hosts[0], "hold", owner=dsn)
         try:
