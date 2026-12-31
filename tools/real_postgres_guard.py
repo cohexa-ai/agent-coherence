@@ -63,6 +63,7 @@ _TIER1 = "tests.conformance.test_pg_tier1"
 _LEGS = "tests.conformance.test_pg_three_leg_negative_controls"
 _EPOCH = "tests.conformance.test_pg_epoch"
 _COMPARE = "tests.conformance.test_pg_epoch_compare"
+_BUMP = "tests.conformance.test_pg_generation_bump_race"
 _FAN = "tests.conformance.test_pg_fan_in"
 _PAIR = "tests.two_host.test_one_machine"
 _EFF = "tests.coordinator.test_registry_parity.TestEffectRecordContract"
@@ -1221,6 +1222,32 @@ MUST_PASS = frozenset(
         # A restore's registration under the number its status call answered.
         (_COMPARE, "test_a_restore_from_before_an_advance_registers_nothing"),
         (_COMPARE, "test_the_stores_commit_refuses_a_restore_that_an_advance_overtakes"),
+        # A sweep that ends a write grant, against the holder's own commit.
+        (_BUMP, "test_a_call_that_waited_sees_all_that_the_first_one_did[commit_cas-commit]"),
+        (_BUMP, "test_a_call_that_waited_sees_all_that_the_first_one_did[commit_cas-commit-naming-the-epoch]"),
+        (_BUMP, "test_a_call_that_waited_sees_all_that_the_first_one_did[commit_cas-reclaim]"),
+        (_BUMP, "test_a_call_that_waited_sees_all_that_the_first_one_did[commit_cas_if_basis-commit]"),
+        (_BUMP, "test_a_call_that_waited_sees_all_that_the_first_one_did[commit_cas_if_basis-commit-naming-the-epoch]"),
+        (_BUMP, "test_a_call_that_waited_sees_all_that_the_first_one_did[commit_cas_if_basis-reclaim]"),
+        (_BUMP, "test_a_call_that_waited_sees_all_that_the_first_one_did[commit_all-commit]"),
+        (_BUMP, "test_a_call_that_waited_sees_all_that_the_first_one_did[commit_all-commit-naming-the-epoch]"),
+        (_BUMP, "test_a_call_that_waited_sees_all_that_the_first_one_did[commit_all-reclaim]"),
+        (_BUMP, "test_a_call_that_waited_sees_all_that_the_first_one_did[commit_held-commit]"),
+        (_BUMP, "test_a_call_that_waited_sees_all_that_the_first_one_did[commit_held-commit-naming-the-epoch]"),
+        (_BUMP, "test_a_call_that_waited_sees_all_that_the_first_one_did[commit_held-reclaim]"),
+        (_BUMP, "test_bump_vs_arbitration_two_serialisations_only[commit_cas]"),
+        (_BUMP, "test_bump_vs_arbitration_two_serialisations_only[commit_cas_if_basis]"),
+        (_BUMP, "test_bump_vs_arbitration_two_serialisations_only[commit_all]"),
+        (_BUMP, "test_bump_vs_arbitration_two_serialisations_only[commit_held]"),
+        (_BUMP, "test_mutant_unserialised_bump_admits_zombie[commit_cas]"),
+        (_BUMP, "test_mutant_unserialised_bump_admits_zombie[commit_cas_if_basis]"),
+        (_BUMP, "test_mutant_unserialised_bump_admits_zombie[commit_all]"),
+        (_BUMP, "test_mutant_unserialised_bump_admits_zombie[commit_held]"),
+        (_BUMP, "test_the_forced_race_refutes_a_sweep_that_takes_no_lock[commit_cas]"),
+        (_BUMP, "test_the_forced_race_refutes_a_sweep_that_takes_no_lock[commit_cas_if_basis]"),
+        (_BUMP, "test_the_forced_race_refutes_a_sweep_that_takes_no_lock[commit_all]"),
+        (_BUMP, "test_the_forced_race_refutes_a_sweep_that_takes_no_lock[commit_held]"),
+        (_BUMP, "test_pair_untearable_under_race"),
         # the coordinator epoch: the kit's scenarios, and clients of a coordinator
         (_PAR, "test_no_commit_misses_an_advance_of_the_coordinator_epoch_on_postgres"),
         (_PAR, "test_a_commit_without_an_epoch_is_refused_where_one_is_required_on_postgres"),

@@ -931,6 +931,7 @@ REAL_PG_FILES = frozenset(
         "tests/conformance/test_pg_epoch.py",
         "tests/conformance/test_pg_epoch_compare.py",
         "tests/conformance/test_pg_fan_in.py",
+        "tests/conformance/test_pg_generation_bump_race.py",
         "tests/conformance/test_pg_three_leg_negative_controls.py",
         "tests/conformance/test_pg_tier1.py",
         "tests/conformance/test_tier_honesty.py",

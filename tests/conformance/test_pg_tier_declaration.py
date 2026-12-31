@@ -233,6 +233,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 _RACES = "tests/conformance/test_pg_tier1.py"
 _FAN_IN = "tests/conformance/test_pg_fan_in.py"
 _LEGS = "tests/conformance/test_pg_three_leg_negative_controls.py"
+_BUMP = "tests/conformance/test_pg_generation_bump_race.py"
 _REGISTRY = "tests/coordinator/test_postgres_registry.py"
 _SHARED = "tests/coordinator/test_registry_parity.py"
 
@@ -253,6 +254,10 @@ _PROVED_ON_A_SERVER = {
         f"{_SHARED}::test_a_basis_compared_in_an_earlier_call_is_caught_on_postgres",
     ),
     "a-reclaimed-writer-is-refused": (f"{_LEGS}::test_real_binding_passes_both_controls",),
+    "a-reclaim-and-a-commit-take-turns": (
+        f"{_BUMP}::test_a_call_that_waited_sees_all_that_the_first_one_did",
+        f"{_BUMP}::test_bump_vs_arbitration_two_serialisations_only",
+    ),
     "the-order-of-refusals": (
         f"{_REGISTRY}::test_commit_cas_corruption_outranks_a_holder",
         f"{_REGISTRY}::test_commit_cas_grant_leg_outranks_the_fence",
