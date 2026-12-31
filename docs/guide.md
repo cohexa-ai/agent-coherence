@@ -3870,7 +3870,7 @@ not read it, so do not use that one in a served workspace.
 | `0` | It was asked to stop. |
 | `1` | The start failed for a reason not listed here; the line on stderr names it. |
 | `2` | The start was refused, and a new start does not help until something is changed: a usage error, a missing workspace or one this user may not enter, a link inside `.coherence`, state this user cannot use, a store this release cannot open, a Postgres setting or store the start refuses. |
-| `3` | Not now: another coordinator serves the workspace, another program holds its store, or the Postgres store cannot be reached or does not let the coordinator log in. A wrong password, database or host name gives this code too. |
+| `3` | Not now: another coordinator serves the workspace, another program holds its store, the disk is mounted read-only, or the Postgres store cannot be reached or does not let the coordinator log in. A wrong password, database or host name gives this code too. |
 
 A volume attached to the service does not attach again after the service restarts: its
 calls raise `CoordinatorUnreachable`, as after any coordinator exit. Build a new

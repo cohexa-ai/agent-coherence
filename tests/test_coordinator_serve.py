@@ -23,6 +23,7 @@ import tempfile
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -369,7 +370,7 @@ def test_a_workspace_this_user_cannot_write_exits_2_on_one_line(run_command, wor
         served = run_command("--serve", "--root", str(workspace))
 
         assert served.exit_code() == 2, served.err
-        assert f"this user cannot use {workspace / '.coherence'}" in served.err
+        assert f"this user may not use {workspace};" in served.err
         assert "Traceback" not in served.err
     finally:
         workspace.chmod(0o700)
@@ -390,8 +391,42 @@ def test_a_state_file_this_user_cannot_open_exits_2_and_names_the_cause(
     served = run_command("--serve", "--root", str(workspace))
 
     assert served.exit_code() == 2, served.err
-    assert f"this user cannot use {workspace / '.coherence' / name}" in served.err
+    assert f"this user may not use {workspace / '.coherence' / name};" in served.err
     assert "Traceback" not in served.err
+
+
+@_as_root
+def test_a_read_only_disk_is_not_taken_for_another_users(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], own_signal_handlers: None, workspace: Path
+) -> None:
+    """Nobody may write there, the owner included, until the disk is writable again."""
+    monkeypatch.setattr(os, "statvfs", lambda _path: SimpleNamespace(f_flag=os.ST_RDONLY))
+    workspace.chmod(0o500)
+    try:
+        assert coherence_coordinator.main(["--serve", "--root", str(workspace)]) == 3
+        assert "may not use" not in capsys.readouterr().err
+    finally:
+        workspace.chmod(0o700)
+
+
+@_as_root
+@pytest.mark.parametrize("fails", [True, False], ids=["raises", "starts_none"])
+def test_a_start_on_postgres_does_not_blame_a_state_db_it_never_opens(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], own_signal_handlers: None,
+    workspace: Path, fails: bool,
+) -> None:
+    (workspace / ".coherence").mkdir(mode=0o700)
+    (workspace / ".coherence" / "state.db").touch(mode=0)
+
+    def start_nothing(*_args: object, **_options: object) -> None:
+        if fails:
+            raise OSError("the disk is full")
+
+    monkeypatch.setattr(_serve, "ensure_coordinator_handle", start_nothing)
+    monkeypatch.setenv("CCS_REGISTRY_URL", "postgresql://ccs_app@db.internal/ccs")
+
+    assert coherence_coordinator.main(["--serve", "--root", str(workspace)]) == (1 if fails else 3)
+    assert "state.db" not in capsys.readouterr().err
 
 
 @_as_root

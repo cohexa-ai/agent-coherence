@@ -22,6 +22,7 @@ import shlex
 import signal
 import socket
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 from types import FrameType
 from typing import NoReturn
@@ -53,8 +54,6 @@ _STOP_SIGNALS = (signal.SIGTERM, signal.SIGINT)
 _UNOPENABLE_STORES = frozenset(
     {StoreCheckOutcome.NEWER, StoreCheckOutcome.FOREIGN, StoreCheckOutcome.UNUSABLE}
 )
-#: The files a start opens for writing, where they exist.
-_WRITTEN_BY_A_START = ("server.pid", "state.db", "state.db-wal", "state.db-shm", "state.db.writer-lock")
 
 
 def run_serve(root: Path, *, quiet: bool) -> int:
@@ -93,7 +92,7 @@ def _serve(root: Path, stop: _StopRequest, *, quiet: bool) -> int:
     if handle is None:
         closed = _closed_to_this_user(root)
         if closed is not None:
-            return _say(REFUSED, _another_users(closed))
+            return _say(REFUSED, _no_rights(closed))
         return _say(NOT_NOW, f"no coordinator could be started for {root}; the warning above says why")
     if handle.outcome is not SpawnOutcome.BOUND:
         return _say(NOT_NOW, _already_served(root, handle))
@@ -155,22 +154,35 @@ def _already_served(root: Path, handle: CoordinatorHandle) -> str:
 
 
 def _closed_to_this_user(root: Path) -> Path | None:
-    """What a start needs in ``.coherence`` and this user has no rights to, as
-    after a start or a key rotation by another user. Waiting does not change that."""
+    """What a start needs and this user has no rights to, as after a start or a
+    key rotation by another user. Waiting does not change that. On a disk
+    mounted read-only nobody has the rights, which can change by itself."""
+    lacking = (path for path, rights in _needed(root) if os.path.exists(path) and not os.access(path, rights))
+    closed = next(lacking, None)
+    if closed is None or os.statvfs(closed).f_flag & os.ST_RDONLY:
+        return None
+    return closed
+
+
+def _needed(root: Path) -> Iterator[tuple[Path, int]]:
+    """What a start opens or writes in, where it exists, with the rights it needs."""
     state_dir = root / ".coherence"
     if not os.path.isdir(state_dir):
-        return None if os.access(root, os.W_OK | os.X_OK) else state_dir
-    if not os.access(state_dir, os.R_OK | os.W_OK | os.X_OK):
-        return state_dir
-    needed = [(state_dir / name, os.R_OK | os.W_OK) for name in _WRITTEN_BY_A_START]
-    needed.append((state_dir / "hook.secret", os.R_OK))
-    return next((path for path, rights in needed if path.exists() and not os.access(path, rights)), None)
+        yield root, os.W_OK | os.X_OK
+        return
+    yield state_dir, os.R_OK | os.W_OK | os.X_OK
+    yield state_dir / "server.pid", os.R_OK | os.W_OK
+    yield state_dir / "hook.secret", os.R_OK
+    # A state.db from before a move to Postgres stays, and no start opens it.
+    if selected_backend_kind() != POSTGRES_BACKEND:
+        for name in ("state.db", "state.db-wal", "state.db-shm", "state.db.writer-lock"):
+            yield state_dir / name, os.R_OK | os.W_OK
 
 
-def _another_users(closed: Path) -> str:
+def _no_rights(closed: Path) -> str:
     return (
-        f"this user cannot use {closed}; the service and every client have to run as the user "
-        "that owns the workspace's .coherence and the files in it"
+        f"this user may not use {closed}; check its owner and mode: the service and every client "
+        "have to run as the one user that owns the workspace"
     )
 
 
@@ -186,7 +198,7 @@ def _refusal(root: Path, exc: Exception) -> int:
     # Before the key's own error, which takes a key it may not read for an empty one.
     closed = _closed_to_this_user(root)
     if closed is not None:
-        return _say(REFUSED, _another_users(closed))
+        return _say(REFUSED, _no_rights(closed))
     if isinstance(exc, EnsureSecretError):
         return _say(REFUSED, str(exc))
     logger.debug("the start failed", exc_info=exc)
