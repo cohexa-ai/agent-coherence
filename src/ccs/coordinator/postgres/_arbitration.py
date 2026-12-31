@@ -4,7 +4,8 @@
 """The binding's arbitration family: the optimistic commits (one artifact,
 one artifact under a basis, a batch), the pessimistic persist, and the state
 transitions, each one call to one of the store's functions. A commit the store
-refused fires this process's conflict callbacks once its answer is back. Every
+refused fires this process's conflict callbacks once its answer is back, and the
+store is asked about one whose answer was lost (``_lost_commit``). Every
 commit takes the coordinator epoch it names as ``epoch_claim``; without one it
 names none and none is required of it."""
 
@@ -16,6 +17,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 from ccs.coordinator.postgres._counters import _CounterMixin
+from ccs.coordinator.postgres._lost_commit import _Commit, _Landed, _LostCommitMixin
 from ccs.coordinator.postgres._vocab import (
     OUTCOME_BASIS_MOVED,
     OUTCOME_CAS_UNISSUABLE,
@@ -271,7 +273,19 @@ def _multi_result(
     return MultiCommitResult(versions=versions, invalidated=invalidated)
 
 
-class _ArbitrationMixin(_CounterMixin):
+def _won_row(landed: _Landed, size_tokens: int | None) -> tuple[Any, ...]:
+    """The row the store answers a won compare-and-swap with, for one that
+    landed unheard."""
+    size = landed.size_tokens if size_tokens is None else size_tokens
+    return (OUTCOME_WIN, landed.version, None, None, landed.ended, landed.name, size, None)
+
+
+def _won_member(landed: _Landed) -> tuple[Any, ...]:
+    """The same for one member of a batch."""
+    return (landed.artifact, OUTCOME_WIN, landed.version, None, None, landed.ended, None)
+
+
+class _ArbitrationMixin(_LostCommitMixin, _CounterMixin):
     """The commits, the persist and the transitions."""
 
     # -- commits ----------------------------------------------------------------
@@ -299,16 +313,14 @@ class _ArbitrationMixin(_CounterMixin):
         back. ``content``, ``tick`` and ``trigger`` are accepted and unused:
         the store keeps hashes, not bodies, and keeps no state log."""
         write = _CasWrite(expected_version, content_hash, size_tokens, epoch_claim)
-        params = (
-            _key(artifact_id),
-            _key(agent_id),
-            write.expected_version,
-            content_hash,
-            uuid4().hex,
-            size_tokens,
-            *_epoch_params(epoch_claim),
+        target, agent, epoch = _key(artifact_id), _key(agent_id), _epoch_params(epoch_claim)
+        (row,) = self._commit(
+            _Commit(
+                _CALL_COMMIT_CAS, artifact_id, agent, {target: write.expected_version},
+                lambda tokens: (target, agent, write.expected_version, content_hash, *tokens, size_tokens, *epoch),
+                lambda landed: _won_row(landed, size_tokens),
+            )
         )
-        (row,) = self._mutate(_CALL_COMMIT_CAS, artifact_id, params)
         return self._fire_if_refused(artifact_id, agent_id, _cas_result(artifact_id, row, write))
 
     def _fire_if_refused(self, artifact_id: UUID, agent_id: UUID, result: CasResult) -> CasResult:
@@ -342,18 +354,17 @@ class _ArbitrationMixin(_CounterMixin):
         write = _CasWrite(expected_version, content_hash, size_tokens, epoch_claim)
         comparands = basis_comparands(basis, artifact_id, write.expected_version)
         keyed = {_key(member): _require_int("basis version", version) for member, version in comparands.items()}
-        params = (
-            _key(artifact_id),
-            _key(agent_id),
-            write.expected_version,
-            content_hash,
-            uuid4().hex,
-            size_tokens,
-            list(keyed),
-            list(keyed.values()),
-            *_epoch_params(epoch_claim),
+        target, agent = _key(artifact_id), _key(agent_id)
+        basis_and_epoch = (list(keyed), list(keyed.values()), *_epoch_params(epoch_claim))
+        (row,) = self._commit(
+            _Commit(
+                _CALL_COMMIT_IF_BASIS, artifact_id, agent, {target: write.expected_version},
+                lambda tokens: (
+                    target, agent, write.expected_version, content_hash, *tokens, size_tokens, *basis_and_epoch
+                ),
+                lambda landed: _won_row(landed, size_tokens),
+            )
         )
-        (row,) = self._mutate(_CALL_COMMIT_IF_BASIS, artifact_id, params)
         if row[0] == OUTCOME_BASIS_MOVED:
             return BasisMoved(moved={UUID(hex=member): version for member, version in zip(row[8], row[9])})
         return self._fire_if_refused(artifact_id, agent_id, _cas_result(artifact_id, row[:8], write))
@@ -401,17 +412,22 @@ class _ArbitrationMixin(_CounterMixin):
         checked = [
             _CasWrite(entry.expected_version, entry.content_hash, entry.size_tokens) for entry in writes.values()
         ]
-        params = (
+        versions = [write.expected_version for write in checked]
+        asked = (
             _key(agent_id),
             list(members),
-            [write.expected_version for write in checked],
+            versions,
             [write.content_hash for write in checked],
             [write.size_tokens for write in checked],
-            [uuid4().hex for _ in checked],
-            [bool(entry.must_be_new) for entry in writes.values()],
-            *_epoch_params(epoch_claim),
         )
-        rows = self._mutate(_CALL_COMMIT_ALL, sorted(members.values()), params)
+        new_and_epoch = ([bool(entry.must_be_new) for entry in writes.values()], *_epoch_params(epoch_claim))
+        rows = self._commit(
+            _Commit(
+                _CALL_COMMIT_ALL, sorted(members.values()), agent_id, dict(zip(members, versions, strict=True)),
+                lambda tokens: (*asked, tokens, *new_and_epoch),
+                _won_member,
+            )
+        )
         result = _multi_result(members, rows, epoch_claim)
         if isinstance(result, MultiCommitConflict):
             refused = result.per_artifact.items()

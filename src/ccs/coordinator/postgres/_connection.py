@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, NamedTuple
@@ -95,6 +96,8 @@ _OVER_PRIVILEGED = (
     "tables, and no select privilege beyond the tables the provisioning script grants"
 )
 _MALFORMED_INCARNATION = "the store's incarnation id is not a UUID, so the binding cannot tell which store it is"
+# The driver gives a connect no less than this.
+_LEAST_CONNECT_TIMEOUT_SEC = 2
 _CALL_START_EPOCH = "SELECT {sch}.start_epoch(%s)"
 _CALL_CURRENT_EPOCH = "SELECT {sch}.current_epoch(%s)"
 _SQL_ARTIFACT = (
@@ -116,6 +119,12 @@ _SQL_AGENT_ROW = (
 _SQL_AGENT_ROWS = (
     "SELECT agent, state, transient_state FROM {sch}.agent_states WHERE tenant_id = %s AND artifact_id = %s"
 )
+
+
+def _require_time(deadline: float | None) -> None:
+    """Refuse to go on past ``deadline``, a :func:`time.monotonic` instant."""
+    if deadline is not None and time.monotonic() >= deadline:
+        raise CasRetryable(None, "out_of_time")
 
 
 class _ArtifactRow(NamedTuple):
@@ -193,6 +202,8 @@ class _ConnectionMixin:
     _epoch: int | None = None
     # Set by close, never cleared: a closed registry dials nothing again.
     _closed: bool = False
+    # The abort of the call that holds the guard, None outside one.
+    _abort: Event | None = None
     # The server's fsync and synchronous_commit as the last bind read them.
     _bind_durability: tuple[str, str] | None = None
     _pg: Any
@@ -205,12 +216,17 @@ class _ConnectionMixin:
     def _sql(self, template: str) -> str:
         return template.format(sch=self._config.schema)
 
-    def _connect(self) -> Any:
+    def _connect(self, deadline: float | None = None) -> Any:
         """A new autocommit connection that passed the bind checks and read
         the tenant's coordinator epoch. That read is a statement of its own:
         a store at an earlier version lacks its function, and has to be
-        refused by its version."""
+        refused by its version. With a ``deadline`` the connect gets the
+        time that is left, or the driver's least when that is less, for each
+        address of the server, and no step starts after it."""
         cfg = self._config
+        timeout = cfg.connect_timeout_s
+        if deadline is not None:
+            timeout = min(timeout, max(_LEAST_CONNECT_TIMEOUT_SEC, int(deadline - time.monotonic())))
         # The password is the driver's own argument, so it never sits in a
         # string that could be logged or echoed with the DSN.
         password = {} if cfg.password is None else {"password": cfg.password}
@@ -218,7 +234,7 @@ class _ConnectionMixin:
             conn = self._pg.connect(
                 cfg.dsn,
                 autocommit=True,
-                connect_timeout=cfg.connect_timeout_s,
+                connect_timeout=timeout,
                 options=_session_options(cfg, self._pg.conninfo.conninfo_to_dict(cfg.dsn).get("options")),
                 **password,
                 **_tcp_bounds(cfg),
@@ -226,8 +242,11 @@ class _ConnectionMixin:
         except self._pg.Error:
             raise CasRetryable(None, "connect") from None
         try:
+            _require_time(deadline)
             self._check_session(conn)
+            _require_time(deadline)
             self._refresh_epoch(conn)
+            _require_time(deadline)
         except BaseException:
             conn.close()
             raise
@@ -295,11 +314,11 @@ class _ConnectionMixin:
             raise PostgresBindingError("the store's incarnation changed since this registry bound to it")
         self._incarnation = incarnation
 
-    def _live_connection(self) -> Any:
+    def _live_connection(self, deadline: float | None = None) -> Any:
         if self._closed:
             raise PostgresBindingError("the registry is closed")
         if self._conn is None or self._conn.closed:
-            self._conn = self._connect()
+            self._conn = self._connect(deadline)
         return self._conn
 
     def _drop_connection(self) -> None:
@@ -378,8 +397,10 @@ class _ConnectionMixin:
         shipped registries do: bounded by ``deadline``, and refusing with
         ``WatchdogAbandoned`` when ``abort`` is set once the lock is won. The
         lock serializes this process's calls only; see the registry module's
-        docstring."""
+        docstring. ``abort`` is kept for the length of the hold: a commit whose
+        answer was lost is not sent again once it is set."""
         acquire_by_deadline(self._lock, deadline)
+        outer = self._abort
         try:
             if abort is not None and abort.is_set():
                 raise WatchdogAbandoned(
@@ -387,9 +408,15 @@ class _ConnectionMixin:
                     "on the registry lock; aborting before it lands."
                 )
             note_guard_won(abort)
+            self._abort = outer if abort is None else abort
             yield
         finally:
+            self._abort = outer
             self._lock.release()
+
+    def _is_aborted(self) -> bool:
+        """Whether the caller that holds the guard has been given up on."""
+        return self._abort is not None and self._abort.is_set()
 
     # -- reads ------------------------------------------------------------------
 

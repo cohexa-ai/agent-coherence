@@ -28,7 +28,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from itertools import product
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -38,7 +38,7 @@ from uuid import UUID, uuid4
 import pytest
 
 from ccs.coordinator.backend_contract import MEMBER_CLASSIFICATION
-from ccs.coordinator.postgres import _epoch, _vocab, provisioning
+from ccs.coordinator.postgres import _epoch, _lost_commit, _vocab, provisioning
 from ccs.coordinator.postgres import registry as pg_registry
 from ccs.coordinator.postgres._wire import AdvanceStillBehind
 from ccs.coordinator.postgres.registry import PostgresArtifactRegistry, PostgresRegistryConfig
@@ -958,6 +958,7 @@ def _asking(row: tuple, monkeypatch: pytest.MonkeyPatch) -> tuple[PostgresArtifa
     """A registry whose store answers ``row`` to every change it is asked for,
     and those changes."""
     reg, sent = _unbound(), []
+    reg._lock = threading.RLock()  # noqa: SLF001 - held around a commit and what may follow it
     monkeypatch.setattr(reg, "_mutate", lambda *call: (sent.append(call), [row])[1], raising=False)
     return reg, sent
 
@@ -1267,11 +1268,42 @@ def test_a_commit_answer_this_registry_does_not_know_is_neither_landed_nor_refus
     assert not isinstance(raised.value, CoherenceError)
 
 
-def test_a_commit_under_a_grant_whose_answer_was_lost_is_reported_as_unknown() -> None:
-    reg = _bound_registry(_RecordingDriver(row=_bind_row()))
-    reg._conn = _DroppingConnection()  # noqa: SLF001
+def test_a_commit_under_a_grant_whose_answer_was_lost_is_reported_as_unknown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The store cannot be reached afterwards either."""
+    monkeypatch.setattr(_lost_commit, "_PAUSE_SEC", 0.001)
+    driver = _RecordingDriver(row=_bind_row())
+    reg = _bound_registry(driver)
+    reg._config = replace(reg._config, lost_commit_timeout_ms=120)  # noqa: SLF001
+    reg._conn, driver.row = _DroppingConnection(), None  # noqa: SLF001
     with pytest.raises(CasIndeterminate):
         reg.commit_held(_held_commit(uuid4(), uuid4()))
+    assert len(driver.connects) > 2, "it asked only once"
+
+
+def test_a_connect_takes_no_further_step_once_its_time_is_over() -> None:
+    reg = _bind_probe()
+    reg._pg = _RecordingDriver(row=_bind_row())  # noqa: SLF001
+    with pytest.raises(CasRetryable) as late:
+        reg._connect(time.monotonic())  # noqa: SLF001
+    assert late.value.cause == "out_of_time"
+
+
+def test_a_commit_that_loses_its_link_every_time_is_not_sent_without_a_pause(monkeypatch: pytest.MonkeyPatch) -> None:
+    reg, sent = _bound_registry(_RecordingDriver(row=_bind_row())), []
+    reg._config = replace(reg._config, lost_commit_timeout_ms=500)  # noqa: SLF001
+
+    def lose_the_link(_template: str, about: object, _params: object) -> None:
+        sent.append(about)
+        raise CasIndeterminate(about, "connection_lost")
+
+    monkeypatch.setattr(reg, "_mutate", lose_the_link)
+    monkeypatch.setattr(reg, "_ask", lambda *_asked: [("cancelled",)])
+    with pytest.raises(CasRetryable) as told:
+        reg.commit_held(_held_commit(uuid4(), uuid4()))
+    assert told.value.cause == "commit_cancelled"
+    assert 2 <= len(sent) <= 0.5 / _lost_commit._PAUSE_SEC + 1  # noqa: SLF001
 
 
 def test_the_stores_commit_moves_agents_with_the_flags_the_binding_would_send() -> None:
@@ -2069,14 +2101,15 @@ def _waiting_backend(dsn: str, pid: int, deadline: float) -> None:
 
 @pytest.mark.real_substrate
 def test_indeterminate_raises_typed_never_returns(store) -> None:
-    """A commit that lost its connection while waiting on the store raises
-    CasIndeterminate, returns nothing, and the next call reconnects."""
+    """A commit that lost its connection while waiting on the store, and could
+    not ask in time what became of it, raises CasIndeterminate, returns nothing,
+    and the next call reconnects."""
     import psycopg  # noqa: PLC0415 - the live half needs the extra
 
     artifact = uuid4()
     with store.owner() as conn, conn.cursor() as cur:
         _seed(cur, artifact)
-    reg = store.registry(lock_timeout_ms=30000)
+    reg = store.registry(lock_timeout_ms=30000, lost_commit_timeout_ms=1)
     pid = _backend_pid(reg)
     outcome: list[object] = []
 
@@ -3178,9 +3211,11 @@ def test_a_capture_never_mixes_a_batch_from_before_and_after_it(store) -> None:
 
 
 def _won_tokens(cur, artifact: UUID) -> dict[str, int]:
-    """Every commit token recorded for the artifact, with the version it won."""
+    """Every commit token that won for the artifact, with its version. A row at
+    version 0 is a token that was cancelled."""
     cur.execute(
-        f"SELECT commit_token, won_version FROM {_SCHEMA}.commit_tokens WHERE tenant_id = %s AND artifact_id = %s",
+        f"SELECT commit_token, won_version FROM {_SCHEMA}.commit_tokens "
+        "WHERE tenant_id = %s AND artifact_id = %s AND won_version <> 0",
         (_TENANT, artifact.hex),
     )
     return dict(cur.fetchall())
@@ -5309,10 +5344,11 @@ class _AnswerLost:
 
 
 @pytest.mark.real_substrate
-def test_a_refusal_whose_answer_is_lost_is_counted_but_fires_no_callback(store) -> None:
-    """Declared divergence: the refusal and its count landed in the store,
-    but the answer never arrived, so the call raises ``CasIndeterminate`` and
-    no callback fires for a refusal this process never saw."""
+def test_a_refusal_whose_answer_is_lost_is_counted_twice_and_told_once(store) -> None:
+    """Declared divergence: the refusal and its count landed in the store, but
+    the answer never arrived. The store cannot tell this from a commit that never
+    reached it, so the commit is sent again, refused and counted again, and the
+    callback fires for the refusal this process saw."""
     import psycopg  # noqa: PLC0415 - the live half needs the extra
 
     artifact, agent = _held_for_counting(store)
@@ -5320,11 +5356,10 @@ def test_a_refusal_whose_answer_is_lost_is_counted_but_fires_no_callback(store) 
     fired = _recorded(reg)
     reg._conn = _AnswerLost(reg._conn, psycopg.OperationalError)  # noqa: SLF001 - the fault lands after the call
 
-    with pytest.raises(CasIndeterminate):
-        _commit(reg, artifact, agent, 1)
+    assert _commit(reg, artifact, agent, 1).reason == "other_holder"
 
-    assert fired == []
-    assert reg.conflict_outcome_totals() == {(artifact, agent, "other_holder"): 1}
+    assert fired == [(artifact, agent, "other_holder")]
+    assert reg.conflict_outcome_totals() == {(artifact, agent, "other_holder"): 2}
 
 
 # --- extended reads, the status snapshot and close ------------------------------------

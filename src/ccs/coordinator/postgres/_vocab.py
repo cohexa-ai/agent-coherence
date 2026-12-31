@@ -99,6 +99,9 @@ OUTCOME_MOVED = "moved"
 # already had one.
 OUTCOME_ADMITTED = "admitted"
 OUTCOME_RECORDED = "recorded"
+# What became of a commit that its caller asks about: recorded, as above, or it
+# never landed and now never can.
+OUTCOME_CANCELLED = "cancelled"
 
 _OUTCOME_FIELDS = {
     "win": OUTCOME_WIN,
@@ -113,6 +116,7 @@ _OUTCOME_FIELDS = {
 # needs a step of the upgrade that drops the function first (_upgrade_steps).
 ARBITRATION_FUNCTION = "commit_cas"
 PERSIST_FUNCTION = "persist_artifact"
+CANCEL_COMMIT_FUNCTION = "cancel_commit"
 GRANT_TRANSITION_FUNCTION = "set_agent_state"
 SCHEMA_VERSION_FUNCTION = "schema_version"
 
@@ -147,6 +151,8 @@ EFFECT_INPUT_SQLSTATE = "CC008"
 # A read or an advance of the coordinator epoch in a tenant that has none, or a
 # commit that names or needs one there.
 MISSING_EPOCH_SQLSTATE = "CC010"
+# A commit whose token was cancelled before it landed.
+CANCELLED_COMMIT_SQLSTATE = "CC011"
 # The upgrade script's own refusal: a caller that does not own the schema, a
 # store it does not move, a role the store's functions are not granted to, or a
 # new object that grants more than provisioning does. No function the binding
@@ -174,6 +180,7 @@ _ARBITRATION_ARG_TYPES = "text, text, text, bigint, text, text, bigint, text, bo
 _TRANSITION_ARG_TYPES = "text, text, text, text, text, bigint, boolean, boolean, boolean, boolean, boolean"
 _SET_TRANSIENT_ARG_TYPES = "text, text, text, text, bigint"
 _PERSIST_ARG_TYPES = "text, text, text, text, bigint, text, bigint, text, text"
+_CANCEL_COMMIT_ARG_TYPES = "text, text, text"
 _COMMIT_ALL_ARG_TYPES = "text, text, text[], bigint[], text[], bigint[], text[], boolean[], text, boolean"
 _BASIS_ARG_TYPES = "text, text, text, bigint, text, text, bigint, text[], bigint[], text, boolean"
 _CAPTURE_ARG_TYPES = "text, text, text[], text, bigint"
@@ -344,6 +351,7 @@ _FUNCTION_FIELDS = {
     "arbitration_fn_name": ARBITRATION_FUNCTION,
     "decide_fn": DECIDE_FUNCTION,
     "persist_fn": PERSIST_FUNCTION,
+    "cancel_fn": CANCEL_COMMIT_FUNCTION,
     "corruption": OUTCOME_CORRUPTION,
     "basis_moved": OUTCOME_BASIS_MOVED,
     "version_mismatch": OUTCOME_VERSION_MISMATCH,
@@ -360,6 +368,7 @@ _FUNCTION_FIELDS = {
     "moved": OUTCOME_MOVED,
     "admitted": OUTCOME_ADMITTED,
     "recorded": OUTCOME_RECORDED,
+    "cancelled": OUTCOME_CANCELLED,
     "null_comparand": NULL_COMPARAND_SQLSTATE,
     "duplicate_member": DUPLICATE_MEMBER_SQLSTATE,
     "duplicate_checkpoint": DUPLICATE_CHECKPOINT_SQLSTATE,

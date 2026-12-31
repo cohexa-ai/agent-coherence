@@ -154,6 +154,9 @@ gives each command.
   advances the number, `assert_absent_epoch_rejected_on_routed_write` commits without
   one, and `assert_unissuable_comparand_is_rejected` names numbers the store never
   gave out. No other registry has to run them.
+- **The conformance kit can check that a registry sends a commit once**
+  (`assert_arbitration_path_has_zero_retries`), for a backend whose store can count
+  the commits it was asked to decide.
 
 ### Changed
 
@@ -231,6 +234,17 @@ gives each command.
   `sweep_interval_sec` and all of it, on SQLite and Postgres, so coordinators
   that started together do not keep reading one store together. A pass is never
   later than before.
+- **On Postgres, the coordinator finds out about a commit whose answer from the
+  store was lost before it answers the client.** It connects again and has the store
+  cancel the commit. One that had landed is a win; one that had not can never land,
+  is sent again, and gets the store's answer to that. Each was answered as outcome
+  unknown before. The guide's [Limits](docs/guide.md#limits) says when it still is,
+  and what waits meanwhile. The store is asked for 2 seconds and the one step that is
+  open then; for a registry you build yourself the 2 seconds are
+  `PostgresRegistryConfig.lost_commit_timeout_ms`. Called directly, that registry
+  raises `CasRetryable` with the cause `commit_cancelled` when a commit was cancelled
+  and not sent again: nothing landed. A win found this way may name copies that had
+  ended before, so a restore's `invalidated_peers` can be higher than it would be.
 
 ### Fixed
 
