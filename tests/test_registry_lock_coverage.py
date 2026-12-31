@@ -273,6 +273,9 @@ POSTGRES_STORELESS_MEMBERS = frozenset({
     "fold_bucket_peers",       # names kept exact, no fold index: always no peers
 })
 
+# Constant on the in-memory registry only: the sqlite one reads its writer lock.
+INMEM_CONSTANTS = frozenset({"offers_effect_leases"})
+
 # The full public surface, frozen (KTD4): discovery below compares against
 # these, so a NEW public member cannot appear without being enrolled — and
 # enrolling it runs it through the lock check.
@@ -281,7 +284,8 @@ INMEM_SURFACE = frozenset({
     "artifact_ids", "basis_rows", "bind_caller_principal", "capture_version_vector",
     "claim_checkpoint_registration", "clear_agent_transient",
     "commit_all", "commit_cas", "commit_cas_if_basis", "conflict_outcome_totals",
-    "coordinator_epoch", "effect_begin", "effect_settle",
+    "coordinator_epoch", "effect_begin", "effect_begin_leased", "effect_renew",
+    "effect_settle", "effect_settle_attempt", "effect_takeover", "offers_effect_leases",
     "artifacts_with_detection_edge", "clear_detection_edges",
     "close_detection_run", "create_checkpoint", "detection_runs",
     "detection_uncoverable", "evict_transfer_records", "foreign_write_totals",
@@ -297,7 +301,7 @@ INMEM_SURFACE = frozenset({
     "record_detection_tick", "record_detection_uncoverable",
     "record_foreign_write", "record_heartbeat",
     "record_last_reclamation", "register_artifact", "release_session",
-    "remove_artifact", "retention_meta", "session_count", "set_agent_state",
+    "remove_artifact", "retention_meta", "serve_effect_leases", "session_count", "set_agent_state",
     "set_agent_transient", "set_artifact_and_content",
     "set_checkpoint_member_pin", "set_checkpoint_member_restore",
     "set_checkpoint_restore_status", "set_transfer_status", "transfer_grants",
@@ -412,6 +416,10 @@ def _synth_value(param: inspect.Parameter):
         # A mapping of id -> expected version, which the basis commit
         # validates before its lock: an id alone never reaches the hold.
         return {uuid4(): 1}
+    if name == "attempt_id":
+        # A renewal checks its form before the lock, and takes the lock only for
+        # a key whose lease is not in memory, as here, where none is.
+        return "0" * 64
     if name == "registrations":
         # Parsed as UUIDs before the lock, the same shape as `basis`.
         return [str(uuid4())]
@@ -491,7 +499,7 @@ def test_exemptions_are_only_the_immutable_accessors() -> None:
     }
 
 
-@pytest.mark.parametrize("member", sorted(INMEM_SURFACE - EXEMPT_MEMBERS))
+@pytest.mark.parametrize("member", sorted(INMEM_SURFACE - EXEMPT_MEMBERS - INMEM_CONSTANTS))
 def test_inmem_member_holds_the_lock(member: str) -> None:
     reg = ArtifactRegistry()
     _assert_member_holds_lock(reg, member, _public_members(ArtifactRegistry)[member])

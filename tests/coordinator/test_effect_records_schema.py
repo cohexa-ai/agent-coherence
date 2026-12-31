@@ -5,10 +5,11 @@
 
 The v10 -> v11 step adds the ``effect_records`` table: one row per caller-owned
 effect key, keyed across the whole store, with no foreign key, so deleting an
-artifact never deletes an effect record. Pinned here, in the house migration
-shape:
+artifact never deletes an effect record. v12 (the table's lease columns)
+follows, so every walk here ends at the v12 stamp; its own tests are in
+test_effect_lease_schema.py. Pinned here, in the house migration shape:
 
-- a fresh store lands the table at the v11 stamp;
+- a fresh store has the table;
 - a v10 store with data migrates in place: every row it held is unchanged, and
   the table it gains is identical to a fresh store's;
 - the re-stamp trap, seventh arming: a v9-origin walk lands the table at the
@@ -46,8 +47,9 @@ _FROZEN_SCHEMA_OLDER = "schema_older"
 
 #: The stored shape of one effect record: every field of the record, with the
 #: key beside its digest and the basis as canonical JSON beside its digest. A
-#: settle stores the settler and an evidence digest. Neither the payload nor
-#: any raw settle evidence is a column.
+#: settle stores the settler and an evidence digest. A leased key names its holder
+#: and the digest of the holder's attempt id. Neither the payload, nor any raw
+#: settle evidence, nor an attempt id is a column.
 _EFFECT_COLUMNS = {
     "key",
     "key_sha256",
@@ -60,6 +62,10 @@ _EFFECT_COLUMNS = {
     "settled_at",
     "settled_by",
     "evidence_digest",
+    "lease_attempt_sha256",
+    "lease_holder",
+    "lease_takeovers",
+    "lease_seconds",
 }
 
 
@@ -144,19 +150,19 @@ def _seed(reg: SqliteArtifactRegistry) -> None:
     )
 
 
-def test_a_fresh_store_has_the_effect_table_at_the_v11_stamp(tmp_path: Path) -> None:
+def test_a_fresh_store_has_the_effect_table(tmp_path: Path) -> None:
     """A fresh store lands the table at the head directly. The effect key alone
     is the primary key, and the table names no foreign key, so nothing that
     removes an artifact can cascade into it."""
     db = tmp_path / "fresh.db"
     with SqliteArtifactRegistry(db):
         pass
-    assert SCHEMA_USER_VERSION == 11
-    assert _user_version(db) == 11
+    assert SCHEMA_USER_VERSION == 12
+    assert _user_version(db) == 12
     columns, foreign_keys = _effect_table_shape(db)
     names = {column[1] for column in columns}
     assert names == _EFFECT_COLUMNS
-    assert not {"evidence", "evidence_sha256"} & names
+    assert not {"evidence", "evidence_sha256", "attempt_id"} & names
     assert [column[1] for column in columns if column[5]] == ["key"]
     assert foreign_keys == []
 
@@ -177,7 +183,7 @@ def test_a_v10_store_with_data_migrates_and_keeps_every_row(tmp_path: Path) -> N
     with SqliteArtifactRegistry(db) as reg:
         assert reg.migrated_from_version == 10
 
-    assert _user_version(db) == 11
+    assert _user_version(db) == 12
     after = _rows_by_table(db)
     assert after.pop("effect_records") == []
     assert after == before
@@ -187,9 +193,9 @@ def test_a_v10_store_with_data_migrates_and_keeps_every_row(tmp_path: Path) -> N
     assert _effect_table_shape(db) == _effect_table_shape(fresh)
 
 
-def test_a_v9_origin_walk_lands_the_effect_table_at_v11(tmp_path: Path) -> None:
+def test_a_v9_origin_walk_lands_the_effect_table(tmp_path: Path) -> None:
     """THE RE-STAMP TRAP, seventh arming. ``_migrate_v9_to_v10`` was the final
-    step and stamped the constant; with the constant at 11 it must stamp its
+    step and stamped the constant; with the constant past 10 it must stamp its
     own literal 10, or a v9-origin db is stamped 11 without the effect table
     and the chained v10->v11 loser-guard no-ops. Fails if that literal is
     reverted."""
@@ -203,7 +209,7 @@ def test_a_v9_origin_walk_lands_the_effect_table_at_v11(tmp_path: Path) -> None:
     with SqliteArtifactRegistry(db):
         pass
 
-    assert _user_version(db) == 11
+    assert _user_version(db) == 12
     assert "effect_records" in _tables(db)
 
 
@@ -245,7 +251,7 @@ def test_a_crash_before_the_v11_stamp_leaves_a_bootable_v10(tmp_path: Path) -> N
     assert "effect_records" not in _tables(db)
     with SqliteArtifactRegistry(db) as reopened:
         assert reopened.migrated_from_version == 10
-    assert _user_version(db) == 11
+    assert _user_version(db) == 12
     assert "effect_records" in _tables(db)
 
 
@@ -266,13 +272,14 @@ def test_a_read_only_open_of_a_v10_store_refuses_it_as_older(tmp_path: Path) -> 
     assert "effect_records" not in _tables(db)
 
 
+@pytest.mark.parametrize("stamp", [11, 12])
 @pytest.mark.parametrize("read_only", [False, True], ids=["writer", "read-only"])
-def test_a_v11_stamp_without_the_effect_table_is_refused(
-    tmp_path: Path, read_only: bool
+def test_a_v11_or_later_stamp_without_the_effect_table_is_refused(
+    tmp_path: Path, read_only: bool, stamp: int
 ) -> None:
-    """No ledger this build recognizes stamps 11 without the table, so both
-    opens fail closed rather than serve a store whose schema they cannot trust
-    — with a control that a genuine v11 store opens."""
+    """No ledger this build recognizes stamps 11 or later without the table, so
+    both opens fail closed rather than serve a store whose schema they cannot
+    trust — with a control that a genuine store opens."""
     genuine, forged = tmp_path / "genuine.db", tmp_path / "forged.db"
     for db in (genuine, forged):
         with SqliteArtifactRegistry(db):
@@ -280,11 +287,11 @@ def test_a_v11_stamp_without_the_effect_table_is_refused(
     conn = sqlite3.connect(str(forged))
     try:
         conn.execute("DROP TABLE IF EXISTS effect_records")
-        conn.execute("PRAGMA user_version = 11")
+        conn.execute(f"PRAGMA user_version = {stamp}")
         conn.commit()
     finally:
         conn.close()
 
     SqliteArtifactRegistry(genuine, read_only=read_only).close()
-    with pytest.raises(CrossRuntimeSchemaError, match="effect_records"):
+    with pytest.raises(CrossRuntimeSchemaError, match="without the effect_records table"):
         SqliteArtifactRegistry(forged, read_only=read_only)

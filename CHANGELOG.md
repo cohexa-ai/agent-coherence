@@ -15,8 +15,14 @@ dump, then apply the script `render_upgrade_sql` renders, as the store's owner.
 An earlier release refuses the upgraded store, so the dump is the only way
 back. The guide's
 [Upgrade the store in Postgres](docs/guide.md#upgrade-the-store-in-postgres)
-gives each command. The same script takes a store from 0.17.x. A workspace on
-the default SQLite store needs no migration.
+gives each command. The same script takes a store from 0.17.x.
+
+**Upgrade note for a store in SQLite,** which every workspace uses by default:
+copy `.coherence/` before the first start. The registry schema moves from 11 to
+12, a writer of this release migrates the store on its first open, and 0.17.0 to
+0.18.0 then refuse it (`SchemaVersionError`, `reason` `schema_newer`), so the
+copy is the only way back. The guide's
+[Upgrading from 0.18.0](docs/guide.md#upgrading-from-0180) has the steps.
 
 **Upgrade note for a coordinator on a non-loopback address:**
 `CCS_TLS_TERMINATED`, `CCS_SERVE_INSECURE` and `CCS_REMOTE_INSECURE`, the
@@ -160,6 +166,14 @@ gives each command.
 
 ### Changed
 
+- **Registry schema version 12 (forward-only).** The `effect_records` table of
+  every SQLite store gains four columns that may be empty and are empty in every
+  record a store already holds. No coordinator route, MCP tool or command fills
+  them, and each record keeps every value it had. The first read-write open by
+  this release migrates the store, and `workspace.db` the same way. A read-only
+  open refuses an older store with `schema_older` until then, and earlier
+  releases refuse the migrated one. The Postgres store's schema is not part of
+  this step.
 - **Beyond loopback the bearer travels only over verified https.** A coordinator
   refuses to start on a non-loopback `--bind-host` without a certificate and key,
   and a client raises `InsecureTransportRefused` for a request to a non-loopback

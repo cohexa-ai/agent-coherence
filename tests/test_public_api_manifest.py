@@ -299,6 +299,9 @@ _PROTOCOL = """\
     class EffectRecordStore(Protocol):
         def _private_member(self): ...
 
+    class EffectLeaseStore(Protocol):
+        def _private_member(self): ...
+
     class LivenessSweepStore(Protocol):
         def _private_member(self): ...
 

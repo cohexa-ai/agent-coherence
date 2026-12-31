@@ -45,6 +45,7 @@ from threading import Event
 from types import MappingProxyType
 from typing import (
     Any,
+    Callable,
     Iterable,
     Mapping,
     Optional,
@@ -61,13 +62,17 @@ from ccs.core.exceptions import (
     CHECKPOINT_NOT_THE_RECEIVER_REASON,
     EFFECT_ALREADY_CONFIRMED_REASON,
     EFFECT_ALREADY_SETTLED_REASON,
+    EFFECT_ATTEMPT_REPLACED_REASON,
     EFFECT_BASIS_STALE_REASON,
     EFFECT_KEY_REJECTED_REASON,
     EFFECT_NOT_FOUND_REASON,
+    EFFECT_NOT_LEASED_REASON,
     EFFECT_NOT_OWNER_REASON,
     EFFECT_OUTCOME_UNKNOWN_REASON,
+    EFFECT_OWNER_LIVE_REASON,
     EFFECT_PAYLOAD_MISMATCH_REASON,
     EFFECT_RECONCILER_ONLY_REASON,
+    EFFECT_TAKEOVER_REQUIRED_REASON,
     HANDOFF_ENDED_REASON,
     HANDOFF_IN_FLIGHT_REASON,
     HANDOFF_NOT_HELD_REASON,
@@ -97,18 +102,25 @@ from ccs.core.types import (
     ConflictDetail,
     EffectBeginAdmitted,
     EffectBeginRefused,
+    EffectLeaseNotConfirmed,
+    EffectLeaseRenewed,
     EffectRecord,
+    EffectRenewRefused,
     EffectSettled,
     EffectSettleRefused,
+    EffectTakenOver,
+    EffectTakeoverRefused,
     MultiCommitConflict,
     MultiCommitResult,
     TransferGrantOutcome,
     VersionedReadRejection,
+    check_effect_timestamp,
     check_evidence_digest,
     check_settled_as,
     utf8_bytes_or_none,
 )
 
+from .effect_leases import EffectLeaseTable, LeaseHolder, NotConfirmed, Renewed, Replaced
 from .fold_merge import NameKind
 from .retention import RetentionPolicy
 
@@ -1110,6 +1122,23 @@ def check_effect_identity(identity: object, input_name: str) -> None:
         raise EffectInputInvalid(input_name, f"{input_name} must be a caller principal's identity UUID")
 
 
+def check_effect_settle_inputs(
+    settler: object,
+    reconciler: object | None,
+    settled_as: object,
+    evidence_digest: object,
+    settled_at: object,
+) -> None:
+    """Raise :class:`EffectInputInvalid` for a settle input no record can hold,
+    before any row is read."""
+    check_effect_identity(settler, "settler")
+    if reconciler is not None:
+        check_effect_identity(reconciler, "reconciler")
+    check_settled_as(settled_as)
+    check_evidence_digest(evidence_digest)
+    check_effect_timestamp(settled_at, "settled_at")
+
+
 def effect_basis_text(basis: Sequence[EffectBasisMember]) -> str:
     """The basis as every backend stores it: each member's wire form in the
     caller's order, as canonical JSON (sorted keys, compact separators,
@@ -1310,6 +1339,140 @@ def decide_effect_settle(
             settled_by=settler,
             evidence_digest=evidence_digest,
         )
+    )
+
+
+# ---------------------------------------------------------------------------
+# Leased effect keys. A key begun with a lease is settled by whoever presents the
+# holder's attempt id, and taken over once its lease has ended. These rules stand
+# beside the two above, which decide every key begun without one.
+# ---------------------------------------------------------------------------
+
+
+def _reconciler_refuses(caller: UUID, reconciler: UUID | None) -> bool:
+    return reconciler is not None and not hmac.compare_digest(reconciler.bytes, caller.bytes)
+
+
+def refuse_plain_settle_of_leased(
+    stored: EffectRecord, *, settler: UUID, reconciler: UUID | None
+) -> EffectSettleRefused:
+    """The answer to a settle without an attempt field on a leased key: always a
+    refusal, whoever asks and whether or not the lease still runs. The caller
+    does not know about leases, so it gets a reason it can read."""
+    if _reconciler_refuses(settler, reconciler):
+        return EffectSettleRefused(EFFECT_RECONCILER_ONLY_REASON, stored)
+    if stored.state != EFFECT_STATE_UNKNOWN:
+        return EffectSettleRefused(EFFECT_ALREADY_SETTLED_REASON, stored)
+    return EffectSettleRefused(EFFECT_NOT_OWNER_REASON, stored)
+
+
+def refuse_attempt_settle(
+    stored: EffectRecord | None,
+    holder: LeaseHolder | None,
+    *,
+    settler: UUID,
+    reconciler: UUID | None,
+    attempt_sha256: str | None,
+    lease_left: Callable[[LeaseHolder], float],
+) -> EffectSettleRefused | None:
+    """Decide a settle that may carry an attempt id, on a leased key or with an
+    id: ``None`` when it may be taken. ``lease_left`` is asked last, and only
+    without an attempt id. In order:
+
+    - no stored record: ``effect_not_found``;
+    - a named ``reconciler`` that is not ``settler``: ``effect_reconciler_only``;
+    - the stored record is not ``unknown``: ``effect_already_settled``;
+    - the key was begun without a lease: ``effect_not_leased``;
+    - an attempt id that is not the holder's: ``effect_attempt_replaced``;
+    - no attempt id: ``effect_owner_live`` while the lease runs, else
+      ``effect_takeover_required``.
+
+    The holder settles also after its own lease ended, as long as nobody took
+    the key over."""
+    if stored is None:
+        return EffectSettleRefused(EFFECT_NOT_FOUND_REASON)
+    if _reconciler_refuses(settler, reconciler):
+        return EffectSettleRefused(EFFECT_RECONCILER_ONLY_REASON, stored)
+    if stored.state != EFFECT_STATE_UNKNOWN:
+        return EffectSettleRefused(EFFECT_ALREADY_SETTLED_REASON, stored)
+    if holder is None:
+        return EffectSettleRefused(EFFECT_NOT_LEASED_REASON, stored)
+    if attempt_sha256 is not None:
+        held = holder.is_attempt(attempt_sha256)
+        return None if held else EffectSettleRefused(EFFECT_ATTEMPT_REPLACED_REASON, stored)
+    left = lease_left(holder)
+    if left > 0:
+        return EffectSettleRefused(EFFECT_OWNER_LIVE_REASON, stored, lease_remaining=left)
+    return EffectSettleRefused(EFFECT_TAKEOVER_REQUIRED_REASON, stored)
+
+
+def refuse_effect_takeover(
+    stored: EffectRecord | None,
+    holder: LeaseHolder | None,
+    *,
+    taker: UUID,
+    reconciler: UUID | None,
+    lease_left: Callable[[LeaseHolder], float],
+) -> EffectTakeoverRefused | None:
+    """Decide a takeover: ``None`` when it may be taken. In order: no record; a
+    named ``reconciler`` that is not ``taker``; already settled; begun without a
+    lease; the lease still runs. ``lease_left`` is asked last, so it may mark the
+    key as being taken over when it answers that no time is left."""
+    if stored is None:
+        return EffectTakeoverRefused(EFFECT_NOT_FOUND_REASON)
+    if _reconciler_refuses(taker, reconciler):
+        return EffectTakeoverRefused(EFFECT_RECONCILER_ONLY_REASON, stored)
+    if stored.state != EFFECT_STATE_UNKNOWN:
+        return EffectTakeoverRefused(EFFECT_ALREADY_SETTLED_REASON, stored)
+    if holder is None:
+        return EffectTakeoverRefused(EFFECT_NOT_LEASED_REASON, stored)
+    left = lease_left(holder)
+    if left > 0:
+        return EffectTakeoverRefused(EFFECT_OWNER_LIVE_REASON, stored, lease_remaining=left)
+    return None
+
+
+def refuse_effect_renew(
+    stored: EffectRecord | None, holder: LeaseHolder | None, attempt_sha256: str
+) -> EffectRenewRefused | None:
+    """Decide a renewal from the key's row: ``None`` when the attempt holds the
+    key. Pure. In order: no record; begun without a lease; already settled;
+    another attempt holds it."""
+    if stored is None:
+        return EffectRenewRefused(EFFECT_NOT_FOUND_REASON)
+    if holder is None:
+        return EffectRenewRefused(EFFECT_NOT_LEASED_REASON)
+    if stored.state != EFFECT_STATE_UNKNOWN:
+        return EffectRenewRefused(EFFECT_ALREADY_SETTLED_REASON)
+    if not holder.is_attempt(attempt_sha256):
+        return EffectRenewRefused(EFFECT_ATTEMPT_REPLACED_REASON)
+    return None
+
+
+def renewed_from_memory(
+    leases: EffectLeaseTable, key: str, attempt_sha256: str
+) -> EffectLeaseRenewed | EffectRenewRefused | EffectLeaseNotConfirmed | None:
+    """The renewal's answer from the lease table alone, or ``None`` when the
+    table does not hold the key and its row has to answer."""
+    answer = leases.renew(key, attempt_sha256)
+    if isinstance(answer, Renewed):
+        return EffectLeaseRenewed(answer.remaining)
+    if isinstance(answer, Replaced):
+        return EffectRenewRefused(EFFECT_ATTEMPT_REPLACED_REASON)
+    return EffectLeaseNotConfirmed() if isinstance(answer, NotConfirmed) else None
+
+
+def settled_effect_record(
+    stored: EffectRecord, *, settler: UUID, settled_as: str, evidence_digest: str, settled_at: float
+) -> EffectRecord:
+    """``stored`` moved to ``settled_as``, everything the begin recorded
+    unchanged."""
+    return replace(
+        stored,
+        state=settled_as,
+        settled_at=settled_at,
+        settled_by=settler,
+        evidence_digest=evidence_digest,
     )
 
 
@@ -1968,6 +2131,92 @@ class EffectRecordStore(Protocol):
         (``not_attempted`` is never stored). A plain read. A key outside the
         effect key bound raises :class:`~ccs.core.exceptions.EffectInputInvalid`,
         which never repeats the key."""
+        ...
+
+
+@runtime_checkable
+class EffectLeaseStore(Protocol):
+    """Leases on effect keys: the surface of a store that can say whether the
+    caller that began a key may still be running. Apart from
+    :class:`EffectRecordStore`, so a store can keep effect records and no leases.
+
+    A key is leased or not for life, by the begin that recorded it. The holder of
+    a leased key renews its lease while its effect runs, and settles the key by
+    its attempt id. Once a lease has ended, another caller takes the key over:
+    it then holds the key, and the former holder can no longer renew or settle
+    it. A takeover never runs the effect again.
+
+    The store keeps who holds a key on the key's own record. When each lease ends
+    it keeps in memory, by its own clock, so after a restart every leased key that
+    is not settled has one full lease again, from :meth:`serve_effect_leases`. A
+    renewal writes nothing.
+
+    Every verb but the last raises
+    :class:`~ccs.core.exceptions.EffectLeaseUnsupported`, storing nothing, while
+    :attr:`offers_effect_leases` is ``False``."""
+
+    @property
+    def offers_effect_leases(self) -> bool:
+        """Whether this store can lease a key. Decided when it was opened."""
+        ...
+
+    def effect_begin_leased(
+        self,
+        key: str,
+        *,
+        payload_digest: str,
+        basis_members: Sequence[EffectBasisMember],
+        owner: UUID,
+        begun_at: float,
+        lease_seconds: float,
+    ) -> EffectBeginAdmitted | EffectBeginRefused:
+        """:meth:`EffectRecordStore.effect_begin`, with a lease of
+        ``lease_seconds`` on the key it admits. The record and its holder are
+        stored in one atomic step, and :attr:`EffectBeginAdmitted.attempt` carries
+        the caller's hold. A refusal is the one the plain begin answers, and
+        leases nothing."""
+        ...
+
+    def effect_settle_attempt(
+        self,
+        key: str,
+        *,
+        settler: UUID,
+        attempt_id: str | None,
+        settled_as: str,
+        evidence_digest: str,
+        settled_at: float,
+        reconciler: UUID | None = None,
+    ) -> EffectSettled | EffectSettleRefused:
+        """:meth:`EffectRecordStore.effect_settle` for a caller that knows about
+        leases. A leased key is settled by whoever presents the holder's
+        ``attempt_id``, under any identity. A key begun without a lease is settled
+        as the plain verb settles it, and only without an ``attempt_id``. See
+        :func:`refuse_attempt_settle` for the refusals."""
+        ...
+
+    def effect_takeover(
+        self, key: str, *, taker: UUID, reconciler: UUID | None = None
+    ) -> EffectTakenOver | EffectTakeoverRefused | EffectLeaseNotConfirmed:
+        """Make ``taker`` the holder of a leased key whose lease has ended, with a
+        lease of the same length. While a ``reconciler`` is named, only it takes a
+        key over. The former holder's attempt id stops working in the same atomic
+        step. See :func:`refuse_effect_takeover` for the refusals."""
+        ...
+
+    def effect_renew(
+        self, key: str, *, attempt_id: str
+    ) -> EffectLeaseRenewed | EffectRenewRefused | EffectLeaseNotConfirmed:
+        """Give the holder a full lease from now. Writes nothing to the store, and
+        for a key whose lease this process holds it waits for no other verb. See
+        :func:`refuse_effect_renew` for the refusals."""
+        ...
+
+    def serve_effect_leases(self) -> None:
+        """Give every leased key that is not settled a full lease from now. A
+        server calls it once callers can reach it; a store used without a server
+        calls it itself at the first verb of this surface. Calling it again gives
+        a full lease again. Does nothing on a store that offers no leases."""
         ...
 
 

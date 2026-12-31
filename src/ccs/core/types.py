@@ -13,10 +13,14 @@ from uuid import UUID, uuid4
 
 from .basis import EffectBasisMember
 from .exceptions import (
+    EFFECT_ATTEMPT_SETTLE_REFUSAL_REASONS,
     EFFECT_BASIS_STALE_REASON,
     EFFECT_BEGIN_REFUSAL_REASONS,
     EFFECT_NOT_FOUND_REASON,
+    EFFECT_OWNER_LIVE_REASON,
+    EFFECT_RENEW_REFUSAL_REASONS,
     EFFECT_SETTLE_REFUSAL_REASONS,
+    EFFECT_TAKEOVER_REFUSAL_REASONS,
     EffectInputInvalid,
 )
 from .states import MESIState, TransientState
@@ -865,9 +869,13 @@ def check_effect_key(key: object) -> str:
 
 
 def _check_sha256_hex(digest: object, input_name: str) -> str:
-    if not isinstance(digest, str) or SHA256_HEX_RE.match(digest) is None:
-        raise EffectInputInvalid(input_name, f"{input_name} must be 64 lowercase hex characters (SHA-256)")
-    return digest
+    return _check_sha256_hex_form(digest, input_name, "64 lowercase hex characters (SHA-256)")
+
+
+def _check_sha256_hex_form(value: object, input_name: str, form: str) -> str:
+    if not isinstance(value, str) or SHA256_HEX_RE.match(value) is None:
+        raise EffectInputInvalid(input_name, f"{input_name} must be {form}")
+    return value
 
 
 def check_payload_digest(digest: object) -> str:
@@ -979,6 +987,56 @@ class EffectRecord:
         object.__setattr__(self, "key_sha256", _key_sha256(self.key))
 
 
+#: The shortest and the longest lease a key can be begun or taken over with, and
+#: the length used when a caller states none. Seconds.
+EFFECT_LEASE_MIN_SECONDS = 15.0
+EFFECT_LEASE_MAX_SECONDS = 3600.0
+EFFECT_LEASE_DEFAULT_SECONDS = 30.0
+
+
+def check_lease_seconds(seconds: object, *, shortest: float = EFFECT_LEASE_MIN_SECONDS) -> float:
+    """Return ``seconds`` as a ``float`` when it is a lease length from
+    ``shortest`` to :data:`EFFECT_LEASE_MAX_SECONDS`, never a ``bool``, else
+    raise :class:`EffectInputInvalid`."""
+    if (
+        isinstance(seconds, bool)
+        or not isinstance(seconds, (int, float))
+        or not shortest <= seconds <= EFFECT_LEASE_MAX_SECONDS
+    ):
+        raise EffectInputInvalid(
+            "lease_seconds",
+            f"lease_seconds must be a number from {shortest:g} to {EFFECT_LEASE_MAX_SECONDS:g}, and not a bool",
+        )
+    return float(seconds)
+
+
+def check_attempt_id(attempt_id: object) -> str:
+    """Return ``attempt_id`` unchanged when it has the form of an attempt id, 64
+    lowercase hex characters, else raise :class:`EffectInputInvalid`, whose
+    message never repeats it."""
+    return _check_sha256_hex_form(attempt_id, "attempt_id", "64 lowercase hex characters")
+
+
+@dataclass(frozen=True)
+class EffectAttempt:
+    """One caller's hold on a leased key, returned once: by the begin that was
+    admitted, or by the takeover.
+
+    - ``attempt_id`` -- a secret minted for this hold. Whoever presents it renews
+      and settles the key, under any identity. The store keeps only its SHA-256,
+      so a lost id cannot be read back, and no record, refusal or log shows it.
+      It stays out of ``repr``. Do not log it.
+    - ``token`` -- how often the key was taken over: 0 for the caller that began
+      it, then one more at each takeover. Send it with the write, so that the
+      target can refuse a write whose token is lower than the highest it was
+      given for this key. Read it here and nowhere else.
+    - ``lease_seconds`` -- how long the hold lasts without a renewal."""
+
+    attempt_id: str = field(repr=False)
+    token: int
+    lease_seconds: float
+
+
 @dataclass(frozen=True)
 class EffectBeginAdmitted:
     """A begin was admitted: the key was fresh and is now recorded ``unknown``.
@@ -998,6 +1056,8 @@ class EffectBeginAdmitted:
 
     record: EffectRecord
     durable: bool
+    #: Set only when the begin asked for a lease: the caller's hold on the key.
+    attempt: EffectAttempt | None = None
 
 
 @dataclass(frozen=True)
@@ -1062,17 +1122,89 @@ class EffectSettleRefused:
     """A settle was refused, and nothing was written.
 
     ``reason`` is one of
-    :data:`~ccs.core.exceptions.EFFECT_SETTLE_REFUSAL_REASONS`. An
+    :data:`~ccs.core.exceptions.EFFECT_SETTLE_REFUSAL_REASONS`, or, for a settle
+    that may carry an attempt id, one of
+    :data:`~ccs.core.exceptions.EFFECT_ATTEMPT_SETTLE_REFUSAL_REASONS`. An
     ``effect_not_found`` refusal carries no record. Every other refusal carries
     the stored record: ``effect_already_settled`` reports the stored state,
-    settler and evidence digest through it.
+    settler and evidence digest through it. ``lease_remaining`` is the time the
+    lease has left, in seconds, and set only for ``effect_owner_live``.
     """
 
     reason: str
     record: EffectRecord | None = None
+    lease_remaining: float | None = None
 
     def __post_init__(self) -> None:
-        if self.reason not in EFFECT_SETTLE_REFUSAL_REASONS:
+        if self.reason not in EFFECT_SETTLE_REFUSAL_REASONS | EFFECT_ATTEMPT_SETTLE_REFUSAL_REASONS:
             raise ValueError(f"unknown effect settle refusal reason {self.reason!r}")
         if (self.record is None) != (self.reason == EFFECT_NOT_FOUND_REASON):
             raise ValueError("a not-found refusal carries no record, and every other settle refusal carries one")
+        _check_lease_remaining(self.reason, self.lease_remaining)
+
+
+def _check_lease_remaining(reason: str, lease_remaining: float | None) -> None:
+    if (lease_remaining is None) != (reason != EFFECT_OWNER_LIVE_REASON):
+        raise ValueError("only an owner-live refusal carries the time the lease has left, and it always does")
+
+
+@dataclass(frozen=True)
+class EffectTakenOver:
+    """A takeover was taken: the caller now holds the key with ``attempt``, and
+    whoever held it before can no longer renew or settle it.
+
+    This is not permission to run the effect. The former holder may still be
+    running, so first give the target ``attempt.token``, then look the effect up
+    there, then settle the key."""
+
+    record: EffectRecord
+    attempt: EffectAttempt
+
+
+@dataclass(frozen=True)
+class EffectTakeoverRefused:
+    """A takeover was refused, and nothing was written. ``reason`` is one of
+    :data:`~ccs.core.exceptions.EFFECT_TAKEOVER_REFUSAL_REASONS`; ``record`` is
+    the stored record, ``None`` only for ``effect_not_found``; and
+    ``lease_remaining`` the time the lease has left, in seconds, set only for
+    ``effect_owner_live``."""
+
+    reason: str
+    record: EffectRecord | None = None
+    lease_remaining: float | None = None
+
+    def __post_init__(self) -> None:
+        if self.reason not in EFFECT_TAKEOVER_REFUSAL_REASONS:
+            raise ValueError(f"unknown effect takeover refusal reason {self.reason!r}")
+        if (self.record is None) != (self.reason == EFFECT_NOT_FOUND_REASON):
+            raise ValueError("a not-found refusal carries no record, and every other takeover refusal carries one")
+        _check_lease_remaining(self.reason, self.lease_remaining)
+
+
+@dataclass(frozen=True)
+class EffectLeaseRenewed:
+    """The attempt still holds the key, for ``lease_remaining`` seconds from the
+    moment the store answered."""
+
+    lease_remaining: float
+
+
+@dataclass(frozen=True)
+class EffectRenewRefused:
+    """The attempt does not hold the key, and never will again. ``reason`` is one
+    of :data:`~ccs.core.exceptions.EFFECT_RENEW_REFUSAL_REASONS`. Do not run the
+    effect on this answer."""
+
+    reason: str
+
+    def __post_init__(self) -> None:
+        if self.reason not in EFFECT_RENEW_REFUSAL_REASONS:
+            raise ValueError(f"unknown effect renew refusal reason {self.reason!r}")
+
+
+@dataclass(frozen=True)
+class EffectLeaseNotConfirmed:
+    """The store cannot say now who holds the key: a takeover of it is being
+    committed, or the store ended a transaction in a state it cannot read. It is
+    neither a renewal nor a refusal. Ask again, and do not run the effect on
+    this answer."""

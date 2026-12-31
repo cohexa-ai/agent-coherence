@@ -769,6 +769,30 @@ EFFECT_RECORD_UNSUPPORTED_REASON = "effect_record_unsupported"
 """The class reason of :class:`EffectRecordUnsupported`: the registry in use
 keeps no effect records."""
 
+EFFECT_OWNER_LIVE_REASON = "effect_owner_live"
+"""A settle without an attempt id, or a takeover, of a leased key whose lease is
+still running. The refusal carries the time the lease has left. Wait that long,
+then take the key over."""
+
+EFFECT_TAKEOVER_REQUIRED_REASON = "effect_takeover_required"
+"""A settle without an attempt id of a leased key whose lease has ended. The
+holder may still be running, so take the key over first, and settle with the
+attempt id the takeover returns."""
+
+EFFECT_ATTEMPT_REPLACED_REASON = "effect_attempt_replaced"
+"""A settle or a renewal with an attempt id that does not hold the key: another
+caller took the key over, or the id belongs to another key. Do not run the
+effect."""
+
+EFFECT_NOT_LEASED_REASON = "effect_not_leased"
+"""A takeover, a renewal, or a settle with an attempt id, of a key that was begun
+without a lease. Such a key never gets one: its owner, or the reconciler the
+coordinator names, settles it without an attempt id."""
+
+EFFECT_LEASE_UNSUPPORTED_REASON = "effect_lease_unsupported"
+"""The class reason of :class:`EffectLeaseUnsupported`: the store in use cannot
+lease a key. Nothing was stored."""
+
 EFFECT_BEGIN_REFUSAL_REASONS: frozenset[str] = frozenset(
     {
         EFFECT_OUTCOME_UNKNOWN_REASON,
@@ -800,6 +824,60 @@ EFFECT_REASONS: frozenset[str] = (
     | frozenset({EFFECT_INPUT_INVALID_REASON, EFFECT_RECORD_UNSUPPORTED_REASON})
 )
 """Every wire reason the effect-outcome record adds."""
+
+EFFECT_TAKEOVER_REFUSAL_REASONS: frozenset[str] = frozenset(
+    {
+        EFFECT_NOT_FOUND_REASON,
+        EFFECT_RECONCILER_ONLY_REASON,
+        EFFECT_ALREADY_SETTLED_REASON,
+        EFFECT_NOT_LEASED_REASON,
+        EFFECT_OWNER_LIVE_REASON,
+    }
+)
+"""The reasons a refused takeover carries, checked in this order: not found;
+reconciler only, while a reconciler is named; already settled; not leased; then
+owner live. A refused takeover changed nothing."""
+
+EFFECT_RENEW_REFUSAL_REASONS: frozenset[str] = frozenset(
+    {
+        EFFECT_NOT_FOUND_REASON,
+        EFFECT_NOT_LEASED_REASON,
+        EFFECT_ALREADY_SETTLED_REASON,
+        EFFECT_ATTEMPT_REPLACED_REASON,
+    }
+)
+"""The reasons a refused renewal carries, checked in this order: not found; not
+leased; already settled; then attempt replaced. Each one is final for that
+attempt."""
+
+EFFECT_ATTEMPT_SETTLE_REFUSAL_REASONS: frozenset[str] = frozenset(
+    {
+        EFFECT_NOT_FOUND_REASON,
+        EFFECT_RECONCILER_ONLY_REASON,
+        EFFECT_ALREADY_SETTLED_REASON,
+        EFFECT_NOT_LEASED_REASON,
+        EFFECT_ATTEMPT_REPLACED_REASON,
+        EFFECT_OWNER_LIVE_REASON,
+        EFFECT_TAKEOVER_REQUIRED_REASON,
+    }
+)
+"""The reasons a refused settle of a leased key carries, checked in this order:
+not found; reconciler only, while a reconciler is named; already settled; not
+leased; then, with an attempt id, attempt replaced; and without one, owner live
+while the lease runs, else takeover required."""
+
+EFFECT_LEASE_REASONS: frozenset[str] = frozenset(
+    {
+        EFFECT_OWNER_LIVE_REASON,
+        EFFECT_TAKEOVER_REQUIRED_REASON,
+        EFFECT_ATTEMPT_REPLACED_REASON,
+        EFFECT_NOT_LEASED_REASON,
+        EFFECT_LEASE_UNSUPPORTED_REASON,
+    }
+)
+"""The reasons only a call about a lease can meet. No verb without a lease
+answers one, so they stand apart from :data:`EFFECT_REASONS`."""
+
 
 # ---------------------------------------------------------------------------
 # MCP-C deny vocabulary (stale-write-guard-fs, 2026-06-18 plan, Unit 1)
@@ -2304,6 +2382,18 @@ class EffectRecordUnsupported(CoherenceError):
     across a process boundary."""
 
     reason = EFFECT_RECORD_UNSUPPORTED_REASON
+
+
+class EffectLeaseUnsupported(CoherenceError):
+    """The store in use cannot lease an effect key, so a begin that asks for a
+    lease, a takeover and a renewal are refused, and nothing is stored: never a
+    begin without the lease it asked for. A store that keeps no leases answers
+    it, and so does a SQLite file opened without its writer lock, because a
+    process this one cannot see could then hold a lease on the same file.
+    Carries :data:`EFFECT_LEASE_UNSUPPORTED_REASON`. Message only, so it pickles
+    whole across a process boundary."""
+
+    reason = EFFECT_LEASE_UNSUPPORTED_REASON
 
 
 class LivenessSourceMismatch(CoherenceError):

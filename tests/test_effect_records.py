@@ -115,6 +115,8 @@ _EVIDENCE_DIGEST = hashlib.sha256(b'{"receipt": "r-17", "amount": 12}').hexdiges
 _OTHER_EVIDENCE_DIGEST = hashlib.sha256(b'{"receipt": "r-18"}').hexdigest()
 
 EFFECT_VERBS = frozenset({"effect_begin", "effect_settle", "get_effect_record"})
+# Tested in tests/test_effect_leases.py.
+_LEASE_VERBS = frozenset({"effect_begin_leased", "effect_settle_attempt"})
 
 _RACE_ROUNDS = 25
 _JOIN_TIMEOUT = 10.0
@@ -1210,11 +1212,11 @@ def test_a_begin_race_stores_one_row(registry) -> None:
     assert _effect_row_count(registry) == 1
 
 
-def test_only_settle_can_produce_confirmed(registry) -> None:
-    """No registry member but the settle changes an effect record. Every other
-    public member is driven with the arguments the lock-coverage check
-    synthesizes; every record, each state included, is unchanged afterwards and
-    no record is added."""
+def test_only_the_begins_and_the_settles_change_a_record(registry) -> None:
+    """No registry member but the two begins and the two settles changes an
+    effect record. Every other public member, the takeover included, is driven
+    with the arguments the lock-coverage check synthesizes; every record, each
+    state included, is unchanged afterwards and no record is added."""
     _admitted(registry, "begun")
     seeded = {
         "begun": registry.get_effect_record("begun"),
@@ -1222,7 +1224,7 @@ def test_only_settle_can_produce_confirmed(registry) -> None:
         "rejected": _settled(registry, EFFECT_STATE_REJECTED, "rejected"),
     }
     # ``close`` ends the connection the check reads through and writes no row.
-    others = sorted(set(_public_members(type(registry))) - EFFECT_VERBS - {"close"})
+    others = sorted(set(_public_members(type(registry))) - EFFECT_VERBS - _LEASE_VERBS - {"close"})
 
     for name in others:
         member = inspect.getattr_static(type(registry), name)

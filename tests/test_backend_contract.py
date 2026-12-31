@@ -37,6 +37,7 @@ import pytest
 from ccs.coordinator.backend_contract import (
     BACKEND_SOURCED_LIVENESS,
     EFFECT_CLASSIFICATION,
+    EFFECT_LEASE_CLASSIFICATION,
     MEMBER_CLASSIFICATION,
     R9_ATOMIC_BOUNDARY,
     R12_EPOCH,
@@ -185,6 +186,23 @@ def test_effect_verbs_are_classified_apart_and_outside_the_boundary() -> None:
     assert not set(EFFECT_CLASSIFICATION) & set(MEMBER_CLASSIFICATION)
 
 
+def test_the_lease_members_are_classified_apart_from_the_effect_records() -> None:
+    """A backend that keeps effect records is not made to host leases, and no
+    lease member is part of the single-writer step."""
+    assert {name: contract.member_class for name, contract in EFFECT_LEASE_CLASSIFICATION.items()} == {
+        "offers_effect_leases": MemberClass.READ_ONLY,
+        "effect_begin_leased": MemberClass.INDEPENDENT,
+        "effect_settle_attempt": MemberClass.INDEPENDENT,
+        "effect_takeover": MemberClass.INDEPENDENT,
+        "effect_renew": MemberClass.INDEPENDENT,
+        "serve_effect_leases": MemberClass.INDEPENDENT,
+    }
+    for name, contract in EFFECT_LEASE_CLASSIFICATION.items():
+        assert (contract.name, contract.surface) == (name, "effect_lease")
+        assert contract.rationale, name
+    assert not set(EFFECT_LEASE_CLASSIFICATION) & (set(MEMBER_CLASSIFICATION) | set(EFFECT_CLASSIFICATION))
+
+
 def test_classification_enum_has_exactly_three_classes() -> None:
     """The member-class taxonomy is exactly {ATOMIC_CLASS, INDEPENDENT,
     READ_ONLY} — a value outside it cannot be represented."""
@@ -236,6 +254,14 @@ def test_effect_records_must_rehome_and_never_span_the_effect() -> None:
     assert "never spans the external effect" in consequence
     assert "begin commits before the effect" in consequence
     assert "settle is fenced" in consequence
+    assert "who holds a leased key is on its record" in consequence
+
+
+def test_when_a_lease_ends_is_derived_again_as_a_full_lease() -> None:
+    """Lost with the process, and never read as an ended lease."""
+    (item,) = [item for item in STATELESSNESS_INVENTORY if item.name == "effect lease ends"]
+    assert item.disposition is Disposition.DERIVABLE
+    assert "one full lease again" in item.consequence
 
 
 def test_disposition_enum_has_exactly_three_values() -> None:

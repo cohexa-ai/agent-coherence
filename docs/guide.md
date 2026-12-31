@@ -111,10 +111,29 @@ For security-sensitive installs with full transitive hash pinning, see [the secu
 
 ## Upgrading from 0.18.0
 
-A workspace that keeps its state in `.coherence/state.db`, as every workspace
-does by default, needs no migration: this release keeps registry schema 11, so
-a 0.18.0 store opens as it is, and 0.18.0 still opens a store this release has
-written. Upgrade the coordinator and its clients together, as before.
+A workspace keeps its state in `.coherence/state.db` by default, and this
+release moves that store from registry schema 11, which 0.17.0 to 0.18.0 write,
+to schema 12. That step cannot be undone: 0.17.0 to 0.18.0 refuse a store at
+schema 12 with `SchemaVersionError`, `reason` `schema_newer`, and leave the file
+as it is. So copy `.coherence/` before the first start: stop every Claude Code
+session, `CoherentVolume` process and MCP server that uses the workspace, then
+the coordinator with `agent-coherence-coordinator --prepare-for-migration`, and
+copy the directory with its permissions, for example
+`cp -Rp .coherence /path/to/backup/coherence-0.18.0`. Then upgrade the
+coordinator and its clients together, as before. A copy put back later has lost
+everything recorded since, the [effect-outcome records](#effect-outcome-record)
+included, so look those effects up at their targets before any caller begins one
+of them again.
+
+Nothing else is needed. The first read-write open by this release migrates the
+store: a coordinator does it for `.coherence/state.db`,
+`agent-coherence-workspace` for its own `.coherence/workspace.db`, and
+`SqliteArtifactRegistry` for a store you open yourself. A read-only open never
+migrates, and refuses a schema-11 store with `reason` `schema_older` until then.
+Schema 12 adds four columns to the `effect_records` table, empty in every record
+the store held before, and changes nothing else.
+[`--check-store`](#checking-a-store-before-a-coordinator-starts) says whether a
+start would migrate a store.
 
 A store in Postgres is different: it moves to schema version 5, by hand, with
 every coordinator on it stopped. See
@@ -307,11 +326,11 @@ there instead.
 
 ## Upgrading from 0.17.1
 
-This release keeps registry schema 11, so a 0.17.1 store in
-`.coherence/state.db` opens as it is and needs no migration. A store in
-Postgres takes [the script above](#upgrade-the-store-in-postgres). Upgrade the
-coordinator and its clients together, and pair it with plugin 0.8.1. Read
-[Upgrading from 0.18.0](#upgrading-from-0180) too. Coming from 0.17.0, read
+This release moves a 0.17.1 store in `.coherence/state.db` to registry schema 12,
+which cannot be undone, so read [Upgrading from 0.18.0](#upgrading-from-0180)
+first and copy `.coherence/`. A store in Postgres takes
+[the script above](#upgrade-the-store-in-postgres). Upgrade the coordinator and
+its clients together, and pair it with plugin 0.8.1. Coming from 0.17.0, read
 [Upgrading from 0.17.0](#upgrading-from-0170) as well; from 0.16.1 or earlier,
 read [Upgrading from 0.16.1](#upgrading-from-0161) first and back up
 `.coherence/`.
@@ -351,8 +370,9 @@ including the Security entries.
 
 ## Upgrading from 0.17.0
 
-This release keeps registry schema 11, so a 0.17.0 store opens as it is and
-needs no migration, and 0.17.0 still opens a store this release has written.
+This release moves a 0.17.0 store to registry schema 12, which cannot be undone,
+so read [Upgrading from 0.18.0](#upgrading-from-0180) first and copy
+`.coherence/`.
 Upgrade the coordinator and its clients together, as before. Plugin 0.8.0
 stays the plugin to pair with it. Coming from 0.16.1 or earlier, read
 [Upgrading from 0.16.1](#upgrading-from-0161) first and back up `.coherence/`.
@@ -397,8 +417,8 @@ entries.
 
 ## Upgrading from 0.16.1
 
-This release moves the workspace store to registry schema 11, which adds the
-table that holds [effect-outcome records](#effect-outcome-record). That step
+This release moves the workspace store to registry schema 12, which has the
+table that holds [effect-outcome records](#effect-outcome-record). That move
 cannot be undone, so take a copy of the store first. Upgrade the coordinator
 and every client that talks to it together: the Claude Code hook client, the
 console scripts, `CoherentVolume` with the MCP server built on it,
@@ -409,13 +429,13 @@ under [What changes for a 0.16.1 user](#what-changes-for-a-0161-user); the
 ### Back up `.coherence/` before the first start
 
 This release moves the workspace store from registry schema 10, which 0.16.0
-and 0.16.1 write, to schema 11. Schema 11 adds one table, `effect_records`,
-and changes no other table. A coordinator of this release migrates
+and 0.16.1 write, to schema 12, through schema 11. The two steps add one table,
+`effect_records`, and change no other table. A coordinator of this release migrates
 `.coherence/state.db` the first time it opens it, and
 `agent-coherence-workspace` migrates its own `.coherence/workspace.db` the
 same way; a store an embedder opens with `SqliteArtifactRegistry` migrates on
 its first read-write open. There is no step back down: 0.16.0 and 0.16.1
-refuse a store at schema 11 with `SchemaVersionError`, `reason`
+refuse a store at schema 12 with `SchemaVersionError`, `reason`
 `schema_newer`, and leave the file as it is. From then on the only ways back
 are to upgrade again, or to restore a copy taken before the upgrade and lose
 everything recorded since.
@@ -1584,9 +1604,9 @@ A coordinator can also keep its state in a Postgres store you provision; that is
 
 0.17.0 built on 0.16.1: a strict-mode session that can read a stale file again and keep working, and an opt-in deny for edits of a held strict file.
 
-**Upgrading from 0.18.0.** A workspace on the default store, with its coordinator on loopback, needs no migration. A store in Postgres has to be upgraded by hand, with every coordinator on it stopped, and an earlier release then refuses it; [Upgrading from 0.18.0](#upgrading-from-0180) has the steps, which are the same for a store from 0.17.x. A coordinator on a non-loopback address (experimental) now starts only with a certificate and with its state in Postgres, and its clients need https; [Move a remote coordinator to https](#move-a-remote-coordinator-to-https) has those steps.
+**Upgrading from 0.18.0.** Back up `.coherence/` before the first start: the registry schema of the default store moves from 11 to 12, a writer of this release migrates the store, and 0.17.0 to 0.18.0 then refuse it. A store in Postgres has to be upgraded by hand, with every coordinator on it stopped, and an earlier release then refuses it; [Upgrading from 0.18.0](#upgrading-from-0180) has the steps, which are the same for a store from 0.17.x. A coordinator on a non-loopback address (experimental) now starts only with a certificate and with its state in Postgres, and its clients need https; [Move a remote coordinator to https](#move-a-remote-coordinator-to-https) has those steps.
 
-**Upgrading from 0.16.x.** Back up `.coherence/` before the first start: the registry schema moves from 10 to 11, a writer of 0.17.0 or later migrates the store, and 0.16.x then refuses it. If you stop a 0.16.1 coordinator with `--prepare-for-migration` before upgrading, check that the process named in `.coherence/server.pid` has exited, and end it if not, before you back up and upgrade (after the upgrade, the `--prepare-for-migration` of 0.17.1 ends it once it confirms it); the guide's [Upgrading from 0.16.1](#upgrading-from-0161) has the steps. Upgrade the coordinator and its clients together. A plain write can now raise `CommitLanding`, a path into `.coherence` raises `WorkspacePathRefused`, `**/plan.md` no longer matches `myplan.md`, and in remote coordinator mode (experimental, demo-grade and off by default) the secret and CA files must be regular files; the guide's [Upgrading from 0.16.1](#upgrading-from-0161) lists the changes and the backup steps, and [CHANGELOG.md](../CHANGELOG.md) has the full upgrade note. Plugin 0.7.1 works with 0.17.0 and 0.17.1; pair them with plugin 0.8.0 or later for the same `**/` matching. From 0.16.0, read the 0.16.1 upgrade note in [CHANGELOG.md](../CHANGELOG.md), then [Upgrading from 0.16.1](#upgrading-from-0161). From 0.15.0, read [Upgrading from 0.15.0](#upgrading-from-0150) as well.
+**Upgrading from 0.16.x.** Back up `.coherence/` before the first start: the registry schema moves from 10 to 12, a writer of this release migrates the store, and 0.16.x then refuses it. If you stop a 0.16.1 coordinator with `--prepare-for-migration` before upgrading, check that the process named in `.coherence/server.pid` has exited, and end it if not, before you back up and upgrade (after the upgrade, the `--prepare-for-migration` of 0.17.1 ends it once it confirms it); the guide's [Upgrading from 0.16.1](#upgrading-from-0161) has the steps. Upgrade the coordinator and its clients together. A plain write can now raise `CommitLanding`, a path into `.coherence` raises `WorkspacePathRefused`, `**/plan.md` no longer matches `myplan.md`, and in remote coordinator mode (experimental, demo-grade and off by default) the secret and CA files must be regular files; the guide's [Upgrading from 0.16.1](#upgrading-from-0161) lists the changes and the backup steps, and [CHANGELOG.md](../CHANGELOG.md) has the full upgrade note. Plugin 0.7.1 works with 0.17.0 and 0.17.1; pair them with plugin 0.8.0 or later for the same `**/` matching. From 0.16.0, read the 0.16.1 upgrade note in [CHANGELOG.md](../CHANGELOG.md), then [Upgrading from 0.16.1](#upgrading-from-0161). From 0.15.0, read [Upgrading from 0.15.0](#upgrading-from-0150) as well.
 
 See [CHANGELOG.md](../CHANGELOG.md) for the full version history and [releases](https://github.com/Cohexa-ai/agent-coherence/releases) for tagged artifacts. Alpha — APIs may change before `v1.0`.
 
@@ -5224,7 +5244,7 @@ A coordinator that serves from Postgres adds `"registry_backend": "postgres"` to
 every `/status` view, the [degraded](#when-the-registry-is-busy) answer
 included. A SQLite-backed coordinator never sends the key, so its absence means
 SQLite. `registry_schema_version` is then the Postgres store's schema version (5
-in this release), which counts different steps from the SQLite store's (11), so
+in this release), which counts different steps from the SQLite store's (12), so
 read it together with `registry_backend`. The operator view also carries
 `store_clock_unix_ts` (see [The store keeps the time](#the-store-keeps-the-time)).
 When the store fails a read, `/status`
@@ -7613,10 +7633,11 @@ and a value outside its bound raises `EffectInputInvalid`:
 
 ### Upgrading
 
-Records live in their own table, added by registry schema version 11. A store
-migrates on its first read-write open by this release, and earlier releases
-refuse it from then on: back up `.coherence/` first, as
-[Upgrading from 0.16.1](#upgrading-from-0161) describes.
+Records live in their own table, added by registry schema version 11 and
+extended by version 12. A store at an earlier version migrates on its first
+read-write open by this release, and earlier releases refuse it from then on:
+back up `.coherence/` first, as [Upgrading from 0.18.0](#upgrading-from-0180)
+describes.
 
 ## Caller principal
 

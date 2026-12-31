@@ -1077,8 +1077,8 @@ def test_fresh_db_is_created_at_the_head_with_the_transfer_table(tmp_path: Path)
     db = tmp_path / "fresh.db"
     with SqliteArtifactRegistry(db):
         pass
-    assert SCHEMA_USER_VERSION == 11
-    assert _user_version(db) == 11
+    assert SCHEMA_USER_VERSION == 12
+    assert _user_version(db) == 12
     assert "transfer_records" in _tables(db)
 
 
@@ -1097,7 +1097,7 @@ def test_a_migrated_transfer_table_equals_a_fresh_one(tmp_path: Path) -> None:
     with SqliteArtifactRegistry(migrated):
         pass
 
-    assert _user_version(migrated) == 11
+    assert _user_version(migrated) == 12
     assert _transfer_table_shape(migrated) == _transfer_table_shape(fresh)
     columns, foreign_keys = _transfer_table_shape(fresh)
     assert columns and foreign_keys  # non-empty: the probe sees the table
@@ -1133,7 +1133,7 @@ def test_v7_origin_walk_lands_the_transfer_table_at_the_head_stamp(tmp_path: Pat
     with SqliteArtifactRegistry(db):
         pass
 
-    assert _user_version(db) == 11
+    assert _user_version(db) == 12
     assert {"caller_principals", "transfer_records"} <= _tables(db)
 
 
@@ -1176,7 +1176,7 @@ def test_a_crash_before_the_v9_stamp_leaves_a_bootable_v8(tmp_path: Path) -> Non
     assert "transfer_records" not in _tables(db)
     with SqliteArtifactRegistry(db):
         pass
-    assert _user_version(db) == 11
+    assert _user_version(db) == 12
     assert "transfer_records" in _tables(db)
 
 

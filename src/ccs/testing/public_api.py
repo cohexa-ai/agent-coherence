@@ -83,6 +83,7 @@ _REGISTRY_PROTOCOLS = (
         "SqliteExtended",
         "ForeignWriteDetection",
         "EffectRecordStore",
+        "EffectLeaseStore",
         "LivenessSweepStore",
         "CoordinatorEpochStore",
         "WriteAcquireStore",

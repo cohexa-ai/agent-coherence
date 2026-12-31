@@ -19,8 +19,8 @@ table and neither column. Pinned here, in the house migration shape:
 - a v10 stamp (or a later one) without either column is refused as
   foreign-or-corrupt.
 
-v11 (the ``effect_records`` table) follows, so every walk here ends at the
-v11 stamp.
+v11 (the ``effect_records`` table) and v12 (its lease columns) follow, so every
+walk here ends at the v12 stamp.
 """
 
 from __future__ import annotations
@@ -133,8 +133,8 @@ def test_fresh_db_has_the_columns_at_the_head_stamp(tmp_path: Path) -> None:
     db = tmp_path / "fresh.db"
     with SqliteArtifactRegistry(db):
         pass
-    assert SCHEMA_USER_VERSION == 11
-    assert _user_version(db) == 11
+    assert SCHEMA_USER_VERSION == 12
+    assert _user_version(db) == 12
     assert {"receiver", "registered_by"} <= _checkpoint_columns(db)
 
 
@@ -164,7 +164,7 @@ def test_a_v9_store_migrates_and_its_manifests_are_unclaimed(tmp_path: Path) -> 
         )
         assert result.retry_of_own_registration is False
         assert reg.get_checkpoint(checkpoint_id).registered_by == controller
-    assert _user_version(db) == 11
+    assert _user_version(db) == 12
     assert "transfer_records" in _tables(db)
 
 
@@ -181,7 +181,7 @@ def test_v8_origin_walk_lands_table_and_columns_at_the_head(tmp_path: Path) -> N
     with SqliteArtifactRegistry(db):
         pass
 
-    assert _user_version(db) == 11
+    assert _user_version(db) == 12
     assert "transfer_records" in _tables(db)
     assert {"receiver", "registered_by"} <= _checkpoint_columns(db)
 
@@ -198,7 +198,7 @@ def test_v7_origin_walk_lands_both_tables_and_columns_at_the_head(tmp_path: Path
     with SqliteArtifactRegistry(db):
         pass
 
-    assert _user_version(db) == 11
+    assert _user_version(db) == 12
     assert {"caller_principals", "transfer_records"} <= _tables(db)
     assert {"receiver", "registered_by"} <= _checkpoint_columns(db)
 
@@ -240,7 +240,7 @@ def test_a_crash_before_the_v10_stamp_leaves_a_bootable_v9(tmp_path: Path) -> No
     assert "registered_by" not in _checkpoint_columns(db)
     with SqliteArtifactRegistry(db):
         pass
-    assert _user_version(db) == 11
+    assert _user_version(db) == 12
     assert {"receiver", "registered_by"} <= _checkpoint_columns(db)
 
 

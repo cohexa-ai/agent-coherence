@@ -153,8 +153,8 @@ def _build(shape: str, root: Path) -> None:
         _revert_to_v9_shape(_current(root))
     elif shape == "v7":
         _revert_to_v7_shape(_current(root))
-    elif shape == "v12":
-        _sql(_current(root), "PRAGMA user_version = 12")
+    elif shape == "v13":
+        _sql(_current(root), "PRAGMA user_version = 13")
     elif shape == "uv_negative":
         _sql(_current(root), "PRAGMA user_version = -1")
     elif shape == "node_stamp":
@@ -318,7 +318,7 @@ def _assert_untouched_check(
         ("v9", _WILL_MIGRATE, 9, None),
         ("v7", _WILL_MIGRATE, 7, None),
         ("raw_v1", _WILL_MIGRATE, 1, None),
-        ("v12", _NEWER, 12, _SCHEMA_NEWER),
+        ("v13", _NEWER, 13, _SCHEMA_NEWER),
         ("node_stamp", _FOREIGN, None, _CROSS_RUNTIME),
         ("node_v3", _FOREIGN, None, _CROSS_RUNTIME),
         ("corrupt_meta", _UNUSABLE, SCHEMA_USER_VERSION, _REGISTRY_META_INCOMPLETE),
@@ -439,9 +439,9 @@ elif mode == "fresh_v9":
     conn.execute("ALTER TABLE workspace_checkpoints DROP COLUMN registered_by")
     conn.execute("PRAGMA user_version = 9")
     keep.append(conn)
-elif mode == "uv12":
+elif mode == "uv13":
     conn = sqlite3.connect(db, isolation_level=None)
-    conn.execute("PRAGMA user_version = 12")
+    conn.execute("PRAGMA user_version = 13")
     keep.append(conn)
 elif mode == "spill":
     # Rollback-journal store: an uncommitted transaction large enough to
@@ -492,9 +492,9 @@ def _hot_fresh_v9(root: Path) -> None:
     assert _sidecar(_db(root), "-wal").stat().st_size > 0
 
 
-def _hot_uv12_in_wal(root: Path) -> None:
+def _hot_uv13_in_wal(root: Path) -> None:
     _build("v10", root)
-    _kill_writer_mid_flight("uv12", _db(root))
+    _kill_writer_mid_flight("uv13", _db(root))
     assert _header_user_version(_db(root)) == SCHEMA_USER_VERSION
     assert _sidecar(_db(root), "-wal").stat().st_size > 0
 
@@ -512,10 +512,10 @@ def _hot_journal_on_v1(root: Path) -> None:
     [
         (_hot_migrated_in_wal, _CURRENT, SCHEMA_USER_VERSION),
         (_hot_fresh_v9, _WILL_MIGRATE, 9),
-        (_hot_uv12_in_wal, _NEWER, 12),
+        (_hot_uv13_in_wal, _NEWER, 13),
         (_hot_journal_on_v1, _WILL_MIGRATE, 1),
     ],
-    ids=["v7-migrated-only-in-wal", "fresh-v9-create", "uv12-only-in-wal", "hot-journal-v1"],
+    ids=["v7-migrated-only-in-wal", "fresh-v9-create", "uv13-only-in-wal", "hot-journal-v1"],
 )
 def test_check_store_reads_through_a_hot_wal_or_journal_like_the_spawn(
     build, outcome: str, found: int,
@@ -525,7 +525,7 @@ def test_check_store_reads_through_a_hot_wal_or_journal_like_the_spawn(
     ``-wal`` or ``-journal``, not in the db file's header. The check copies
     the sidecars with the db, so it answers what the spawn will see: a v7
     store already migrated in its WAL is current; an older build's fresh
-    create (header 0, WAL 9) will migrate; a WAL-only ``user_version`` 12 is
+    create (header 0, WAL 9) will migrate; a WAL-only ``user_version`` 13 is
     newer; a hot journal rolls back to v1, which will migrate. Prevents the
     exact false answer #345 is about — "fresh, nothing to migrate" for a
     store the spawn migrates — and the check replaying the original's WAL or
