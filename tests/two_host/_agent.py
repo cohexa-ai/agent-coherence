@@ -17,6 +17,8 @@ Roles:
 ``volume``  the shipped client, on a workspace of its own
 ``hold``    the store's owner, beside the database
 ``park``    stops the process of another role on its host, and lets it go on
+``host``    ends processes of its host, and reads and moves its clock
+``relay``   a link to the store that loses the answer to a commit
 """
 
 from __future__ import annotations
@@ -39,7 +41,7 @@ from typing import Any
 
 TREE = Path(__file__).resolve().parents[2]
 # What the runner sends to a host, and what a digest covers.
-SHIPPED = ("src", "tests/two_host", "examples/cross_host")
+SHIPPED = ("src", "tests/two_host", "tests/conformance/_pg_link.py", "examples/cross_host")
 SCHEDULED_SHUTDOWN = Path("/run/systemd/shutdown/scheduled")
 # The store gives a waiting commit 1.5 s, so the hold ends well inside that.
 _HOLD_AFTER_FIRST_SEC = 1.0
@@ -48,6 +50,9 @@ _POLL_SEC = 0.005
 # Park lets the process that it stopped go on after this long.
 _STOPPED_AT_MOST_SEC = 60.0
 _STOPS_WITHIN_SEC = 5.0
+_ENDS_WITHIN_SEC = 5.0
+# A coordinator gives one request 4 s, and the store is asked again within that.
+_ANSWER_KEPT_SEC = 2.0
 
 
 def tree_digest(files: Iterable[tuple[str, bytes]]) -> str:
@@ -58,7 +63,7 @@ def tree_digest(files: Iterable[tuple[str, bytes]]) -> str:
 
 def shipped_files(tree: Path) -> Iterator[tuple[str, bytes]]:
     for part in SHIPPED:
-        for path in (tree / part).rglob("*"):
+        for path in (tree / part, *(tree / part).rglob("*")):
             if path.is_file() and "__pycache__" not in path.parts:
                 yield path.relative_to(tree).as_posix(), path.read_bytes()
 
@@ -75,6 +80,12 @@ def process_state(pid: int) -> tuple[str, str]:
     cannot be seen. An id is given out again, an id with its start time is not."""
     fields = _text(f"/proc/{pid}/stat").rpartition(") ")[2].split()
     return (fields[0], fields[19]) if len(fields) > 19 else ("", "")
+
+
+def state_of(pid: int, started: str) -> str:
+    """The state of the one process that this id and start time name, or nothing when it is gone."""
+    state, began = process_state(pid)
+    return state if began == started else ""
 
 
 def own_address() -> str:
@@ -105,6 +116,8 @@ def facts() -> dict[str, Any]:
         "seconds_left": seconds_left(),
         "code": str(Path(ccs.__file__).resolve().parent),
         "digest": tree_digest(shipped_files(TREE)),
+        "pid": os.getpid(),
+        "started": process_state(os.getpid())[1],
     }
 
 
@@ -115,6 +128,12 @@ class Look:
         self.hello: dict[str, Any] = {}
 
 
+def _put_ahead(seconds: float) -> None:
+    """Move the wall clock that this process reads, and nothing else on its host."""
+    right = time.time
+    time.time = lambda: right() + seconds
+
+
 class Serve:
     """A coordinator of its own root, reachable for as long as this process reads input.
 
@@ -122,7 +141,9 @@ class Serve:
     coordinator's tenant, which is NOT supported: a tenant has one coordinator.
     The race does it to reach the store's own arbitration. ``config`` sets fields
     of its ``LifecycleConfig``, such as how long a silent holder keeps its
-    grant. No command has an option for that one.
+    grant. No command has an option for that one. ``ahead`` moves the wall
+    clock of this process alone, by so many seconds. A coordinator takes the
+    time it sends to the store from there.
     """
 
     def __init__(self, arg: dict[str, Any]) -> None:
@@ -131,6 +152,9 @@ class Serve:
         from ccs.core.exceptions import BackendBindRefused  # noqa: PLC0415
 
         os.environ.update(arg["environment"])
+        if arg.get("ahead"):
+            _put_ahead(arg["ahead"])
+        self._count_sweeps()
         self._root = Path(arg["root"])
         self._root.mkdir(parents=True, exist_ok=True)
         self._root = self._root.resolve()
@@ -151,6 +175,26 @@ class Serve:
             "secret": _text(str(self._root / ".coherence" / "hook.secret")),
             "pin": {"tenant": pin.tenant, "root": pin.root, "host": pin.host, "store": pin.store} if pin else None,
         }
+
+    def _count_sweeps(self) -> None:
+        """No route says how often the sweep has looked, only what it took back."""
+        from ccs.coordinator.service import CoordinatorService  # noqa: PLC0415
+
+        sweep, self._sweeps = CoordinatorService.enforce_liveness, 0
+
+        def counted(*args: Any, **more: Any) -> int:
+            taken = sweep(*args, **more)
+            self._sweeps += 1
+            return taken
+
+        CoordinatorService.enforce_liveness = counted
+
+    def clock(self, _: dict[str, Any]) -> dict[str, Any]:
+        """What the coordinator's own clock says, read where it reads it, and
+        how many sweeps it has finished."""
+        from ccs.core.clock import monotonic_seconds  # noqa: PLC0415
+
+        return {"clock": monotonic_seconds(), "sweeps": self._sweeps}
 
     def advance(self, ask: dict[str, Any]) -> dict[str, Any]:
         """Advance the epoch as an operator does, with the shipped command. The
@@ -206,13 +250,20 @@ def _endpoint(arg: dict[str, Any]) -> Any:
 
 
 class Drive:
-    """The documented routes. ``requests`` counts what was sent, one connection each."""
+    """The documented routes. ``requests`` counts what was sent, one connection
+    each. ``session`` and ``epochs`` are what an earlier process of this session
+    remembered, for one that comes back in its place."""
 
     def __init__(self, arg: dict[str, Any]) -> None:
         self._endpoint, self._address = _endpoint(arg), (arg["address"], arg["port"])
-        self._session, self._requests = str(uuid.uuid4()), 0
-        self._epochs: dict[str, str] = {}
-        self.hello: dict[str, Any] = {"pid": os.getpid(), "started": process_state(os.getpid())[1]}
+        self._session, self._requests = arg.get("session") or str(uuid.uuid4()), 0
+        self._epochs: dict[str, str] = arg.get("epochs") or {}
+        self._sent_at, self._signs = 0.0, (0, 0, 0.0, 0.0)
+        self.hello: dict[str, Any] = {}
+
+    def memory(self, _: dict[str, Any]) -> dict[str, Any]:
+        """What this session's process has to know to come back."""
+        return {"session": self._session, "epochs": self._epochs}
 
     def _answer(self, route: str, body: dict[str, Any]) -> dict[str, Any]:
         """What was answered, or nothing: the request may have been carried out
@@ -228,13 +279,15 @@ class Drive:
         from ccs.cli._coherence_client import post  # noqa: PLC0415
 
         self._requests += 1
+        self._sent_at = time.monotonic()
         return post(self._endpoint, route, body)
 
     def status(self, _: dict[str, Any]) -> dict[str, Any]:
         from ccs.cli._coherence_client import get  # noqa: PLC0415
 
         self._requests += 1
-        return {"backend": get(self._endpoint, "/status").get("registry_backend")}
+        said = get(self._endpoint, "/status")
+        return {"backend": said.get("registry_backend"), "reclaims": said.get("sweep_reclaims_by_trigger")}
 
     def read(self, ask: dict[str, Any]) -> dict[str, Any]:
         """The version the coordinator holds, and whether it differs from
@@ -255,6 +308,35 @@ class Drive:
         """Show that this session is alive, with a read that changes nothing else."""
         body = {"session_id": self._session, "path": ask["path"], "content_hash": ask["hash"], "verify_only": True}
         return {"answer": self._answer("/hooks/pre-read", body)}
+
+    def live(self, ask: dict[str, Any]) -> dict[str, Any]:
+        """From now on send such a read ``every`` so many seconds, for as long as
+        this process runs. What was sent before it is the first sign of life."""
+        self._signs = 0, 0, 0.0, self._sent_at
+        threading.Thread(target=self._live, args=(ask,), daemon=True).start()
+        return {}
+
+    def _live(self, ask: dict[str, Any]) -> None:
+        while True:
+            sent, answered, longest, last = self._signs
+            said = self.beat(ask)["answer"]
+            # Such a read is also answered when the coordinator could not take it down.
+            seen = "status" in said and not said.get("degraded")
+            longest = max(longest, time.monotonic() - last)
+            self._signs = sent + 1, answered + seen, longest, self._sent_at if seen else last
+            time.sleep(ask["every"])
+
+    def lived(self, _: dict[str, Any]) -> dict[str, Any]:
+        """The signs of life so far, how long ago the last one that was answered was
+        sent, and the longest time that the coordinator can have gone without one:
+        from the moment one was sent until the next was answered."""
+        sent, answered, longest, last = self._signs
+        since = time.monotonic() - last
+        return {"sent": sent, "answered": answered, "since": since, "gap": max(longest, since)}
+
+    def leave(self, _: dict[str, Any]) -> dict[str, Any]:
+        """End the turn, which gives back every write grant of this session."""
+        return {"answer": self._answer("/hooks/session-stop", {"session_id": self._session})}
 
     def finish(self, ask: dict[str, Any]) -> dict[str, Any]:
         """Commit on the ordinary route, which relies on the grant."""
@@ -395,9 +477,7 @@ class Park:
         self.hello: dict[str, Any] = {}
 
     def _state(self) -> str:
-        """The state of the process it was started for, or nothing when that one is gone."""
-        state, started = process_state(self._pid)
-        return state if started == self._started else ""
+        return state_of(self._pid, self._started)
 
     def stop(self, _: dict[str, Any]) -> dict[str, Any]:
         if self._state():
@@ -428,7 +508,114 @@ class Park:
         self._timer.cancel()
 
 
-ROLES = {"look": Look, "serve": Serve, "drive": Drive, "volume": Volume, "hold": Hold, "park": Park}
+class OnHost:
+    """What is done to a host itself. Its clock is moved as root, by
+    ``_move_clock.py``, which puts it right when this process or its input ends."""
+
+    def __init__(self, _: dict[str, Any]) -> None:
+        self._mover: subprocess.Popen[bytes] | None = None
+        self.hello: dict[str, Any] = {}
+
+    def kill(self, ask: dict[str, Any]) -> dict[str, Any]:
+        """End processes with SIGKILL, which none of them can act on, and say
+        which state each was in before and is in after. One that ended and that
+        its parent has not collected is in ``Z``."""
+        whom = [(one["pid"], one["started"]) for one in ask["processes"]]
+        before = [state_of(*one) for one in whom]
+        for (pid, _), state in zip(whom, before, strict=True):
+            if state:
+                os.kill(pid, signal.SIGKILL)
+        until = time.monotonic() + _ENDS_WITHIN_SEC
+        while any(state_of(*one) not in ("", "Z") for one in whom) and time.monotonic() < until:
+            time.sleep(0.001)
+        return {"before": before, "after": [state_of(*one) for one in whom]}
+
+    def clock(self, _: dict[str, Any]) -> dict[str, Any]:
+        """What this host's clock says."""
+        return {"clock": time.clock_gettime(time.CLOCK_REALTIME)}
+
+    def move(self, ask: dict[str, Any]) -> dict[str, Any]:
+        """Move the clock ``by`` so many seconds, for ``limit`` seconds at most."""
+        program = ["sudo", "-n", sys.executable, "-I", "-B", str(TREE / "tests/two_host/_move_clock.py")]
+        command = [*program, str(ask["by"]), str(ask["limit"])]
+        self._mover = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        return {"moved": self._mover.stdout.readline() == b"moved\n"}
+
+    def put_right(self, ask: dict[str, Any]) -> dict[str, Any]:
+        """Have the clock put right, or with ``wait`` see it done after the limit alone."""
+        if not ask.get("wait"):
+            self._mover.stdin.close()
+        return {"exit": self._mover.wait(20)}
+
+    def in_step(self, _: dict[str, Any]) -> dict[str, Any]:
+        """Whether the service that keeps the clock says that it is right."""
+        command = ["timedatectl", "show", "-p", "NTPSynchronized", "--value"]
+        return {"in_step": subprocess.run(command, capture_output=True, check=False).stdout == b"yes\n"}
+
+    def close(self) -> None:
+        if self._mover:
+            self._mover.stdin.close()
+            self._mover.wait()
+
+
+class Relay:
+    """``FaultyLink`` on this host, in front of the store's server. A lost
+    answer is kept until it is let go, or for ``_ANSWER_KEPT_SEC``, and then the
+    link closes."""
+
+    def __init__(self, arg: dict[str, Any]) -> None:
+        sys.path.append(str(TREE))
+        from tests.conformance._pg_link import FaultyLink, Loss, Tls  # noqa: PLC0415
+
+        tls = Tls(**arg["tls"]) if arg.get("tls") else None
+        self._link, self._loss = FaultyLink(tuple(arg["server"]), arg["listen"], tls), Loss.ANSWER
+        self._met, self._go_on, self._gone = threading.Event(), threading.Event(), threading.Event()
+        self._kept, self._from = 0.0, 0
+        self.hello: dict[str, Any] = {"port": self._link.port}
+
+    def lose(self, ask: dict[str, Any]) -> dict[str, Any]:
+        """Lose the store's answer to the next call of ``function``."""
+        for event in (self._met, self._go_on, self._gone):
+            event.clear()
+        self._link.to_lose.clear()
+        self._from = len(self._link.commits())
+        self._link.lose(ask["function"], self._loss, self._keep)
+        return {}
+
+    def _keep(self) -> None:
+        began = time.monotonic()
+        self._met.set()
+        self._go_on.wait(_ANSWER_KEPT_SEC)
+        self._kept = time.monotonic() - began
+        self._gone.set()
+
+    def met(self, _: dict[str, Any]) -> dict[str, Any]:
+        """Whether the call came, and the store's answer to it is kept here now."""
+        return {"met": self._met.wait(10)}
+
+    def let_go(self, _: dict[str, Any]) -> dict[str, Any]:
+        """Close the link with the answer unsent, and say how long it was kept."""
+        self._go_on.set()
+        return {"kept": self._kept if self._gone.wait(1) else None}
+
+    def seen(self, _: dict[str, Any]) -> dict[str, Any]:
+        """The commits and the questions about one since the last ``lose``, in order."""
+        return {"calls": self._link.commits()[self._from :]}
+
+    def close(self) -> None:
+        self._link.close()
+
+
+ROLES = {
+    "look": Look,
+    "serve": Serve,
+    "drive": Drive,
+    "volume": Volume,
+    "hold": Hold,
+    "park": Park,
+    "host": OnHost,
+    "relay": Relay,
+}
 
 
 def _say(answer: dict[str, Any]) -> None:
@@ -448,7 +635,7 @@ def main() -> None:
             except Exception as error:  # noqa: BLE001 - the runner judges it: no answer is not a verdict
                 _say({"error": type(error).__name__})
     finally:
-        if isinstance(role, (Serve, Park)):
+        if isinstance(role, (Serve, Park, OnHost, Relay)):
             role.close()
 
 

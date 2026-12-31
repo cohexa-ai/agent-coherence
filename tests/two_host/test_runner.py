@@ -28,7 +28,7 @@ import pytest
 from tests.two_host import _agent, _capture, _hosts, _race, _report
 from tests.two_host._hosts import Agent, Hidden, Host, HostFailed, Refused
 from tests.two_host._race import CANNOT_TELL, PASSED, REFUTED, ROUNDS, Round
-from tests.two_host._samples import fence_report, head
+from tests.two_host._samples import dead_report, fence_report, head
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).parent
@@ -42,6 +42,7 @@ def _soon(is_true: Callable[[], bool], within: float = 30) -> bool:
 
 
 TOOL = runpy.run_path(str(REPO_ROOT / "tools" / "run_two_host.py"))
+SCENARIOS = TOOL["SCENARIOS"]
 RUN = "0badc0de"
 A, B = _report.HOSTS
 
@@ -523,17 +524,25 @@ def _sample() -> dict[str, Any]:
     return json.loads(json.dumps(report))
 
 
-SAMPLES = {"commit-race": _sample, "commit-fence": lambda: fence_report(RUN)}
+SAMPLES = {
+    "commit-race": _sample,
+    "commit-fence": lambda: fence_report(RUN),
+    "dead-holder": lambda: dead_report(RUN),
+}
 _problems = partial(_report.problems, run=RUN, kind="commit-race")
 each_kind = pytest.mark.parametrize("kind", SAMPLES)
+
+
+def test_every_run_has_a_kind_of_report_and_a_sample_of_one() -> None:
+    assert SAMPLES.keys() == _report.KINDS.keys() == SCENARIOS.keys()
 
 
 @each_kind
 def test_a_report_stands_only_for_its_own_run(kind: str) -> None:
     assert _report.problems(SAMPLES[kind](), RUN, kind) == []
     assert _report.problems(SAMPLES[kind](), "0badc0d3", kind) == [(CANNOT_TELL, "report.run is another run's")]
-    (other,) = SAMPLES.keys() - {kind}
-    assert _report.problems(SAMPLES[other](), RUN, kind) != []
+    for other in SAMPLES.keys() - {kind}:
+        assert _report.problems(SAMPLES[other](), RUN, kind) != []
 
 
 def test_a_report_of_a_race_stands_only_for_a_passing_one() -> None:
@@ -569,6 +578,32 @@ def test_a_report_of_a_fence_stands_only_for_a_passing_one() -> None:
         change(report)
         (found,) = _report.problems(report, RUN, "commit-fence")
         assert (found.word, found.why[: len(why)]) == (word, why)
+
+
+def test_a_report_of_a_dead_holder_stands_only_for_a_passing_one() -> None:
+    def swap(report: dict[str, Any], leg: str, control: str) -> None:
+        report[leg] = report[control]["rounds"]
+
+    controls = {"nobody_looks": "clocks_alike", "senders_time": "second_clock_ahead", "look_up_forgets": "answer_lost"}
+    for change, word, why in (
+        (lambda r: r["clock_moves"].pop(), CANNOT_TELL, "clock_moves: 5 rounds"),
+        (lambda r: r["clock_moves"][4].update(in_step=False), CANNOT_TELL, "clock_moves: round 5"),
+        (lambda r: r["clocks_alike"].pop(), CANNOT_TELL, "clocks_alike: 2 rounds"),
+        (lambda r: r.update(second_clock_ahead=r["clocks_alike"]), CANNOT_TELL, "second_clock_ahead: round 1: a clock"),
+        (lambda r: r.update(second_clock_behind=r["second_clock_ahead"]), CANNOT_TELL, "second_clock_behind: round 1"),
+        (lambda r: r["second_clock_behind"][2]["grants"]["live"].update(gone_ms=9), REFUTED, "second_clock_behind: round 3"),
+        (lambda r: swap(r, "clocks_alike", "nobody_looks"), REFUTED, "clocks_alike: round 1"),
+        (lambda r: swap(r, "second_clock_ahead", "senders_time"), REFUTED, "second_clock_ahead: round 1"),
+        (lambda r: swap(r, "answer_lost", "look_up_forgets"), REFUTED, "answer_lost: round 1"),
+        *((lambda r, one=one, real=real: r[one].update(rounds=r[real]), None, one) for one, real in controls.items()),
+        (lambda r: r["senders_time"].update(changed=[]), CANNOT_TELL, "report.senders_time"),
+        (lambda r: r["limits_ms"].update(silent_ends_by=9_000), CANNOT_TELL, "report.limits_ms.silent_ends_by"),
+    ):
+        report = dead_report(RUN)
+        change(report)
+        (found,) = _report.problems(report, RUN, "dead-holder")
+        assert found.why[: len(why)] == why
+        assert word in (None, found.word), found
 
 
 @pytest.mark.parametrize(
@@ -610,11 +645,11 @@ def test_no_field_of_a_report_takes_an_address_an_id_or_a_secret(kind: str) -> N
     leaves = _leaves(SAMPLES[kind]())
     assert len(leaves) > 40
     for leaf in leaves:
+        report = SAMPLES[kind]()
+        holder: Any = report
+        for key in leaf[:-1]:
+            holder = holder[key]
         for value in FORBIDDEN:
-            report = SAMPLES[kind]()
-            holder: Any = report
-            for key in leaf[:-1]:
-                holder = holder[key]
             holder[leaf[-1]] = value
             assert _report.problems(report, RUN, kind), (leaf, value)
 
@@ -661,7 +696,6 @@ def test_no_report_or_capture_is_committed() -> None:
 
 # --- the guard on a run -----------------------------------------------------------------
 
-SCENARIOS = TOOL["SCENARIOS"]
 MODULE = "tests.two_host.test_commit_race"
 NAMES = SCENARIOS["commit-race"].must_pass
 _judge = partial(TOOL["judge"], name="commit-race")
@@ -682,8 +716,8 @@ def _passing(folder: Path, kind: str = "commit-race") -> list[tuple[str, str, st
 def test_guard_passes_a_whole_run_and_only_as_what_it_was(kind: str, tmp_path: Path) -> None:
     _junit(tmp_path, _passing(tmp_path, kind))
     assert TOOL["judge"](tmp_path, RUN, kind) == (0, [])
-    (other,) = SCENARIOS.keys() - {kind}
-    assert TOOL["judge"](tmp_path, RUN, other)[0] == 2
+    for other in SCENARIOS.keys() - {kind}:
+        assert TOOL["judge"](tmp_path, RUN, other)[0] == 2
 
 
 def test_guard_fails_empty_run(tmp_path: Path) -> None:
@@ -753,6 +787,7 @@ def test_guard_lists_every_test_of_the_file(kind: str) -> None:
     [
         ("commit-race", "one-commit-wins-between-two-machines"),
         ("commit-fence", "a-late-commit-from-another-machine-is-refused"),
+        ("dead-holder", "a-dead-writers-grant-is-taken-back-from-another-machine"),
     ],
 )
 def test_one_machine_never_passes(kind: str, clause: str, tmp_path: Path) -> None:
@@ -807,7 +842,7 @@ def test_a_report_leaves_the_runs_directory_only_after_a_pass(
     kept = tmp_path / "kept"
     kept.mkdir()
 
-    asked = ["commit-fence"] if kind == "commit-fence" else []
+    asked = [] if kind == "commit-race" else [kind]
 
     def play(folder: Path, run: str, file: str, *, whole: bool) -> None:
         assert file == SCENARIOS[kind].file
@@ -836,10 +871,14 @@ def test_an_interrupted_run_still_cleans_up(sent: signal.Signals, tmp_path: Path
         "HERE = pathlib.Path(__file__).parent\n"
         "@pytest.fixture\n"
         "def host():\n"
-        "    yield (HERE / 'started').touch()\n"
+        "    yield\n"
         "    time.sleep(1)\n"
         "    (HERE / 'cleaned').touch()\n"
-        "def test_slow(host): time.sleep(60)\n"
+        # Not in the fixture: before its yield is over there is nothing to clean up.
+        "def test_slow(host):\n"
+        "    (HERE / 'started').touch()\n"
+        # In short steps: a signal that comes just before a sleep does not end it.
+        "    for _ in range(600): time.sleep(0.1)\n"
     )
     (tmp_path / "drive.py").write_text(
         "import pathlib, runpy, signal\n"

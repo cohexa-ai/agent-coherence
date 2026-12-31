@@ -40,7 +40,12 @@ from uuid import UUID, uuid4
 import pytest
 
 from ccs.coordinator.postgres._arbitration import _TransitionFlags
-from ccs.coordinator.postgres._vocab import _EPOCH_LOCK_KEY_SQL, GRANT_TRANSITION_FUNCTION, _epoch_check
+from ccs.coordinator.postgres._vocab import (
+    _EPOCH_LOCK_KEY_SQL,
+    _STORE_CLOCK_SQL,
+    GRANT_TRANSITION_FUNCTION,
+    _epoch_check,
+)
 from ccs.coordinator.postgres.provisioning import DECIDE_FUNCTION, render_provisioning_sql
 from ccs.coordinator.postgres.registry import PostgresArtifactRegistry, PostgresRegistryConfig
 from ccs.coordinator.registry_protocol import HeldCommitRequest
@@ -131,6 +136,21 @@ def with_instead(new: str, leg: str, shipped: str) -> str:
     if found != 1:
         raise ValueError(f"the leg is in the shipped function {found} times, not once")
     return shipped.replace(leg, new).replace("CREATE FUNCTION", "CREATE OR REPLACE FUNCTION", 1)
+
+
+def signs_of_life_in_the_senders_time(schema: str) -> str:
+    """The store's record of a sign of life as shipped, with the time that the
+    coordinator sent where the store puts its own."""
+    kept = "VALUES (p_tenant_id, p_agent, {0})\n        ON CONFLICT (tenant_id, agent) DO UPDATE SET last_tick = {0};"
+    shipped = shipped_function("record_heartbeat", schema)
+    return with_instead(kept.format("p_tick"), kept.format(_STORE_CLOCK_SQL), shipped)
+
+
+def look_up_that_forgets(schema: str) -> str:
+    """The store's answer to what became of a commit as shipped, except that it
+    says of every one that it never came."""
+    told = "CASE WHEN won_version IS NULL THEN 'cancelled' ELSE 'recorded' END"
+    return with_instead("'cancelled'", told, shipped_function("cancel_commit", schema))
 
 
 # --- the store -------------------------------------------------------------------------

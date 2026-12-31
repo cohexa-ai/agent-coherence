@@ -5,6 +5,7 @@
 
     commit-race   tests/two_host/test_commit_race.py, without a name too
     commit-fence  tests/two_host/test_commit_fence.py
+    dead-holder   tests/two_host/test_dead_holder.py
 
 A pytest exit of 0 proves nothing here: without a second host every test
 skips. So this reads the run's own JUnit report and requires every test that
@@ -91,6 +92,21 @@ SCENARIOS = {
             "test_an_old_epochs_late_commits_are_refused",
             "test_negative_control_lets_a_stopped_writer_in_without_the_generation_check",
             "test_negative_control_lets_an_old_epoch_in_without_the_epoch_check",
+            "test_the_report_is_written",
+        ),
+    ),
+    "dead-holder": Scenario(
+        "tests/two_host/test_dead_holder.py",
+        (
+            "test_two_machines_run_the_commits_code",
+            "test_a_killed_writers_grants_are_taken_back_by_the_other_coordinator",
+            "test_no_live_grant_ends_early_with_the_clocks_apart",
+            "test_a_dead_grant_is_still_taken_back_with_the_clocks_apart",
+            "test_a_commit_whose_answer_is_lost_is_still_told_as_a_win",
+            "test_negative_control_keeps_a_dead_grant_when_nobody_looks_for_silent_holders",
+            "test_negative_control_ends_a_live_grant_early_and_keeps_a_dead_one_by_the_senders_clock",
+            "test_negative_control_refuses_a_commit_that_landed_when_the_look_up_forgets_it",
+            "test_every_move_of_the_clock_was_undone",
             "test_the_report_is_written",
         ),
     ),

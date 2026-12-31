@@ -1087,6 +1087,13 @@ MUST_PASS = frozenset(
         (_PAIR, "test_an_old_epochs_late_commits_are_refused"),
         (_PAIR, "test_negative_control_lets_a_stopped_writer_in_without_the_generation_check"),
         (_PAIR, "test_negative_control_lets_an_old_epoch_in_without_the_epoch_check"),
+        (_PAIR, "test_a_killed_writers_grants_are_taken_back_by_the_other_coordinator"),
+        (_PAIR, "test_no_live_grant_ends_early_and_no_dead_one_stays_with_the_clocks_apart[the-second-ahead]"),
+        (_PAIR, "test_no_live_grant_ends_early_and_no_dead_one_stays_with_the_clocks_apart[the-second-behind]"),
+        (_PAIR, "test_negative_control_keeps_a_dead_grant_when_nobody_looks_for_silent_holders"),
+        (_PAIR, "test_negative_control_ends_a_live_grant_early_and_keeps_a_dead_one_by_the_senders_clock"),
+        (_PAIR, "test_a_commit_whose_answer_is_lost_is_still_told_as_a_win"),
+        (_PAIR, "test_negative_control_refuses_a_commit_that_landed_when_the_look_up_forgets_it"),
         # The coordinator epoch.
         (_EPOCH, "test_the_first_bind_starts_the_epoch_at_the_stores_clock"),
         (_EPOCH, "test_two_first_binds_at_once_start_one_epoch"),

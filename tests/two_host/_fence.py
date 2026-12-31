@@ -291,6 +291,8 @@ def _late(name: str, seen: Outcome, expected: Outcome) -> Verdict | None:
         return Verdict(CANNOT_TELL, f"the {name} commit did not name the epoch it had read")
     if (seen.version, seen.content) != (0, "before") and not expected.version:
         return Verdict(REFUTED, f"the {name} commit changed the store")
+    if expected.version and seen.version > expected.version:
+        return Verdict(REFUTED, f"the store has more than the one {name} commit")
     if seen.told in ("none", "noted", "epoch_required", "cas_unissuable"):
         return Verdict(CANNOT_TELL, f"no usable answer to the {name} commit")
     if seen.told == "landed" and not seen.version:
@@ -300,13 +302,17 @@ def _late(name: str, seen: Outcome, expected: Outcome) -> Verdict | None:
     return Verdict(REFUTED, f"the {name} commit did not end as it must")
 
 
-def _judged(commits: dict[str, Outcome], expected: dict[str, Outcome]) -> Verdict:
-    found = [wrong for name, one in expected.items() if (wrong := _late(name, commits[name], one))]
-    worst = [one for one in found if one.word == REFUTED] or found
-    return worst[0] if worst else Verdict(PASSED, "")
+def worst(found: Iterable[Verdict]) -> Verdict:
+    """The first that is refuted, or else the first that did not pass."""
+    wrong = [one for one in found if one.word != PASSED]
+    return next((one for one in wrong if one.word == REFUTED), wrong[0] if wrong else Verdict(PASSED, ""))
 
 
-def _first_missing(signs: Iterable[tuple[bool, str]]) -> str:
+def judge_commits(commits: dict[str, Outcome], expected: dict[str, Outcome]) -> Verdict:
+    return worst(wrong for name, one in expected.items() if (wrong := _late(name, commits[name], one)))
+
+
+def first_missing(signs: Iterable[tuple[bool, str]]) -> str:
     return next((why for seen, why in signs if not seen), "")
 
 
@@ -315,7 +321,7 @@ def _stop_unseen(played: Stopped) -> str:
     both = {"ordinary": HELD, "checked": HELD}
     taken = {**dict.fromkeys(both, RECLAIMED), "neighbour": HELD}
     sent, answered = played.beats
-    return _first_missing((
+    return first_missing((
         (played.states == ["T", "T"], "the writer was not seen stopped at both ends of the wait"),
         (played.early == 0, "the writer answered while it was stopped"),
         (played.held == both, "the writer did not hold both files after the stop"),
@@ -331,7 +337,7 @@ def _stop_unseen(played: Stopped) -> str:
 def _judge_stopped(played: Stopped, checked: Outcome) -> Verdict:
     if missing := _stop_unseen(played):
         return Verdict(CANNOT_TELL, missing)
-    return _judged(played.commits, {"ordinary": NO_LONGER_HELD, "checked": checked})
+    return judge_commits(played.commits, {"ordinary": NO_LONGER_HELD, "checked": checked})
 
 
 def judge_stopped(played: Stopped) -> Verdict:
@@ -350,7 +356,7 @@ def _advance_unseen(played: Advanced) -> Verdict | None:
     recorded = (played.rows, played.newest, played.epoch) == (1, "its own", "later")
     if played.exit == 0 and not recorded:
         return Verdict(REFUTED, "the command reported an advance that the store does not show")
-    missing = _first_missing((
+    missing = first_missing((
         (recorded and played.exit in (0, 3), "the epoch was not seen to be advanced once"),
         (played.commits["before"] == LANDED_CHECKED, "the number was not good before the advance"),
         (played.held == HELD, "the writer did not hold its file when it committed"),
@@ -363,7 +369,7 @@ def _advance_unseen(played: Advanced) -> Verdict | None:
 def _judge_advanced(played: Advanced, expected: dict[str, Outcome], file: str) -> Verdict:
     if missing := _advance_unseen(played):
         return missing
-    judged = _judged(played.commits, expected)
+    judged = judge_commits(played.commits, expected)
     told = played.commits["client"] == expected["client"]
     if judged.word != REFUTED and told and played.client_file != file:
         return Verdict(REFUTED, "the client's file does not hold what it was told")
@@ -416,12 +422,24 @@ class Table:
         return _AdvancedRound(self, number).play()
 
 
-def _take(writer: Agent, path: str) -> None:
-    """A read and the write grant, or an error: an answer can say yes and give none."""
+def granted(answer: dict[str, Any]) -> bool:
+    """Whether the coordinator gave the write grant: an answer can say yes and give none."""
+    return answer.get("ok") is True and not answer.get("degraded")
+
+
+def take(writer: Agent, path: str) -> None:
+    """A read and the write grant, or an error."""
     writer.ask("read", path=path, hash=content_hash(SEED))
-    answer = writer.ask("edit", path=path)["answer"]
-    if answer.get("ok") is not True or answer.get("degraded"):
+    if not granted(writer.ask("edit", path=path)["answer"]):
         raise HostFailed(f"{writer.name}: no write grant")
+
+
+def commit_again(writer: Agent, path: str, read: Callable[[], Reading]) -> Outcome:
+    """A commit of the same writer after a new read and a new grant."""
+    start = read()
+    take(writer, path)
+    told = writer.ask("finish", path=path, hash=content_hash("again"))
+    return outcome(Sent("again", start.epoch, checked=False), told, (start, read()))
 
 
 class _StoppedRound:
@@ -438,7 +456,7 @@ class _StoppedRound:
 
     def play(self) -> Stopped:
         for name, path in self._paths.items():
-            _take(self._neighbour if name == "neighbour" else self._writer, path)
+            take(self._neighbour if name == "neighbour" else self._writer, path)
         first = self._read()
         self._beat(self._writer.ask)
         states = [self._stopper.ask("stop")["state"]]
@@ -498,11 +516,7 @@ class _StoppedRound:
             for name, one in said.items()
         }
         # Only now: a new grant gives the writer a new claim on the file.
-        path = self._paths["ordinary"]
-        _take(self._writer, path)
-        told = self._writer.ask("finish", path=path, hash=content_hash("again"))
-        seen = end["ordinary"], self._read()["ordinary"]
-        commits["again"] = outcome(Sent("again", epoch, checked=False), told, seen)
+        commits["again"] = commit_again(self._writer, self._paths["ordinary"], lambda: self._read()["ordinary"])
         return commits, answered
 
 
@@ -544,7 +558,7 @@ class _AdvancedRound:
         """The writer reads its three files and takes a grant on one, the client reads the fourth."""
         for name in ("before", "checked"):
             self._writer.ask("read", path=self._paths[name], hash=content_hash(SEED))
-        _take(self._writer, self._paths["ordinary"])
+        take(self._writer, self._paths["ordinary"])
         if self._client.ask("seed", path=self._paths["client"], body=SEED) != {"body": SEED, "version": 1}:
             raise HostFailed(f"{self._client.name}: it did not read version 1")
         return self._read()

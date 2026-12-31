@@ -20,16 +20,20 @@ from functools import partial
 from typing import Any, NamedTuple
 
 from ccs.coordinator.postgres.provisioning import DECIDE_FUNCTION
-from tests.two_host import _capture, _fence, _race
+from tests.two_host import _capture, _clocks, _dead_holder, _fence, _lost_answer, _race
 from tests.two_host._hosts import CannotTell, Hidden
 from tests.two_host._race import CANNOT_TELL, PASSED, Round, Verdict
 
 CONTROL = "NEGATIVE CONTROL: the store's version check removed, so a write is lost"
 STOPPED_CONTROL = "NEGATIVE CONTROL: the store's generation check removed, so a late write is let in"
 ADVANCED_CONTROL = "NEGATIVE CONTROL: the store's epoch check removed, so late writes are let in"
+SWEEP_CONTROL = "NEGATIVE CONTROL: nobody looks for silent holders, so a dead one keeps its grant"
+SENDER_CONTROL = "NEGATIVE CONTROL: a sign of life has its sender's time, so a live grant ends early and a dead one stays"
+LOOK_UP_CONTROL = "NEGATIVE CONTROL: the store forgets a commit, so its writer is refused because of it"
 HOSTS = ("host-a", "host-b")
 
 _COUNT, _VERSION, _STEP = range(10_000_000), range(1, 10), range(-9, 10)
+_MS = range(-10_000_000, 10_000_000)
 _WHOSE = (*HOSTS, None)
 _YES_OR_NO = (True, False)
 
@@ -58,9 +62,11 @@ _ROUND = {
     "reads": dict.fromkeys(HOSTS, (_race.AS_STORED, "other")),
     "files": Some(dict.fromkeys(HOSTS, ("its own", _race.SEED, "other"))),
 }
+_STATE = re.compile(r"[A-Za-z]?")
+_TRIGGER = Either((re.compile(r"[a-z][a-z_]{0,40}"), (None,)))
 _GRANT = {
     "state": re.compile(r"[A-Za-z]{1,20}"),
-    "trigger": Either((re.compile(r"[a-z][a-z_]{0,40}"), (None,))),
+    "trigger": _TRIGGER,
     **dict.fromkeys(("claim", "generation", "version"), _STEP),
 }
 _REFUSALS = ("version_mismatch", "other_holder", "stale_read_generation", "epoch_stale", "epoch_required", "cas_unissuable")
@@ -77,7 +83,7 @@ _OUTCOME = {
     "claims_kept": _YES_OR_NO,
 }
 _STOPPED = {
-    "states": [re.compile(r"[A-Za-z]?")],
+    "states": [_STATE],
     "early": _COUNT,
     "beats": [_COUNT],
     "waited_ms": _COUNT,
@@ -96,6 +102,50 @@ _ADVANCED = {
     "held": _GRANT,
     "client_file": ("its own", _race.SEED, "other"),
     "commits": dict.fromkeys(("before", "ordinary", "checked", "client", "again"), _OUTCOME),
+}
+_MS_OR_NONE = Either((_MS, (None,)))
+_TENURE = {
+    "given": _YES_OR_NO,
+    "unsure_ms": _MS,
+    **dict.fromkeys(("stood_ms", "gone_ms", "stamped_ms"), _MS_OR_NONE),
+    "trigger": _TRIGGER,
+    "generation": _STEP,
+}
+_LIFE = {**dict.fromkeys(("sent", "answered", "gap_ms"), _COUNT), "stamped_ms": _MS}
+_KILLED = {
+    "clocks": dict.fromkeys(_dead_holder.Clocks._fields, [_MS]),
+    "drift_ms": _COUNT,
+    "epoch_moved": _YES_OR_NO,
+    "held_ms": _COUNT,
+    "sweeps": dict.fromkeys(("first", "second", "after", "back"), _COUNT),
+    "states": dict.fromkeys(("writer", "coordinator"), [_STATE]),
+    "connected": [_COUNT],
+    "life": dict.fromkeys(("dead", "live"), _LIFE),
+    "grants": dict.fromkeys((*_dead_holder.DEAD, "live"), _TENURE),
+    "taken": dict.fromkeys(("reclaim_heartbeat", "reclaim_max_hold"), _STEP),
+    "commits": dict.fromkeys((*_dead_holder.DEAD, "again"), _OUTCOME),
+}
+_LOST = {
+    "cuts": dict.fromkeys(
+        _lost_answer.CALLS,
+        {
+            **dict.fromkeys(("met", "logged"), _YES_OR_NO),
+            **dict.fromkeys(("kept_ms", "looked_ms"), _COUNT),
+            "version": _STEP,
+            "content": ("before", "its own", "other"),
+            "early": _COUNT,
+            "calls": [(*_lost_answer.CALLS.values(), _lost_answer.LOOK_UP)],
+        },
+    ),
+    "commits": dict.fromkeys(_lost_answer.CALLS, _OUTCOME),
+}
+_MOVED = {
+    "by_sec": range(-_dead_holder.APART_SEC, _dead_holder.APART_SEC + 1),
+    "ahead_ms": [_MS],
+    "drift_ms": _COUNT,
+    "ended": ("told", "limit"),
+    "exit": range(-64, 256),
+    "in_step": _YES_OR_NO,
 }
 
 
@@ -127,6 +177,17 @@ def _fence_leg(judge: Callable[[Any], Verdict], kind: type) -> Leg:
     return Leg(judge, partial(_fence.read_back, kind), _fence.ROUNDS)
 
 
+def _killed_leg(name: str, judge: Callable[[Any, _dead_holder.Leg], Verdict]) -> Leg:
+    return Leg(partial(judge, leg=_dead_holder.LEGS[name]), _dead_holder.read_back, _dead_holder.ROUNDS)
+
+
+def _lost_leg(judge: Callable[[Any], Verdict]) -> Leg:
+    return Leg(judge, _lost_answer.read_back, _lost_answer.ROUNDS)
+
+
+# Two small moves, the one that the certificates are made in, and one for each leg with the clocks apart.
+_MOVES = 3 + sum(leg.clocks.host != 0 for leg in _dead_holder.LEGS.values())
+
 KINDS = {
     "commit-race": Kind(
         "One run of a test. More than one coordinator on a tenant is not supported, and this file promises nothing.",
@@ -156,6 +217,31 @@ KINDS = {
             "old_epoch": _fence_leg(_fence.judge_advanced, _fence.Advanced),
             "generation_check_removed": _fence_leg(_fence.judge_stopped_control, _fence.Stopped),
             "epoch_check_removed": _fence_leg(_fence.judge_advanced_control, _fence.Advanced),
+        },
+    ),
+    "dead-holder": Kind(
+        "One run of a test, with limits made short for it. Two processes were ended and no machine was lost. The second"
+        " machine's clock was moved, the first coordinator's in its own process only. More than one coordinator on a"
+        " tenant is not supported, and this file promises nothing.",
+        {
+            "limits_ms": {name: (value,) for name, value in _dead_holder.LIMITS.in_ms().items()},
+            "clock_moves": [_MOVED],
+            **dict.fromkeys(("clocks_alike", "second_clock_ahead", "second_clock_behind"), [_KILLED]),
+            "answer_lost": [_LOST],
+            "nobody_looks": _control(SWEEP_CONTROL, [], _KILLED),
+            "senders_time": _control(SENDER_CONTROL, ["record_heartbeat"], _KILLED),
+            "look_up_forgets": _control(LOOK_UP_CONTROL, [_lost_answer.LOOK_UP], _LOST),
+        },
+        {
+            "clock_moves": Leg(_clocks.judge_moved, lambda raw: _clocks.Moved(**raw), _MOVES),
+            **{
+                name: _killed_leg(name, _dead_holder.judge_both)
+                for name in ("clocks_alike", "second_clock_ahead", "second_clock_behind")
+            },
+            "answer_lost": _lost_leg(_lost_answer.judge_lost),
+            "nobody_looks": _killed_leg("nobody_looks", _dead_holder.judge_without_a_sweep),
+            "senders_time": _killed_leg("senders_time", _dead_holder.judge_senders_time),
+            "look_up_forgets": _lost_leg(_lost_answer.judge_forgetful),
         },
     ),
 }

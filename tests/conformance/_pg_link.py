@@ -4,19 +4,22 @@
 """A link to the Postgres server that a test can break on purpose. It is not a
 test module.
 
-:class:`FaultyLink` is a relay on 127.0.0.1 between a registry and the server.
-It passes one request at a time and the server's answer to it, and it reads the
-message frames, so it knows where each one ends. :meth:`FaultyLink.lose` names
-one of the store's functions, and the next request that calls it is lost, in one
-of the four ways of :class:`Loss`. The registry sees the link close each time and
-cannot tell them apart. The next connection is an ordinary one.
+:class:`FaultyLink` is a relay between a registry and the server, on 127.0.0.1
+unless it is told another address. It passes one request at a time and the
+server's answer to it, and it reads the message frames, so it knows where each
+one ends. :meth:`FaultyLink.lose` names one of the store's functions, and the
+next request that calls it is lost, in one of the four ways of :class:`Loss`. The
+registry sees the link close each time and cannot tell them apart. The next
+connection is an ordinary one.
 
 A request names its function only while the driver sends the statement's text. It
 stops after a few uses of one statement on one connection, so a test sends a
 commit no more than that. A loss that no request met fails the test.
 
-The server has to let the login in without a password, which the relay does not
-pass on.
+The link is plain unless the relay is given a certificate. With :class:`Tls` it
+speaks TLS on both sides, one connection to each, and reads the frames between
+them. A login with a password passes, also one bound to the channel as long as the
+relay shows the server's own certificate.
 """
 
 from __future__ import annotations
@@ -24,18 +27,24 @@ from __future__ import annotations
 import queue
 import re
 import socket
+import ssl
 import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from enum import Enum
+from typing import TYPE_CHECKING, NamedTuple
 
-from tests.conformance._pg_races import RaceStore
+if TYPE_CHECKING:  # which needs pytest, and the relay also runs where there is none
+    from tests.conformance._pg_races import RaceStore
 
 _WITHIN_SEC = 30.0
 # The frames that end a request: a simple query, a sync, a goodbye.
 _LAST_OF_A_REQUEST = b"QSX"
 _LAST_OF_AN_ANSWER = b"Z"
+_ASKS_FOR_TLS = bytes.fromhex("0000000804d2162f")
+# The server's login messages that need no answer: it is done, and its last word.
+_NEEDS_NO_ANSWER = (0, 12)
 
 
 class Loss(Enum):
@@ -45,6 +54,14 @@ class Loss(Enum):
     REQUEST = "it never reaches the server"
     LATE = "it is held back until the test delivers it"
     LINK = "it reaches the server, and the link closes before the server is done"
+
+
+class Tls(NamedTuple):
+    """What the relay shows its client, and what it checks the server against, as paths."""
+
+    certificate: str
+    key: str
+    ca: str
 
 
 def _exactly(sock: socket.socket, size: int) -> bytes:
@@ -78,6 +95,17 @@ def _until(sock: socket.socket, last: bytes) -> bytes:
         return data
 
 
+def _log_in(client: socket.socket, server: socket.socket) -> None:
+    """Pass a login through, up to the server's first readiness or its refusal."""
+    kind = b""
+    while kind not in (b"Z", b"E"):
+        frame = _frame(server)
+        kind = frame[:1]
+        client.sendall(frame)
+        if kind == b"R" and int.from_bytes(frame[5:9], "big") not in _NEEDS_NO_ANSWER:
+            server.sendall(_frame(client))
+
+
 def _called(request: bytes) -> list[str]:
     """The store's functions that a request calls. The bind check names all of
     them as text, and calls none of these: a call has its first parameter behind
@@ -104,6 +132,8 @@ class FaultyLink:
     come."""
 
     server: tuple[str, int]
+    listen: str = "127.0.0.1"
+    tls: Tls | None = None
     called: list[str] = field(default_factory=list)
     connections: int = 0
     to_lose: list[_Fault] = field(default_factory=list)
@@ -114,7 +144,7 @@ class FaultyLink:
     _errors: list[BaseException] = field(default_factory=list)
 
     def __post_init__(self) -> None:
-        self._listener = socket.create_server(("127.0.0.1", 0))
+        self._listener = socket.create_server((self.listen, 0))
         self.port = self._listener.getsockname()[1]
         threading.Thread(target=self._accept, daemon=True).start()
 
@@ -178,16 +208,43 @@ class FaultyLink:
 
     def _serve(self, client: socket.socket) -> None:
         try:
-            with client, socket.create_connection(self.server) as server:
+            with self._to_client(client) as client, self._to_server() as server:
                 server.sendall(_frame(client, typed=False))
-                client.sendall(_until(server, _LAST_OF_AN_ANSWER))
+                _log_in(client, server)
                 while request := _until(client, _LAST_OF_A_REQUEST):
                     if not self._pass_on(client, server, request):
                         return
         except (EOFError, OSError):
-            return
+            pass
         except BaseException as error:  # noqa: BLE001 - raised by close, in the test
             self._errors.append(error)
+
+    def _to_client(self, client: socket.socket) -> socket.socket:
+        if self.tls is None:
+            return client
+        if _frame(client, typed=False) != _ASKS_FOR_TLS:
+            raise EOFError
+        client.sendall(b"S")
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        context.load_cert_chain(self.tls.certificate, self.tls.key)
+        return context.wrap_socket(client, server_side=True)
+
+    def _to_server(self) -> socket.socket:
+        server = socket.create_connection(self.server)
+        if self.tls is None:
+            return server
+        server.sendall(_ASKS_FOR_TLS)
+        if _exactly(server, 1) != b"S":
+            raise EOFError
+        context = ssl.create_default_context(cafile=self.tls.ca)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        try:
+            return context.wrap_socket(server, server_hostname=self.server[0])
+        except ssl.SSLCertVerificationError as error:
+            # This relay can never work. ``close`` has to know it before the client's link ends.
+            self._errors.append(error)
+            raise
 
     def _pass_on(self, client: socket.socket, server: socket.socket, request: bytes) -> bool:
         """Send the request on and its answer back, or lose it. False ends the
@@ -225,7 +282,7 @@ def faulty_link(store: RaceStore) -> Iterator[tuple[RaceStore, FaultyLink]]:
 
     parts = conninfo_to_dict(store.roles.owner_dsn)
     link = FaultyLink((parts["host"], int(parts.get("port") or 5432)))
-    # The relay reads the frames, so the link has to be plain.
+    # This relay has no certificate, so the link has to be plain.
     plain = {"sslmode": "disable", "gssencmode": "disable"}
     dsn = make_conninfo(store.roles.owner_dsn, host="127.0.0.1", port=link.port, **plain)
     try:
