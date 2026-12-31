@@ -4,12 +4,13 @@
 """A link to the Postgres server that a test can break on purpose. It is not a
 test module.
 
-:class:`FaultyLink` is a relay on 127.0.0.1 between a registry and the server.
-It passes one request at a time and the server's answer to it, and it reads the
-message frames, so it knows where each one ends. :meth:`FaultyLink.lose` names
-one of the store's functions, and the next request that calls it is lost, in one
-of the four ways of :class:`Loss`. The registry sees the link close each time and
-cannot tell them apart. The next connection is an ordinary one.
+:class:`FaultyLink` is a relay between a registry and the server, on 127.0.0.1
+unless it is told another address. It passes one request at a time and the
+server's answer to it, and it reads the message frames, so it knows where each
+one ends. :meth:`FaultyLink.lose` names one of the store's functions, and the
+next request that calls it is lost, in one of the four ways of :class:`Loss`. The
+registry sees the link close each time and cannot tell them apart. The next
+connection is an ordinary one.
 
 A request names its function only while the driver sends the statement's text. It
 stops after a few uses of one statement on one connection, so a test sends a
@@ -278,7 +279,7 @@ def faulty_link(store: RaceStore) -> Iterator[tuple[RaceStore, FaultyLink]]:
 
     parts = conninfo_to_dict(store.roles.owner_dsn)
     link = FaultyLink((parts["host"], int(parts.get("port") or 5432)))
-    # The relay reads the frames, so the link has to be plain.
+    # This relay has no certificate, so the link has to be plain.
     plain = {"sslmode": "disable", "gssencmode": "disable"}
     dsn = make_conninfo(store.roles.owner_dsn, host="127.0.0.1", port=link.port, **plain)
     try:

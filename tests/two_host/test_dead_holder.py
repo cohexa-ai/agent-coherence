@@ -33,15 +33,16 @@ What this does not show:
 - No machine is lost. Two processes end and their machine stays up, so its
   kernel closes their connections to the store at once.
 - A holder that is stopped and not ended is in ``test_commit_fence.py``. A link
-  that is cut while its holder lives is not run here.
+  that stays cut while its holder lives is not run here.
 - A silent holder loses its grant after about 6 s here, with at most 0.6 s
   between two sweeps, and any holder after about 18 s. As shipped these are
   600 s, 5 s and 1800 s, so the times seen here are no promise.
 - The first machine's own clock is the store's and is never moved. The
   coordinator there reads a wrong clock in its own process only.
 - Wall clocks are moved. The one that counts from the start of a machine cannot be.
-- The lost answer is one frame that a relay on the writer's machine keeps, on a
-  network that works.
+- The lost answer is one whole answer that a relay on the writer's machine
+  reads and never passes on. The relay then closes that connection, and the next
+  one works at once.
 - The coordinator epoch does not move.
 
 CI never runs it: every test here skips without a second machine. An operator
@@ -50,14 +51,15 @@ runs it with ``tools/run_two_host.py dead-holder``, which also judges the run.
 password on the second host, ``openssl`` there, and one of the services
 ``chrony`` and ``systemd-timesyncd``. That host's clock is put right after each
 move, also when the run ends or is killed, and after five and a half minutes at
-the latest. Only a helper that is itself killed on that host cannot do it: then
-the clock stays wrong until that service, or a restart, puts it right.
+the latest. Only a helper that is itself killed on that host cannot do it: it
+has stopped that service, so the clock stays wrong until somebody starts the
+service again or restarts the host.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import closing, nullcontext
 from typing import Any, NamedTuple
 
 import pytest
@@ -68,7 +70,7 @@ from tests.two_host._clocks import HostClocks
 from tests.two_host._dead_holder import LEGS, Killed, Stage
 from tests.two_host._hosts import Agent, Hidden, check_time_left
 from tests.two_host._lost_answer import CutStage
-from tests.two_host._race import Verdict, judge_leg, play_leg, settle
+from tests.two_host._race import REFUTED, Verdict, judge_leg, play_leg, settle
 from tests.two_host._run import LEG_SEC, Run, needs_two_machines, store_of
 from tests.two_host._setup import Coordinators, Store, changed_functions, execute, mint, provision
 
@@ -120,15 +122,24 @@ def server(run: Run, clocks: HostClocks) -> Iterator[Server]:
         yield store
 
 
-@contextmanager
-def _fresh(server: Server, play: Play) -> Iterator[Store]:
-    """A store of its own for this leg, with the functions that the leg says before it and after."""
+def _fresh(server: Server, play: Play) -> Store:
+    """A store of its own for this leg, with the functions that the leg says."""
     owner, store = server[0], provision(*server)
     for statement in play.instead.values():
         execute(owner, statement(store.schema))
+    _has_its_functions(owner, store, play)
+    return store
+
+
+def _has_its_functions(owner: Agent, store: Store, play: Play) -> None:
+    """Asked again after a leg, once that leg is judged: a host that is gone by
+    then must not hide a refuted round."""
     assert changed_functions(owner, store.schema) == set(play.instead)
-    yield store
-    assert changed_functions(owner, store.schema) == set(play.instead)
+
+
+def _is_refuted(play: Play, rounds: list[Any]) -> bool:
+    """A refuted round is the last one of its leg."""
+    return play.judge(rounds[-1]).word == REFUTED
 
 
 def _keep(run: Run, play: Play, rounds: list[Any]) -> None:
@@ -151,16 +162,28 @@ class Tables:
 
     def play(self, play: Play) -> list[Killed]:
         """The rounds of one leg, on a store and coordinators of its own."""
-        run, leg = self._run, LEGS[play.name]
-        by = leg.clocks.host
-        with _fresh(self._server, play) as store:
-            check_time_left(run.hosts, LEG_SEC)
-            with self._clocks.moved(by) if by else nullcontext():
-                with closing(Coordinators(run.hosts, store, tls=True)) as two:
-                    rounds = play_leg(Stage(two, self._server[0], leg).killed, play.judge, _dead_holder.ROUNDS)
-                    run.private += _private(two)
-                _keep(run, play, rounds)
+        run, leg, owner = self._run, LEGS[play.name], self._server[0]
+        by, store = leg.clocks.host, _fresh(self._server, play)
+        check_time_left(run.hosts, LEG_SEC)
+        with self._clocks.moved(by) if by else nullcontext():
+            with closing(Coordinators(run.hosts, store, tls=True)) as two:
+                rounds = play_leg(Stage(two, owner, leg).killed, play.judge, _dead_holder.ROUNDS)
+                run.private += _private(two)
+            _keep(run, play, rounds)
+        if not _is_refuted(play, rounds):
+            _has_its_functions(owner, store, play)
         return rounds
+
+
+def play_apart(tables: Tables) -> dict[str, list[Killed]]:
+    """The two legs with the clocks apart. A refuted one is the last: what fails
+    in the next one must not hide it."""
+    played: dict[str, list[Killed]] = {}
+    for play in (Play("second_clock_ahead"), Play("second_clock_behind")):
+        played[play.name] = tables.play(play)
+        if _is_refuted(play, played[play.name]):
+            break
+    return played
 
 
 @pytest.fixture(scope="module")
@@ -170,8 +193,8 @@ def tables(run: Run, server: Server, clocks: HostClocks) -> Tables:
 
 @pytest.fixture(scope="module")
 def apart(tables: Tables) -> dict[str, list[Killed]]:
-    """The two legs with the clocks apart. Two tests judge them, each for one of the two writers."""
-    return {name: tables.play(Play(name)) for name in ("second_clock_ahead", "second_clock_behind")}
+    """Two tests judge these legs, each for one of the two writers."""
+    return play_apart(tables)
 
 
 def _judged(rounds: list[Any], judge: Callable[[Any], Verdict]) -> None:
@@ -200,13 +223,14 @@ def test_a_dead_grant_is_still_taken_back_with_the_clocks_apart(apart: dict[str,
 
 
 def _lose(run: Run, server: Server, play: Play) -> None:
-    with _fresh(server, play) as store:
-        check_time_left(run.hosts, LEG_SEC)
-        with closing(Coordinators(run.hosts, store, tls=True)) as two:
-            rounds = play_leg(CutStage(two, server[0]).lost, play.judge, _lost_answer.ROUNDS)
-            run.private += _private(two)
-        _keep(run, play, rounds)
-        settle(judge_leg(rounds, play.judge, _lost_answer.ROUNDS))
+    owner, store = server[0], _fresh(server, play)
+    check_time_left(run.hosts, LEG_SEC)
+    with closing(Coordinators(run.hosts, store, tls=True)) as two:
+        rounds = play_leg(CutStage(two, owner).lost, play.judge, _lost_answer.ROUNDS)
+        run.private += _private(two)
+    _keep(run, play, rounds)
+    settle(judge_leg(rounds, play.judge, _lost_answer.ROUNDS))
+    _has_its_functions(owner, store, play)
 
 
 def test_a_commit_whose_answer_is_lost_is_still_told_as_a_win(run: Run, server: Server) -> None:

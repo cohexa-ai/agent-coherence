@@ -132,7 +132,7 @@ class CutStage:
 
     def __init__(self, two: Coordinators, owner: Agent) -> None:
         (at, on), store = two.hosts, two.store
-        self.two, self._owner, self._schema = two, owner, store.schema
+        self._owner, self._schema = owner, store.schema
         two.start(at)
         # A coordinator takes a plain link to its store on loopback only.
         here, tls = "127.0.0.1", None

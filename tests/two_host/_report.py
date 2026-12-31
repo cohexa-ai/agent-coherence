@@ -116,6 +116,7 @@ _KILLED = {
     "clocks": dict.fromkeys(_dead_holder.Clocks._fields, [_MS]),
     "drift_ms": _COUNT,
     "epoch_moved": _YES_OR_NO,
+    "held_ms": _COUNT,
     "sweeps": dict.fromkeys(("first", "second", "after", "back"), _COUNT),
     "states": dict.fromkeys(("writer", "coordinator"), [_STATE]),
     "connected": [_COUNT],

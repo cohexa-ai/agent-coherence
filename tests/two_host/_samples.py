@@ -62,11 +62,12 @@ ADVANCED_CONTROL = replace(
     with_commits(ADVANCED, ordinary=LANDED, checked=LANDED_CHECKED, client=LANDED_CHECKED), client_file="its own"
 )
 
-_SWEPT = Tenure(True, 700, 5_900, 6_150, 5_500, "reclaim_heartbeat", 1)
+_SWEPT = Tenure(True, 700, 5_900, 6_150, 5_100, "reclaim_heartbeat", 1)
 KILLED = Killed(
     clocks={"first": [-400, -700], "second": [-300, -800], "host": [2, 3]},
     drift_ms=4,
     epoch_moved=False,
+    held_ms=2_400,
     sweeps={"first": 4, "second": 3, "after": 9, "back": 0},
     states={"writer": ["S", "Z"], "coordinator": ["S", ""]},
     connected=[2, 0],
@@ -103,7 +104,7 @@ def with_grants(played: Killed, **grants: dict[str, Any]) -> Killed:
     return replace(played, grants={**played.grants, **changed})
 
 
-def _at(clocks: Clocks) -> Killed:
+def with_clocks(clocks: Clocks) -> Killed:
     """The round that passed, with the clocks where a leg puts them."""
     ahead = clocks._asdict()
     moved = {name: [ms + ahead[name] * 1000 for ms in seen] for name, seen in KILLED.clocks.items()}
@@ -191,7 +192,7 @@ def _dead_text(run: str) -> str:
         **head("dead-holder", run),
         "limits_ms": _dead_holder.LIMITS.in_ms(),
         "clock_moves": _report.as_rounds(_moves()),
-        **{name: rounds(_at(LEGS[name].clocks)) for name in alike},
+        **{name: rounds(with_clocks(LEGS[name].clocks)) for name in alike},
         "answer_lost": rounds(LOST),
         "nobody_looks": control(_report.SWEEP_CONTROL, [], NOBODY_LOOKED),
         "senders_time": control(_report.SENDER_CONTROL, ["record_heartbeat"], SENDERS_TIME),

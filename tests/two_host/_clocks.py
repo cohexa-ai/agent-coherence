@@ -99,12 +99,13 @@ class HostClocks:
             raise CannotTell("the two hosts' clocks are apart, so none is moved")
         if not self._second.ask("move", by=by, limit=limit)["moved"]:
             raise HostFailed("host-b: its clock could not be moved")
-        moved = self._ahead_ms()
+        ahead = [before, before]
         try:
+            ahead[1] = self._ahead_ms()
             yield
         finally:
             done = self._second.ask("put_right", wait=ended == "limit")["exit"]
-            ahead = [before, moved, self._ahead_ms()]
+            ahead.append(self._ahead_ms())
             self.moves.append(Moved(by, ahead, self._drift_ms(), ended, done, self._in_step()))
         # Not above: it would take the place of what a leg has to say.
         settle(judge_moved(self.moves[-1]))

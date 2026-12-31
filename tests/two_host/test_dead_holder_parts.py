@@ -19,16 +19,19 @@ from collections.abc import Iterator
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 from tests.conformance._pg_link import FaultyLink, Tls
+from tests.tls_cert_helpers import requires_openssl
 from tests.two_host import _agent, _clocks, _dead_holder, _lost_answer
+from tests.two_host import test_dead_holder as scenario
 from tests.two_host._clocks import HostClocks, judge_moved
 from tests.two_host._dead_holder import DEAD, LEGS, Look, Moment, judge_both, judge_dead, judge_live, tenure
 from tests.two_host._fence import LANDED, LANDED_CHECKED, OLD_GENERATION, Outcome
-from tests.two_host._hosts import Agent, CannotTell, Hidden, Host
+from tests.two_host._hosts import Agent, CannotTell, Hidden, Host, HostFailed
 from tests.two_host._race import CANNOT_TELL, PASSED, REFUTED, Refuted, Verdict
 from tests.two_host._samples import (
     FORGOTTEN,
@@ -37,6 +40,7 @@ from tests.two_host._samples import (
     MOVED,
     NOBODY_LOOKED,
     SENDERS_TIME,
+    with_clocks,
     with_commits,
     with_grants,
 )
@@ -91,6 +95,7 @@ NOT_ENDED = "the writer and its coordinator were not both seen to end by the kil
         ({"clocks": {**KILLED.clocks, "host": [-2_100, 0]}}, "a clock was not where this leg puts it"),
         ({"drift_ms": 2_001}, "the store's clock and the runner's came apart"),
         ({"epoch_moved": True}, "the coordinator epoch moved"),
+        ({"held_ms": 12_001}, "the longest hold may have ended the dead writer's grants first"),
         (_life("dead", answered=4), "a sign of life was not answered"),
         (_life("live", sent=0, answered=0), "a sign of life was not answered"),
         (_life("live", gap_ms=5_000), "a writer was silent for too long"),
@@ -145,6 +150,12 @@ def test_what_is_judged_too_soon_leaves_room_for_the_last_sign_of_life_and_whole
 DEADS, LIVES = "the dead writer's grant", "the live writer's grant"
 
 
+TOO_FEW = "the store counted too few seconds of silence before it ended the dead writer's grant"
+
+
+LOOKED_AGAIN = "the second coordinator looked for silent holders after it was back"
+
+
 def _ended(name: str, **how: Any) -> dict[str, Any]:
     return {"grants": with_grants(KILLED, **{name: how}).grants}
 
@@ -157,7 +168,7 @@ def _taken(silent: int, held: int) -> dict[str, Any]:
     ("changed", "why"),
     [
         ({"sweeps": {**KILLED.sweeps, "first": 2}}, "the first coordinator did not look while both lived"),
-        ({"sweeps": {**KILLED.sweeps, "back": 1}}, "the second coordinator looked for silent holders after it was back"),
+        ({"sweeps": {**KILLED.sweeps, "back": 1}}, LOOKED_AGAIN),
         (_taken(1, 1), f"the first coordinator does not say that it ended {DEADS}"),
         (_taken(3, 1), f"the first coordinator does not say that it ended {DEADS}"),
         (_taken(2, 0), f"the first coordinator does not say that it ended {LIVES}"),
@@ -169,6 +180,12 @@ def _taken(silent: int, held: int) -> dict[str, Any]:
         (_ended("ordinary", stamped_ms=6_151), f"the store's stamp says something else of {DEADS}"),
         (_ended("live", stamped_ms=16_000), f"the store's stamp says something else of {LIVES}"),
         (_ended("live", stamped_ms=None), f"the store's stamp says something else of {LIVES}"),
+        # Too late, but nobody looked between the bound and the end.
+        (_ended("ordinary", gone_ms=11_000, stamped_ms=10_100), f"the store's stamp says something else of {DEADS}"),
+        (_ended("live", gone_ms=25_000, stamped_ms=24_000), f"the store's stamp says something else of {LIVES}"),
+        # Too soon, but the kill took so long that it may have been in time.
+        (_ended("checked", unsure_ms=4_900, stood_ms=60, gone_ms=160, stamped_ms=-900), TOO_FEW),
+        (_ended("ordinary", stood_ms=4_900, gone_ms=5_150, stamped_ms=4_100), TOO_FEW),
         (_ended("live", **{**STANDS, "stood_ms": 9_000}), f"nobody saw {LIVES} end"),
         ({"commits": {**KILLED.commits, "again": Outcome("none")}}, "the commit under a new grant did not land"),
     ],
@@ -296,13 +313,16 @@ def test_a_lost_answer_counts_only_when_the_store_was_seen_to_hold_the_commit(na
         ({"checked": replace(LANDED_CHECKED, version=2)}, REFUTED),
         ({"checked": replace(LANDED_CHECKED, numbers={"version": False})}, REFUTED),
         ({"ordinary": replace(LANDED, told="none")}, CANNOT_TELL),
+        ({"ordinary": replace(LANDED, told="none", version=2)}, REFUTED),
     ],
 )
 def test_a_writer_whose_answer_was_lost_is_told_that_it_won_once(commits: dict[str, Outcome], word: str) -> None:
     assert _lost_answer.judge_lost(with_commits(LOST, **commits)).word == word
 
 
-@pytest.mark.parametrize("calls", [["commit_cas"], ["commit_cas"] * 2, ["commit_cas", "cancel_commit", "cancel_commit"]])
+@pytest.mark.parametrize(
+    "calls", [["commit_cas"], ["commit_cas"] * 2, ["commit_cas", "cancel_commit", "cancel_commit"]]
+)
 def test_a_win_without_one_question_about_the_commit_is_not_enough(calls: list[str]) -> None:
     assert _lost_answer.judge_lost(_cut("checked", calls=calls)).word == CANNOT_TELL
 
@@ -464,6 +484,23 @@ def test_a_clock_is_put_right_after_a_leg_that_failed_and_does_not_hide_why(cloc
     assert judge_moved(clocks.moves[0]).word == CANNOT_TELL
 
 
+def test_a_clock_is_put_right_when_the_look_at_it_after_the_move_fails(
+    clocks: HostClocks, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    looks = iter([0, HostFailed("host-a: gone"), 0])
+
+    def look(_: HostClocks) -> int:
+        if isinstance(seen := next(looks), HostFailed):
+            raise seen
+        return seen
+
+    monkeypatch.setattr(HostClocks, "_ahead_ms", look)
+    with pytest.raises(HostFailed, match="host-a: gone"):
+        with clocks.moved(-120):
+            pytest.fail("a leg was played without a look at the clock")
+    assert ("put_right", {"wait": False}) in clocks._second.asked
+
+
 @pytest.mark.parametrize(
     "more",
     [
@@ -484,38 +521,140 @@ def test_a_wrong_clock_spoils_a_run_and_never_refutes_one(more: dict[str, Any]) 
 # --- signs of life ----------------------------------------------------------------------
 
 
+class _AtOnce:
+    """A thread that runs where it is started, until the answers or the pauses are used up."""
+
+    def __init__(self, target: Any, args: tuple[Any, ...], daemon: bool) -> None:
+        self._run = lambda: target(*args)
+
+    def start(self) -> None:
+        with pytest.raises(StopIteration):
+            self._run()
+
+
+class _Clock:
+    """A time that stands still but for what a request takes, and a pause."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, takes: list[Any], pauses: list[float]) -> None:
+        self.now, self._takes, self._pauses = 100.0, iter(takes), iter(pauses)
+        monkeypatch.setenv("CCS_REMOTE_COORDINATOR", "1")
+        monkeypatch.setattr("ccs.cli._coherence_client.post", self._answer)
+        monkeypatch.setattr(_agent.time, "monotonic", lambda: self.now)
+        monkeypatch.setattr(_agent.time, "sleep", self._sleep)
+        monkeypatch.setattr(_agent.threading, "Thread", _AtOnce)
+
+    def _answer(self, *_: Any) -> dict[str, Any]:
+        took, said = next(self._takes)
+        self.now += took
+        return said
+
+    def _sleep(self, _: float) -> None:
+        self.now += next(self._pauses)
+
+    def lived(self, writer: _agent.Drive) -> list[float]:
+        said = writer.lived({})
+        return [said["sent"], said["answered"], round(said["gap"], 3), round(said["since"], 3)]
+
+
+FRESH = {"status": "fresh"}
+
+
+def _lives() -> _agent.Drive:
+    """A writer that took a grant and then showed life."""
+    writer = _agent.Drive({"address": "127.0.0.1", "port": 9, "secret": "none"})
+    writer.edit({"path": "one.md"})
+    writer.live({"path": "one.md", "hash": "h", "every": 1})
+    return writer
+
+
 def test_the_longest_silence_runs_from_one_sign_sent_to_the_next_one_answered(monkeypatch: pytest.MonkeyPatch) -> None:
     """The coordinator can have taken a sign the moment it was sent, and the next one only as it answered."""
-    writer = _agent.Drive({"address": "127.0.0.1", "port": 9, "secret": "none"})
-    now, takes, pauses = [100.0], iter([0.1, 0.1, 0.4, 0.1]), iter([1.0, 2.0])
+    clock = _Clock(monkeypatch, [(took, FRESH) for took in (0.1, 0.1, 0.4, 0.1)], [1.0, 2.0])
+    writer = _lives()
+    assert clock.lived(writer) == [3, 3, 2.5, 0.1]
+    clock.now += 1
+    assert clock.lived(writer) == [3, 3, 2.5, 1.1]
+    clock.now += 4
+    assert clock.lived(writer) == [3, 3, 5.1, 5.1]
 
-    def answers(*_: Any) -> dict[str, Any]:
-        now[0] += next(takes)
-        return {"status": "ok"}
 
-    def sleeps(_: float) -> None:
-        now[0] += next(pauses)
+def test_a_sign_of_life_that_is_still_on_its_way_ends_no_silence(monkeypatch: pytest.MonkeyPatch) -> None:
+    clock = _Clock(monkeypatch, [(0.1, FRESH), (0.1, FRESH)], [1.0])
+    writer = _lives()
+    # The second one was sent now, and nobody has answered it.
+    clock.now += 0.5
+    assert clock.lived(writer) == [1, 1, 1.6, 1.6]
 
-    monkeypatch.setattr("ccs.cli._coherence_client.post", answers)
-    monkeypatch.setattr(_agent.time, "monotonic", lambda: now[0])
-    monkeypatch.setattr(_agent.time, "sleep", sleeps)
-    writer.edit({"path": "one.md"})
+
+@pytest.mark.parametrize("said", [{**FRESH, "degraded": True}, {"ok": False, "reason": "internal: Error"}, {}])
+def test_only_a_sign_of_life_that_was_taken_down_counts_as_one(
+    monkeypatch: pytest.MonkeyPatch, said: dict[str, Any]
+) -> None:
+    clock = _Clock(monkeypatch, [(0.1, FRESH), (0.1, FRESH), (0.1, said), (0.1, {"status": "stale"})], [1.0, 1.0])
+    assert clock.lived(_lives()) == [3, 2, 2.3, 0.1]
+
+
+def test_a_sign_of_life_that_nobody_answers_is_not_counted_as_one(here: Host) -> None:
+    """In a process of its own, since nothing but its end stops the signs."""
+    with closing(Agent(here, "drive", address="127.0.0.1", port=9, secret="none")) as writer:
+        writer.ask("live", path="one.md", hash="h", every=0.01)
+        until = time.monotonic() + 10
+        while (said := writer.ask("lived"))["sent"] < 2 and time.monotonic() < until:
+            time.sleep(0.01)
+    assert said["sent"] >= 2
+    assert said["answered"] == 0
+
+
+# --- the order of the legs --------------------------------------------------------------
+
+
+TOO_SOON = with_grants(KILLED, live={"stood_ms": 700, "gone_ms": 900})
+
+
+class _Legs:
+    """What plays a leg, where each one shows what it is told to."""
+
+    def __init__(self, **shows: Any) -> None:
+        self._shows, self.played = shows, []
+
+    def play(self, play: scenario.Play) -> list[Any]:
+        self.played.append(play.name)
+        if isinstance(shown := self._shows[play.name], Exception):
+            raise shown
+        return shown
+
+
+def test_a_leg_that_fails_does_not_hide_a_refuted_one_before_it() -> None:
+    passed = with_clocks(LEGS["second_clock_ahead"].clocks)
+    with pytest.raises(HostFailed):
+        scenario.play_apart(_Legs(second_clock_ahead=[passed], second_clock_behind=HostFailed("gone")))
+    refuted = replace(passed, grants=TOO_SOON.grants)
+    legs = _Legs(second_clock_ahead=[refuted], second_clock_behind=HostFailed("gone"))
+    assert scenario.play_apart(legs) == {"second_clock_ahead": [refuted]}
+    assert legs.played == ["second_clock_ahead"]
+
+
+def _tables(monkeypatch: pytest.MonkeyPatch, shown: Any) -> scenario.Tables:
+    """Every round shows the same, and the store's host is gone after the leg."""
+    looks = iter([set()])
+    fakes = {
+        "provision": lambda *_: SimpleNamespace(schema="one"),
+        "check_time_left": lambda *_: None,
+        "changed_functions": lambda *_: next(looks),
+        "Coordinators": lambda *_, **__: SimpleNamespace(close=lambda: None),
+        "Stage": lambda *_: SimpleNamespace(killed=lambda _: shown),
+        "_private": lambda _: [],
+    }
+    for name, fake in fakes.items():
+        monkeypatch.setattr(scenario, name, fake)
+    return scenario.Tables(SimpleNamespace(hosts=(None, None), private=[], report={}), (None, None), None)
+
+
+def test_the_stores_host_is_asked_again_only_after_a_leg_that_was_not_refuted(monkeypatch: pytest.MonkeyPatch) -> None:
+    """It may be gone by then, and that must not take the place of what was seen."""
+    assert _tables(monkeypatch, TOO_SOON).play(scenario.Play("clocks_alike")) == [TOO_SOON]
     with pytest.raises(StopIteration):
-        writer._live({"path": "one.md", "hash": "h", "every": 1})
-    said = writer.lived({})
-    assert (said["sent"], said["answered"], round(said["gap"], 3)) == (3, 3, 2.5)
-    now[0] += 5
-    assert round(writer.lived({})["gap"], 3) == 5.1
-
-
-def test_a_sign_of_life_that_nobody_answers_is_not_counted_as_one() -> None:
-    writer = _agent.Drive({"address": "127.0.0.1", "port": 9, "secret": "none"})
-    writer.live({"path": "one.md", "hash": "h", "every": 0.01})
-    until = time.monotonic() + 10
-    while writer.lived({})["sent"] < 2 and time.monotonic() < until:
-        time.sleep(0.01)
-    assert writer.lived({})["sent"] >= 2
-    assert writer.lived({})["answered"] == 0
+        _tables(monkeypatch, KILLED).play(scenario.Play("clocks_alike"))
 
 
 # --- the relay --------------------------------------------------------------------------
@@ -608,6 +747,7 @@ def _log_in(port: int, ca: Path) -> bytes:
             return _frame(link) + _frame(link)
 
 
+@requires_openssl
 def test_the_relay_passes_an_encrypted_login_with_a_password_on(server: Any, certificates: Path) -> None:
     at, seen = server
     tls = Tls(str(certificates / "server.pem"), str(certificates / "server.key"), str(certificates / "ca.pem"))
@@ -619,6 +759,7 @@ def test_the_relay_passes_an_encrypted_login_with_a_password_on(server: Any, cer
     assert seen == [b"startup!", _typed(b"p", b"first"), _typed(b"p", b"second"), _typed(b"Q", b"SELECT 1\0")]
 
 
+@requires_openssl
 def test_the_relay_does_not_hide_that_it_cannot_trust_the_server(server: Any, certificates: Path, here: Host) -> None:
     other = replace(here, folder=str(Path(here.folder) / "other"), address=Hidden("127.0.0.1"))
     Path(other.folder).mkdir()

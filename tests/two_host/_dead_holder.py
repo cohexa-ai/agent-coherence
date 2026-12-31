@@ -172,6 +172,7 @@ class Killed:
     ``clocks``       how far each clock was ahead of the store's, first and last
     ``drift_ms``     how far the store's clock and the runner's came apart
     ``epoch_moved``  whether the coordinator epoch did not stay the same
+    ``held_ms``      how long the dead writer can have had its first grant at its last sign of life
     ``sweeps``       how many each coordinator finished between the grants and the kill,
                      the first one ``after`` it, until the dead writer's grants were
                      gone or overdue, and the second one after it was ``back``
@@ -187,6 +188,7 @@ class Killed:
     clocks: dict[str, list[int]]
     drift_ms: int
     epoch_moved: bool
+    held_ms: int
     sweeps: dict[str, int]
     states: dict[str, list[str]]
     connected: list[int]
@@ -233,11 +235,13 @@ def _unseen(played: Killed, leg: Leg) -> str:
     quiet = max(one.gap_ms for one in played.life.values())
     wrong = max(abs(ms - at * 1000) for name, at in leg.clocks._asdict().items() for ms in played.clocks[name])
     ended = all(before not in ("", "Z") and after in ("", "Z") for before, after in played.states.values())
+    last_kill_ms = (leg.limits.hold - leg.limits.silence) * 1000
     return first_missing((
         (all(one.given for one in played.grants.values()), "a writer was not given its write grant"),
         (wrong <= _CLOCKS_APART_MS, "a clock was not where this leg puts it"),
         (played.drift_ms <= _CLOCKS_APART_MS, "the store's clock and the runner's came apart"),
         (not played.epoch_moved, "the coordinator epoch moved"),
+        (played.held_ms <= last_kill_ms, "the longest hold may have ended the dead writer's grants first"),
         (all(one.sent == one.answered > 0 for one in played.life.values()), "a sign of life was not answered"),
         (quiet < (leg.limits.silence - 1) * 1000, "a writer was silent for too long"),
         (played.sweeps["second"] >= _SWEEPS_BEFORE_THE_KILL, "the second coordinator did not look for silent holders"),
@@ -262,26 +266,40 @@ def _earliest(seen: Tenure, due: _Due) -> int:
     return (due.limit - 1) * 1000 - seen.unsure_ms
 
 
-def _stamped_right(seen: Tenure, due: _Due) -> bool:
-    """Whether the store's stamp, in whole seconds, puts the end where it was seen."""
+def _stamped_right(seen: Tenure, due: _Due, limits: Limits) -> bool:
+    """Whether the store's stamp, in whole seconds, puts the end where it was
+    seen, and not after the bound, where nobody may have looked."""
     at, stood = seen.stamped_ms, seen.stood_ms
     if at is None or stood is None:
         return False
-    return max(stood, _earliest(seen, due)) - 1000 <= at <= seen.gone_ms
+    return max(stood, _earliest(seen, due)) - 1000 <= at <= min(seen.gone_ms, limits.ends_by(due.limit) * 1000)
 
 
-def _qualified(played: Killed, due: _Due) -> Verdict:
+def _silent_for_long_enough(seen: list[Tenure], due: _Due, last_sign_ms: int) -> bool:
+    """Whether the store's own stamps, both in whole seconds, are as far apart as
+    a sweep needs them. The kill takes a while, and what comes off for that may
+    leave no earliest end to speak of."""
+    ended = [one.stamped_ms for one in seen]
+    return None not in ended and all(round((at - last_sign_ms) / 1000) >= due.limit for at in ended)
+
+
+def _qualified(played: Killed, due: _Due, limits: Limits) -> Verdict:
     """Whether a grant that ended in time was also ended by what had to end it."""
-    seen = [played.grants[name] for name in due.names]
-    life = played.life["dead" if due.names == DEAD else "live"]
+    seen, silent = [played.grants[name] for name in due.names], due.names == DEAD
+    life = played.life["dead" if silent else "live"]
+    stamped = all(_stamped_right(one, due, limits) for one in seen)
     missing = first_missing((
         (played.sweeps["first"] >= _SWEEPS_BEFORE_THE_KILL, "the first coordinator did not look while both lived"),
         (played.sweeps["back"] == 0, "the second coordinator looked for silent holders after it was back"),
         (all(one.trigger == due.trigger for one in seen), f"{due.whose} ended for another reason"),
         (all(one.generation == 1 for one in seen), f"{due.whose} did not end in one new generation"),
         (played.taken.get(due.trigger) == len(seen), f"the first coordinator does not say that it ended {due.whose}"),
-        (all(_stamped_right(one, due) for one in seen), f"the store's stamp says something else of {due.whose}"),
+        (stamped, f"the store's stamp says something else of {due.whose}"),
         (-life.gap_ms - 2_000 <= life.stamped_ms <= 0, "the last sign of life is not stamped with the time it came"),
+        (
+            not silent or _silent_for_long_enough(seen, due, life.stamped_ms),
+            f"the store counted too few seconds of silence before it ended {due.whose}",
+        ),
     ))
     return Verdict(CANNOT_TELL, missing) if missing else Verdict(PASSED, "")
 
@@ -300,7 +318,7 @@ def _judge(played: Killed, leg: Leg, due: _Due) -> Verdict:
     steps = [worst(_tenure(played.grants[name], due, leg.limits) for name in due.names)]
     if due.names == DEAD:
         steps.append(_returned(played))
-    return worst([*steps, _qualified(played, due)])
+    return worst([*steps, _qualified(played, due, leg.limits)])
 
 
 def judge_dead(played: Killed, leg: Leg) -> Verdict:
@@ -505,7 +523,7 @@ class _Round:
         self._paths = {name: f"docs/plans/killed-{number}-{name}.md" for name in (*DEAD, "live")}
         self._looks: dict[str, list[Look]] = {name: [] for name in self._paths}
         self._given: dict[str, bool] = {}
-        self._is_back = False
+        self._began, self._is_back = 0.0, False
         stage.start_second()
         self._dying = stage.two.client(stage.on, "drive", stage.on)
         self._living = stage.two.client(stage.on, "drive", stage.at)
@@ -528,6 +546,7 @@ class _Round:
             clocks={name: [at, later[name]] for name, at in clocks.items()},
             drift_ms=self._stage.drift_ms(),
             epoch_moved=self._epoch() != epoch,
+            held_ms=round((kill.moment.clock - kill.moment.unsure - self._began) * 1000),
             sweeps=sweeps,
             states=kill.states,
             connected=kill.connected,
@@ -555,7 +574,7 @@ class _Round:
 
     def _take(self) -> Moment:
         """Both writers take their grants and begin to show life. When the live one's was given."""
-        body = content_hash(SEED)
+        body, self._began = content_hash(SEED), self._stage.clock()
         for name, path in self._paths.items():
             writer = self._living if name == "live" else self._dying
             writer.ask("read", path=path, hash=body)
@@ -592,7 +611,7 @@ class _Round:
         after = self._look()
         _until(lambda: stage.connected() == 0)
         # The last sign of life came at most this much sooner than the look after the kill.
-        unsure = after["live"].clock - before["live"].clock + life["gap"]
+        unsure = after["live"].clock - before["live"].clock + life["since"]
         return _Kill(
             moment=Moment(after["live"].clock, unsure),
             states={name: [said["before"][at], said["after"][at]] for at, name in enumerate(whom)},
@@ -623,7 +642,8 @@ class _Round:
             back = stage.two.client(stage.on, "drive", stage.on, **memory)
             commits |= self._late(back)
             commits["again"] = commit_again(back, self._paths["ordinary"], lambda: stage.read(self._paths)["ordinary"])
-            # Otherwise the first coordinator would take that grant back too, and count it.
+            # Otherwise the first coordinator would take that grant back too, and
+            # its count would turn a round that passes into one that cannot tell.
             back.ask("leave")
         return commits
 

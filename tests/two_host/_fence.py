@@ -291,6 +291,8 @@ def _late(name: str, seen: Outcome, expected: Outcome) -> Verdict | None:
         return Verdict(CANNOT_TELL, f"the {name} commit did not name the epoch it had read")
     if (seen.version, seen.content) != (0, "before") and not expected.version:
         return Verdict(REFUTED, f"the {name} commit changed the store")
+    if expected.version and seen.version > expected.version:
+        return Verdict(REFUTED, f"the store has more than the one {name} commit")
     if seen.told in ("none", "noted", "epoch_required", "cas_unissuable"):
         return Verdict(CANNOT_TELL, f"no usable answer to the {name} commit")
     if seen.told == "landed" and not seen.version:

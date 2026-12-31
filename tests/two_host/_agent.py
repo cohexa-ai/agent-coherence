@@ -258,7 +258,7 @@ class Drive:
         self._endpoint, self._address = _endpoint(arg), (arg["address"], arg["port"])
         self._session, self._requests = arg.get("session") or str(uuid.uuid4()), 0
         self._epochs: dict[str, str] = arg.get("epochs") or {}
-        self._sent_at, self._signs = 0.0, (0, 0, 0.0)
+        self._sent_at, self._signs = 0.0, (0, 0, 0.0, 0.0)
         self.hello: dict[str, Any] = {}
 
     def memory(self, _: dict[str, Any]) -> dict[str, Any]:
@@ -310,22 +310,29 @@ class Drive:
         return {"answer": self._answer("/hooks/pre-read", body)}
 
     def live(self, ask: dict[str, Any]) -> dict[str, Any]:
-        """From now on send such a read ``every`` so many seconds, for as long as this process runs."""
+        """From now on send such a read ``every`` so many seconds, for as long as
+        this process runs. What was sent before it is the first sign of life."""
+        self._signs = 0, 0, 0.0, self._sent_at
         threading.Thread(target=self._live, args=(ask,), daemon=True).start()
         return {}
 
     def _live(self, ask: dict[str, Any]) -> None:
         while True:
-            before, (sent, answered, longest) = self._sent_at, self._signs
-            seen = bool(self.beat(ask)["answer"])
-            self._signs = sent + 1, answered + seen, max(longest, time.monotonic() - before)
+            sent, answered, longest, last = self._signs
+            said = self.beat(ask)["answer"]
+            # Such a read is also answered when the coordinator could not take it down.
+            seen = "status" in said and not said.get("degraded")
+            longest = max(longest, time.monotonic() - last)
+            self._signs = sent + 1, answered + seen, longest, self._sent_at if seen else last
             time.sleep(ask["every"])
 
     def lived(self, _: dict[str, Any]) -> dict[str, Any]:
-        """The signs of life so far, and the longest time that the coordinator can
-        have gone without one: from the moment one was sent until the next was answered."""
-        sent, answered, longest = self._signs
-        return {"sent": sent, "answered": answered, "gap": max(longest, time.monotonic() - self._sent_at)}
+        """The signs of life so far, how long ago the last one that was answered was
+        sent, and the longest time that the coordinator can have gone without one:
+        from the moment one was sent until the next was answered."""
+        sent, answered, longest, last = self._signs
+        since = time.monotonic() - last
+        return {"sent": sent, "answered": answered, "since": since, "gap": max(longest, since)}
 
     def leave(self, _: dict[str, Any]) -> dict[str, Any]:
         """End the turn, which gives back every write grant of this session."""
