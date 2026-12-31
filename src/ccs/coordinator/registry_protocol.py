@@ -2055,10 +2055,11 @@ class EffectRecordStore(Protocol):
     A record names one external effect (a payment, a deploy, a message) under
     a caller-owned key. Its states describe that effect, which lives outside
     the library: the registry stores what the caller reports and never
-    verifies it. No other registry member writes an effect record, and only
-    :meth:`effect_settle` produces ``confirmed`` or ``rejected``. No hold or
-    transaction spans the effect itself: a begin commits before the effect
-    runs, and a settle is fenced after it.
+    verifies it. No other registry member writes the record of a key begun
+    without a lease, except that :meth:`EffectLeaseStore.effect_settle_attempt`
+    settles it as :meth:`effect_settle` does. Only those two produce ``confirmed``
+    or ``rejected``, for any key. No hold or transaction spans the effect itself:
+    a begin commits before the effect runs, and a settle is fenced after it.
 
     The key, the payload digest, the settled state and the evidence digest
     are strings side by side, so every argument after ``key`` is
@@ -2119,7 +2120,8 @@ class EffectRecordStore(Protocol):
 
         ``reconciler`` is the identity the coordinator names as the one
         settler of every key, passed on each call, or ``None`` when it names
-        none: then only the key's owner settles it. Decided by
+        none: then only the key's owner settles it. A key begun with a lease is
+        refused here, whoever asks. Decided by
         :func:`decide_effect_settle` from the record read in the same atomic
         step that writes it, and the write is fenced on the record still
         being ``unknown``, so two settles never both land and a settled
@@ -2151,13 +2153,19 @@ class EffectLeaseStore(Protocol):
     is not settled has one full lease again, from :meth:`serve_effect_leases`. A
     renewal writes nothing.
 
-    Every verb but the last raises
-    :class:`~ccs.core.exceptions.EffectLeaseUnsupported`, storing nothing, while
-    :attr:`offers_effect_leases` is ``False``."""
+    While :attr:`offers_effect_leases` is ``False`` nothing is stored. Every verb
+    but the last raises :class:`~ccs.core.exceptions.EffectLeaseUnsupported`, with
+    two exceptions: a store opened read-only refuses as it refuses every write,
+    and a renewal answers :class:`~ccs.core.types.EffectLeaseNotConfirmed` on a
+    store that was closed, and in a forked child of the process that opened it. A
+    store that can be written but cannot lease still settles a key begun without a
+    lease, with :meth:`EffectRecordStore.effect_settle`."""
 
     @property
     def offers_effect_leases(self) -> bool:
-        """Whether this store can lease a key. Decided when it was opened."""
+        """Whether this store can lease a key: decided when it was opened, and
+        ``False`` once it is closed, and in a forked child of the process that
+        opened it."""
         ...
 
     def effect_begin_leased(

@@ -21,7 +21,8 @@ gives each command. The same script takes a store from 0.17.x.
 copy `.coherence/` before the first start. The registry schema moves from 11 to
 12, a writer of this release migrates the store on its first open, and 0.17.0 to
 0.18.0 then refuse it (`SchemaVersionError`, `reason` `schema_newer`), so the
-copy is the only way back. The guide's
+copy is the only way back. The Claude Code plugin's Node coordinator keeps a
+store of its own, which this change does not touch. The guide's
 [Upgrading from 0.18.0](docs/guide.md#upgrading-from-0180) has the steps.
 
 **Upgrade note for a coordinator on a non-loopback address:**
@@ -262,6 +263,15 @@ gives each command.
 
 ### Fixed
 
+- **A process that exits without closing its store keeps the store's writer lock
+  until it has ended.** A `SqliteArtifactRegistry` freed the lock in Python's exit
+  hooks, while the process's threads could still write, so a second process could
+  open the store beside them. Call `close()` before the program ends if anything
+  that Python runs or waits for at exit opens the store: an exit hook, a program
+  that a hook starts, or a `multiprocessing` worker that Python joins. Otherwise
+  that open gets `StoreHeldError`, and a worker that retries without a limit keeps
+  both processes running. Also, a child forked while another thread was opening a
+  store could keep that store's lock after its parent ended. It no longer does.
 - **The docs say more exactly who may share an effect identity, what a lookup
   must show before a settle, and that an effect is not fired after it.** The
   guide and `CoordinatorService.effect_begin` said that an identity that begins

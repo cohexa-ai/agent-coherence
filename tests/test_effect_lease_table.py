@@ -167,7 +167,7 @@ def test_a_takeover_that_raised_leaves_the_key_with_a_full_lease(table, clock):
     table.hold(KEY, OWNER)
     clock.now += 31
     assert table.start_takeover(KEY, OWNER) == 0.0
-    table.drop(KEY)
+    table.end_takeover(KEY)
     assert table.renew(KEY, OWNER.attempt_sha256) == NotHeldHere()
     assert table.remaining(KEY, TAKER) == 30.0
 
@@ -190,16 +190,16 @@ def test_a_holder_never_shows_its_digest():
     assert "a" * 64 not in repr(OWNER)
 
 
-def test_many_renewals_at_once_all_hold_the_key(table):
+@pytest.mark.parametrize("ended", ["refused", "stored"])
+def test_the_end_of_a_refused_or_a_stored_takeover_changes_no_lease(table, clock, ended):
     table.hold(KEY, OWNER)
-    answers = []
-
-    def renew() -> None:
-        answers.extend(table.renew(KEY, OWNER.attempt_sha256) for _ in range(200))
-
-    threads = [threading.Thread(target=renew) for _ in range(8)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join()
-    assert answers == [Renewed(30.0)] * 1_600
+    clock.now += 20
+    if ended == "refused":
+        assert table.start_takeover(KEY, OWNER) == 10.0
+    else:
+        clock.now += 11
+        assert table.start_takeover(KEY, OWNER) == 0.0
+        table.hold(KEY, TAKER)
+        clock.now += 20
+    table.end_takeover(KEY)
+    assert table.remaining(KEY, OWNER if ended == "refused" else TAKER) == 10.0

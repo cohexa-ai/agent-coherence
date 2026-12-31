@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import os
 import secrets
 import threading
 import time
@@ -113,6 +114,15 @@ class EffectLeaseTable:
         self._leases: dict[str, _Lease] = {}
         self._serving = False
         self._stopped = False
+        self._process = os.getpid()
+
+    @property
+    def made_here(self) -> bool:
+        """``False`` in a forked child of the process that made this table. The
+        process it came from does not see what the child's copy grants, and hands
+        the key on, so a child leases nothing. Takes no lock: another thread may
+        have held it at the fork."""
+        return os.getpid() == self._process
 
     @property
     def serving(self) -> bool:
@@ -150,16 +160,29 @@ class EffectLeaseTable:
             self._leases[key] = self._full(holder)
 
     def drop(self, key: str) -> None:
-        """Forget ``key``: it was settled, or a settle or a takeover of it raised,
-        so what its row holds is not known here. The next question about it reads
-        the row, and whoever holds the key then has a full lease."""
+        """Forget ``key``, before its settle is written: that may commit or not.
+        The next question about it reads the row, and whoever holds the key then
+        has a full lease."""
         with self._lock:
             self._leases.pop(key, None)
+
+    def end_takeover(self, key: str) -> None:
+        """Forget ``key`` if it is still marked as being taken over: its takeover
+        ended without a new holder's lease, and may have committed or not. Changes
+        nothing after a refusal or after :meth:`hold`, so call it however a
+        takeover ends: a mark left behind would keep a live holder from renewing."""
+        with self._lock:
+            lease = self._leases.get(key)
+            if lease is not None and lease.pending:
+                del self._leases[key]
 
     def renew(self, key: str, attempt_sha256: str) -> RenewAnswer:
         """Extend ``key``'s lease to one full length from now, if
         ``attempt_sha256`` holds it. The holder may renew after its own lease
-        ended, as long as nobody took the key over."""
+        ended, as long as nobody took the key over. Nothing is confirmed unless
+        this table was :attr:`made_here`."""
+        if not self.made_here:
+            return NotConfirmed()
         with self._lock:
             if self._stopped:
                 return NotConfirmed()
@@ -185,8 +208,8 @@ class EffectLeaseTable:
         """How long ``key`` is still held, as :meth:`remaining` answers it, and,
         when that is 0.0, mark the key as being taken over in the same hold: as
         two steps, a renewal could land between them and a live holder would be
-        replaced. Until :meth:`hold` or :meth:`drop`, no renewal of a marked key
-        is confirmed, because the takeover may commit or not."""
+        replaced. Until :meth:`hold` or :meth:`end_takeover`, no renewal of a
+        marked key is confirmed, because the takeover may commit or not."""
         with self._lock:
             lease = self._noticed(key, holder)
             left = self._left(lease)

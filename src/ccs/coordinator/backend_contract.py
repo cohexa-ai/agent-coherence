@@ -1013,7 +1013,7 @@ _EFFECT_CONTRACTS: tuple[MemberContract, ...] = (
         "unknown, so two settles never both "
         "land and a settled record never changes again. A key begun with a "
         "lease is refused here whoever asks: only effect_settle_attempt "
-        "settles it. No other member of this map writes an effect record. "
+        "settles it. No other member of this map changes a stored record. "
         "Outside the single-writer step, and never held across the external "
         "call.",
     ),
@@ -1043,8 +1043,8 @@ _EFFECT_LEASE_CONTRACTS: tuple[MemberContract, ...] = (
         MemberClass.READ_ONLY,
         "effect_lease",
         "Whether this store can lease a key: only one that no other process can "
-        "lease on at the same time. While it is False every other member of this "
-        "map refuses and stores nothing.",
+        "lease on at the same time. While it is False no member of this map "
+        "stores anything.",
     ),
     MemberContract(
         "effect_begin_leased",

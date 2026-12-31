@@ -196,7 +196,7 @@ version of one:
   the binding that member is refused stale as well.
 
 Four module-level tests that count the store's rows run here with a count
-read from either store: ``test_only_settle_can_produce_confirmed``,
+read from either store: ``test_only_the_begins_and_the_settles_change_a_record``,
 ``test_a_refused_begin_adds_no_row``, ``test_a_stale_begin_adds_no_row`` and
 ``test_a_begin_race_stores_one_row``. Left out: the tests that read the
 SQLite file's columns, the restart-durability check, the in-memory and
@@ -1678,8 +1678,8 @@ def _counted_rows(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.usefixtures("_counted_rows")
-def test_only_settle_can_produce_confirmed(registry: Any) -> None:
-    _effect_records.test_only_settle_can_produce_confirmed(registry)
+def test_only_the_begins_and_the_settles_change_a_record(registry: Any) -> None:
+    _effect_records.test_only_the_begins_and_the_settles_change_a_record(registry)
 
 
 @pytest.mark.usefixtures("_counted_rows")

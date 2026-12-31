@@ -125,6 +125,19 @@ everything recorded since, the [effect-outcome records](#effect-outcome-record)
 included, so look those effects up at their targets before any caller begins one
 of them again.
 
+To go back, stop the coordinator the same way, put the copy in place of
+`.coherence/` as a real directory, not a link to the copy, and reinstall the
+release you ran before. The copy holds the workspace key, so keep it private. If
+you rotated the key after taking the copy, the copy brings the old key back: with
+the copy in place and before you reinstall, run
+`agent-coherence-coordinator --rotate-secret` once more, and start nothing until
+the old release is installed. That command does not migrate the store, and 0.17.0
+does not have it.
+[Back up `.coherence/` first](#back-up-coherence-first) has the steps for taking
+the copy in full, written for 0.14.1, and what differs on a workspace the Claude
+Code plugin's Node coordinator serves: there only `workspace.db` moves, and
+`--prepare-for-migration` answers `404`.
+
 Nothing else is needed. The first read-write open by this release migrates the
 store: a coordinator does it for `.coherence/state.db`,
 `agent-coherence-workspace` for its own `.coherence/workspace.db`, and
@@ -936,6 +949,7 @@ To take that copy:
    keep it as private as the original (see
    [security.md](security.md#local-config-and-data-files)). Restoring the copy
    brings back the key it holds: if you rotated the key since, rotate it again
+   before you reinstall 0.14.1, which has no command for it
    (see [Rotating the workspace key](#rotating-the-workspace-key)).
 4. Upgrade the package and the plugin. The next client that needs a
    coordinator starts a 0.15.0 one, which migrates the store.
@@ -1265,7 +1279,7 @@ What the software does not do, in one place: a list of limits, then [when each g
 - **`ccs-diagnose` only reports.** It observes one run of one LangGraph graph in one process and reports reads that were handed different versions. It denies no read and no write, and it cannot see divergence across separate OS processes ([reference](ccs-diagnose.md)).
 - **No dashboard.** Nothing here shows a running fleet: there is no web UI and no live chart of coordinator state. You read typed results and what the `agent-coherence-status` command prints for either coordinator ([status](#status-track-and-untrack-commands)), and `CCSStore` can send per-operation metrics to OpenTelemetry or LangSmith ([telemetry](#telemetry)). The pages and charts that exist are static files: an HTML report from `ccs-diagnose`, `ccs-simulate` or `ccs-compare`, and the benchmark curve that `tools/plot_cost_sweep.py` draws. Counters exist on the Python coordinator only: in `/status`, and in its `state.db`, which you read offline ([conflict-outcome counters](#conflict-outcome-counters--how-often-did-it-actually-fire), [foreign-write detection](#foreign-write-detection--who-wrote-this-behind-my-back)).
 - **Not a security boundary.** It guards against accidents between your own agents, not against a hostile process. One bearer secret covers every process in the workspace, and a [caller principal](#caller-principal) is not authentication ([security notes](security.md)).
-- **What the model checking covers.** Twelve TLA+ specs run under TLC in CI. They check safety properties of the protocol state machine on small bounded models, not bytes on disk and not liveness ([specs](../formal/tla/README.md)). `EpochFence.tla` models the compare of the [coordinator epoch](#the-coordinator-epoch), which only the Postgres store makes; that the store's code makes it is covered by tests. The coordinator-epoch half of `ZombieRevoke.tla` is a design model of a rule this package does not have, so no guarantee below rests on it. `EffectRecord.tla` is a design model too: it adds an owner lease, a takeover and a fence token to effect records, and this package has none of the three. `AtomicPublish.tla` is not in the CI run ([atomic publish](#atomic-multi-file-publish)). The basis check's compare is model-checked (`BasisGate.tla`); its bytes, content hashes and HTTP answers are covered by tests. The foreign-edit guards, the gate's check that the grant still stands and the Claude Code hooks are covered by tests, not by a spec, and the claim ladder has no cross-host rung ([scope](#what-it-guarantees)).
+- **What the model checking covers.** Twelve TLA+ specs run under TLC in CI. They check safety properties of the protocol state machine on small bounded models, not bytes on disk and not liveness ([specs](../formal/tla/README.md)). `EpochFence.tla` models the compare of the [coordinator epoch](#the-coordinator-epoch), which only the Postgres store makes; that the store's code makes it is covered by tests. The coordinator-epoch half of `ZombieRevoke.tla` is a design model of a rule this package does not have, so no guarantee below rests on it. `EffectRecord.tla` is a design model too: it adds an owner lease, a takeover and a fence token to effect records, and no coordinator route, client, tool or command of this package offers any of the three. `AtomicPublish.tla` is not in the CI run ([atomic publish](#atomic-multi-file-publish)). The basis check's compare is model-checked (`BasisGate.tla`); its bytes, content hashes and HTTP answers are covered by tests. The foreign-edit guards, the gate's check that the grant still stands and the Claude Code hooks are covered by tests, not by a spec, and the claim ladder has no cross-host rung ([scope](#what-it-guarantees)).
 - **The token savings are estimates.** The 69%, 47% and 29% figures come from LangGraph graphs run with a fake chat model, with no live model call. Token counts are estimated from content length, and the baseline is computed as every store operation re-sending the whole artifact ([benchmarks](#real-workload-benchmarks)). They were measured on the `CCSStore` path only, not on `CoherentVolume`, the MCP server or the Claude Code hooks. The saving is on re-sent shared artifacts, not on a whole inference bill.
 - **Alpha.** APIs may change before 1.0 ([status](#release-status)). Open defects are in the [issue tracker](https://github.com/Cohexa-ai/agent-coherence/issues).
 
@@ -1592,9 +1606,9 @@ agent-coherence-workspace restore <checkpoint-id>    # 0 no absorbed outcome · 
 
 ### Release status
 
-**`v0.18.0` released — `gate()` takes an idempotency key, gates hold on a file whose content was never recorded, and an agent no longer keeps reading content that has since changed.** `gate(..., idempotency_key=, payload_digest=)` returns the key's record, and runs the effect only under a durable record begun before it, so a retry under the same key is told what the key holds. `gate()`, `check_fence()` and `swg_gate` hold on a file whose content the coordinator has never recorded, and the next read that sends the file's hash records it. `agent-coherence-action-lookback` counts past actions that fired after a declared input changed between decision and fire. Agents no longer keep reading, or building on, an old copy after a write raises, when threads share an agent, or after a workspace restore. A committed policy file is read only up to 64 KiB. The registry schema is unchanged; see [Upgrading from 0.17.1](#upgrading-from-0171).
+**`v0.18.0` released — `gate()` takes an idempotency key, gates hold on a file whose content was never recorded, and an agent no longer keeps reading content that has since changed.** `gate(..., idempotency_key=, payload_digest=)` returns the key's record, and runs the effect only under a durable record begun before it, so a retry under the same key is told what the key holds. `gate()`, `check_fence()` and `swg_gate` hold on a file whose content the coordinator has never recorded, and the next read that sends the file's hash records it. `agent-coherence-action-lookback` counts past actions that fired after a declared input changed between decision and fire. Agents no longer keep reading, or building on, an old copy after a write raises, when threads share an agent, or after a workspace restore. A committed policy file is read only up to 64 KiB. It kept registry schema 11, and this release moves the store to 12: read [Upgrading from 0.18.0](#upgrading-from-0180) first, then [Upgrading from 0.17.1](#upgrading-from-0171).
 
-This builds on 0.17.1: **`v0.17.1` — a workspace's access key can be replaced, and a coordinator a 0.16.1 stop left holding the lock can be ended.** `agent-coherence-coordinator --rotate-secret` writes a new key to `.coherence/hook.secret` while no coordinator serves the workspace, so the next coordinator to start refuses the old one ([details](#rotating-the-workspace-key)); off macOS, stop the plugin's Node coordinator first, since it can run there without the workspace lock. `--prepare-for-migration` ends the detached worker a 0.16.1 `--prepare-for-migration` left holding the workspace lock, once it confirms it. A `.coherence` at any depth, and a hard-linked second name for a file in the workspace's `.coherence`, are refused as coordinator state. The registry schema is unchanged; see [Upgrading from 0.17.0](#upgrading-from-0170).
+This builds on 0.17.1: **`v0.17.1` — a workspace's access key can be replaced, and a coordinator a 0.16.1 stop left holding the lock can be ended.** `agent-coherence-coordinator --rotate-secret` writes a new key to `.coherence/hook.secret` while no coordinator serves the workspace, so the next coordinator to start refuses the old one ([details](#rotating-the-workspace-key)); off macOS, stop the plugin's Node coordinator first, since it can run there without the workspace lock. `--prepare-for-migration` ends the detached worker a 0.16.1 `--prepare-for-migration` left holding the workspace lock, once it confirms it. A `.coherence` at any depth, and a hard-linked second name for a file in the workspace's `.coherence`, are refused as coordinator state. It kept registry schema 11; see [Upgrading from 0.17.0](#upgrading-from-0170).
 
 This builds on 0.17.0:
 
@@ -1604,7 +1618,7 @@ A coordinator can also keep its state in a Postgres store you provision; that is
 
 0.17.0 built on 0.16.1: a strict-mode session that can read a stale file again and keep working, and an opt-in deny for edits of a held strict file.
 
-**Upgrading from 0.18.0.** Back up `.coherence/` before the first start: the registry schema of the default store moves from 11 to 12, a writer of this release migrates the store, and 0.17.0 to 0.18.0 then refuse it. A store in Postgres has to be upgraded by hand, with every coordinator on it stopped, and an earlier release then refuses it; [Upgrading from 0.18.0](#upgrading-from-0180) has the steps, which are the same for a store from 0.17.x. A coordinator on a non-loopback address (experimental) now starts only with a certificate and with its state in Postgres, and its clients need https; [Move a remote coordinator to https](#move-a-remote-coordinator-to-https) has those steps.
+**Upgrading from 0.17.x or 0.18.0.** Back up `.coherence/` before the first start: the registry schema of the default store moves from 11 to 12, a writer of this release migrates the store, and 0.17.0 to 0.18.0 then refuse it. A store in Postgres has to be upgraded by hand, with every coordinator on it stopped, and an earlier release then refuses it; [Upgrading from 0.18.0](#upgrading-from-0180) has the steps, which are the same for a store from 0.17.x. A coordinator on a non-loopback address (experimental) now starts only with a certificate and with its state in Postgres, and its clients need https; [Move a remote coordinator to https](#move-a-remote-coordinator-to-https) has those steps.
 
 **Upgrading from 0.16.x.** Back up `.coherence/` before the first start: the registry schema moves from 10 to 12, a writer of this release migrates the store, and 0.16.x then refuses it. If you stop a 0.16.1 coordinator with `--prepare-for-migration` before upgrading, check that the process named in `.coherence/server.pid` has exited, and end it if not, before you back up and upgrade (after the upgrade, the `--prepare-for-migration` of 0.17.1 ends it once it confirms it); the guide's [Upgrading from 0.16.1](#upgrading-from-0161) has the steps. Upgrade the coordinator and its clients together. A plain write can now raise `CommitLanding`, a path into `.coherence` raises `WorkspacePathRefused`, `**/plan.md` no longer matches `myplan.md`, and in remote coordinator mode (experimental, demo-grade and off by default) the secret and CA files must be regular files; the guide's [Upgrading from 0.16.1](#upgrading-from-0161) lists the changes and the backup steps, and [CHANGELOG.md](../CHANGELOG.md) has the full upgrade note. Plugin 0.7.1 works with 0.17.0 and 0.17.1; pair them with plugin 0.8.0 or later for the same `**/` matching. From 0.16.0, read the 0.16.1 upgrade note in [CHANGELOG.md](../CHANGELOG.md), then [Upgrading from 0.16.1](#upgrading-from-0161). From 0.15.0, read [Upgrading from 0.15.0](#upgrading-from-0150) as well.
 
@@ -2543,8 +2557,14 @@ read-write open of the same store, in this process or another, raises
 `reason` is `store_held` and `lock_path` names the lock file). The lock is
 keyed on the store's resolved path, so a symbolic link to the store meets the
 same lock. `close()` frees it, and so do a failed open, a handle that is
-garbage-collected and a process that exits; a forked child does not keep its
-parent's lock. `read_only=True` takes no lock, so readers open beside the
+garbage-collected before the program starts to exit, and the end of the process.
+A process that exits with the store still open keeps the lock until it has ended,
+so call `close()` first if anything that Python runs or waits for at exit opens
+the store: an exit hook, a program that a hook starts, or a `multiprocessing`
+worker that Python joins. Otherwise that open raises `StoreHeldError`, and a
+worker that retries without a limit keeps both processes running. Close a store
+opened in a subinterpreter before that interpreter ends. A forked child does not
+keep its parent's lock. `read_only=True` takes no lock, so readers open beside the
 writer. To share one store between processes, run one coordinator and send
 the others through it, or open them read-only. A writer open that lands while
 `--check-store` probes the lock retries for a tenth of a second before it

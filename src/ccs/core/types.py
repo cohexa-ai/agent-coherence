@@ -953,13 +953,15 @@ class EffectRecord:
       :data:`EFFECT_STATES`). A key with no record is ``not_attempted`` and
       has no record.
     - ``owner`` -- the identity of the caller principal that began the key.
-      While the coordinator names no reconciler, only it may settle the key.
+      While the coordinator names no reconciler, only it may settle the key,
+      or, when the key was begun with a lease, only the caller that holds it.
     - ``basis`` -- every input the decision read, in order, as the admitted
       begin recorded it.
     - ``begun_at`` / ``settled_at`` -- wall-clock epoch seconds;
       ``settled_at`` is ``None`` while the state is ``unknown``.
-    - ``settled_by`` -- the identity that settled the key: the owner, or the
-      reconciler the coordinator named. ``None`` while ``unknown``.
+    - ``settled_by`` -- the identity that settled the key: the owner, the
+      reconciler the coordinator named, or, for a key begun with a lease, the
+      identity its holder settled it under. ``None`` while ``unknown``.
     - ``evidence_digest`` -- the lowercase SHA-256 hex digest the settler
       computed over its own proof of the outcome: that the effect was applied
       (``confirmed``) or was not (``rejected``). ``None`` while ``unknown``.
@@ -1205,6 +1207,8 @@ class EffectRenewRefused:
 @dataclass(frozen=True)
 class EffectLeaseNotConfirmed:
     """The store cannot say now who holds the key: a takeover of it is being
-    committed, or the store ended a transaction in a state it cannot read. It is
-    neither a renewal nor a refusal. Ask again, and do not run the effect on
-    this answer."""
+    committed, the store ended a transaction in a state it cannot read, or this
+    process closed the store, or was forked from the one that opened it. It is
+    neither a renewal nor a refusal. Ask again, and do not run the effect on this
+    answer. Only the first cause is sure to pass by itself: after another, ask the
+    process that owns the store, or the store once it is reopened."""

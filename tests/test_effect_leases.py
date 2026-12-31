@@ -16,9 +16,14 @@ get wrong is in tests/coordinator/test_effect_lease_storage.py.
 from __future__ import annotations
 
 import dataclasses
+import hashlib
+import os
 import random
 import re
+import signal
 import threading
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -41,6 +46,7 @@ from ccs.core.exceptions import (
     EFFECT_RECONCILER_ONLY_REASON,
     EFFECT_TAKEOVER_REQUIRED_REASON,
     EffectInputInvalid,
+    EffectLeaseUnsupported,
 )
 from ccs.core.types import (
     EFFECT_STATE_CONFIRMED,
@@ -48,6 +54,7 @@ from ccs.core.types import (
     EFFECT_STATE_UNKNOWN,
     EffectBeginAdmitted,
     EffectBeginRefused,
+    EffectLeaseNotConfirmed,
     EffectLeaseRenewed,
     EffectRenewRefused,
     EffectSettled,
@@ -340,15 +347,11 @@ class TestTakeover:
             store.effect_takeover(KEY, taker=RECONCILER, reconciler=RECONCILER), EffectTakenOver
         )
 
-    @pytest.mark.parametrize("refusal", ["settled", "reconciler", "live", "input"])
+    @pytest.mark.parametrize("refusal", ["reconciler", "live", "input"])
     def test_a_refused_takeover_leaves_the_lease_as_it_was(self, store, clock, refusal) -> None:
         """Else callers that keep asking would keep a dead holder's lease alive."""
-        attempt = leased(store)
+        leased(store)
         clock.now += 25
-        if refusal == "settled":
-            settle_attempt(store, attempt.attempt_id)
-            assert store.effect_takeover(KEY, taker=TAKER).reason == EFFECT_ALREADY_SETTLED_REASON
-            return
         if refusal == "reconciler":
             assert store.effect_takeover(KEY, taker=TAKER, reconciler=RECONCILER).record is not None
         elif refusal == "live":
@@ -358,6 +361,31 @@ class TestTakeover:
                 store.effect_takeover(KEY, taker="taker")
         clock.now += 5
         assert isinstance(store.effect_takeover(KEY, taker=TAKER), EffectTakenOver)
+
+    @pytest.mark.parametrize("moment", ["marked", "stored"])
+    def test_an_interrupted_takeover_leaves_the_key_to_whoever_holds_it(
+        self, store, clock, monkeypatch, moment
+    ) -> None:
+        attempt = leased(store)
+        clock.now += 31
+        leases = store._effect_leases  # noqa: SLF001
+        mark = leases.start_takeover
+
+        def interrupted(*asked: Any) -> None:
+            if moment == "marked":
+                assert mark(*asked) == 0.0
+            raise KeyboardInterrupt
+
+        with monkeypatch.context() as patched:
+            patched.setattr(leases, "start_takeover" if moment == "marked" else "hold", interrupted)
+            with pytest.raises(KeyboardInterrupt):
+                store.effect_takeover(KEY, taker=TAKER)
+        assert store.effect_renew(KEY, attempt_id=attempt.attempt_id) == (
+            EffectLeaseRenewed(TTL) if moment == "marked" else EffectRenewRefused(EFFECT_ATTEMPT_REPLACED_REASON)
+        )
+        assert store.effect_takeover(KEY, taker=OTHER).lease_remaining == TTL
+        clock.now += 31
+        assert taken_over(store, taker=OTHER).token == (1 if moment == "marked" else 2)
 
     def test_a_key_that_cannot_be_taken_says_why(self, store) -> None:
         begin_plain(store)
@@ -537,7 +565,141 @@ def test_both_registries_answer_every_sequence_alike(tmp_path: Path) -> None:
     } <= seen, "the sequences did not reach every answer they compare"
 
 
-def test_the_digest_of_the_payload_is_not_an_attempt_id(store) -> None:
-    """The record is readable by everyone; nothing in it settles the key."""
-    leased(store)
-    assert settle_attempt(store, DIGEST).reason == EFFECT_ATTEMPT_REPLACED_REASON
+def test_the_stored_digest_of_the_attempt_id_is_not_the_attempt_id(store) -> None:
+    """What a reader of the store can see settles no key."""
+    attempt = leased(store)
+    stored = hashlib.sha256(attempt.attempt_id.encode()).hexdigest()
+    assert settle_attempt(store, stored).reason == EFFECT_ATTEMPT_REPLACED_REASON
+
+
+def test_an_interrupted_settle_leaves_no_settled_key_that_renews(store, monkeypatch) -> None:
+    attempt = leased(store)
+
+    def interrupted(_key: str) -> None:
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patched:
+        patched.setattr(store._effect_leases, "drop", interrupted)  # noqa: SLF001
+        with pytest.raises(KeyboardInterrupt):
+            settle_attempt(store, attempt.attempt_id)
+    assert store.get_effect_record(KEY).state == EFFECT_STATE_UNKNOWN
+    assert store.effect_renew(KEY, attempt_id=attempt.attempt_id) == EffectLeaseRenewed(TTL)
+
+
+def test_a_begin_that_cannot_make_an_attempt_id_records_nothing(store, monkeypatch) -> None:
+    """Else the key would be recorded without the lease its caller asked for."""
+
+    def no_entropy(_size: int) -> str:
+        raise OSError("no entropy")
+
+    with monkeypatch.context() as patched:
+        patched.setattr("ccs.coordinator.effect_leases.secrets.token_hex", no_entropy)
+        with pytest.raises(OSError, match="no entropy"):
+            begin_leased(store)
+    assert store.get_effect_record(KEY) is None
+
+
+@pytest.mark.parametrize("moment", ["admitted", "stored"])
+def test_an_interrupted_begin_leaves_no_key_without_its_lease(store, monkeypatch, moment) -> None:
+    """Interrupted while its answer is made, or right after the record is stored."""
+    begin = store._begin_effect  # noqa: SLF001
+
+    def interrupted(*args: Any, **kwargs: Any) -> None:
+        if moment == "stored":
+            begin(*args, **kwargs)
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patched:
+        if moment == "stored":
+            patched.setattr(store, "_begin_effect", interrupted)
+        else:
+            patched.setattr(f"{type(store).__module__}.EffectBeginAdmitted", interrupted)
+        with pytest.raises(KeyboardInterrupt):
+            begin_leased(store)
+    refused = store.effect_takeover(KEY, taker=TAKER)
+    assert refused.reason in (EFFECT_NOT_FOUND_REASON, EFFECT_OWNER_LIVE_REASON)
+
+
+@contextmanager
+def _held_by_another_thread(*locks: Any) -> Iterator[None]:
+    held, release = threading.Event(), threading.Event()
+
+    def hold() -> None:
+        with ExitStack() as stack:
+            for lock in locks:
+                stack.enter_context(lock)
+            held.set()
+            release.wait(60)
+
+    thread = threading.Thread(target=hold)
+    thread.start()
+    try:
+        assert held.wait(20)
+        yield
+    finally:
+        release.set()
+        thread.join(20)
+
+
+def _in_a_forked_child(ask: Callable[[], bool]) -> bool:
+    """Whether ``ask`` answers True in a forked child, within 20 seconds."""
+    pid = os.fork()
+    if pid == 0:
+        status = 1
+        try:
+            signal.alarm(20)
+            status = 0 if ask() else 1
+        finally:
+            os._exit(status)
+    return os.waitpid(pid, 0)[1] == 0
+
+
+@pytest.fixture(params=["memory", "sqlite", "sqlite-in-memory"])
+def forked(request: pytest.FixtureRequest, tmp_path: Path, clock: Clock, monkeypatch: pytest.MonkeyPatch) -> Any:
+    """Each kind of store, before a fork."""
+    monkeypatch.chdir(tmp_path)
+    if request.param == "memory":
+        yield use_clock(ArtifactRegistry(), clock)
+        return
+    with SqliteArtifactRegistry(tmp_path / "f.db" if request.param == "sqlite" else ":memory:") as registry:
+        yield use_clock(registry, clock)
+
+
+@pytest.mark.filterwarnings("ignore::DeprecationWarning")  # fork() beside xdist's threads
+class TestForkedChild:
+    """The process it came from does not see what a child's copy of the leases
+    grants, and hands the key on, so a child leases nothing."""
+
+    def test_it_confirms_no_renewal(self, forked) -> None:
+        """Nor waits for a lock another thread held at the fork."""
+        attempt = leased(forked)
+        with _held_by_another_thread(forked._lock, forked._effect_leases._lock):  # noqa: SLF001
+            assert _in_a_forked_child(
+                lambda: forked.effect_renew(KEY, attempt_id=attempt.attempt_id) == EffectLeaseNotConfirmed()
+            )
+        assert forked.effect_renew(KEY, attempt_id=attempt.attempt_id) == EffectLeaseRenewed(TTL)
+
+    @pytest.mark.parametrize("verb", ["begin", "settle", "takeover"])
+    def test_it_begins_settles_and_takes_over_nothing(self, forked, clock, verb) -> None:
+        attempt = leased(forked)
+        basis = forked.get_effect_record(KEY).basis
+        clock.now += 31
+        call = {
+            "begin": lambda: forked.effect_begin_leased(
+                "next", payload_digest=DIGEST, basis_members=basis, owner=OWNER, begun_at=1.0, lease_seconds=TTL
+            ),
+            "settle": lambda: settle_attempt(forked, attempt.attempt_id),
+            "takeover": lambda: forked.effect_takeover(KEY, taker=TAKER),
+        }[verb]
+
+        def refused() -> bool:
+            forked.serve_effect_leases()
+            try:
+                call()
+            except EffectLeaseUnsupported:
+                return forked.offers_effect_leases is False
+            return False
+
+        with _held_by_another_thread(forked._lock, forked._effect_leases._lock):  # noqa: SLF001
+            assert _in_a_forked_child(refused)
+        assert forked.offers_effect_leases is True

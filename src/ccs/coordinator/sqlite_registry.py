@@ -170,10 +170,6 @@ from ccs.core.types import (
 )
 
 from .backend_contract import R18_LIVENESS_SOURCE
-
-# Contract return types (ReclamationSlot / CasResult / CaptureResult) live in the
-# Protocol module (deduplicated there); re-exported here to keep
-# `ccs.coordinator.sqlite_registry.CasResult` a stable public import path.
 from .effect_leases import (
     EffectLeaseTable,
     LeaseHolder,
@@ -196,6 +192,10 @@ from .fold_merge import (
     index_key_of,
     plan_fold_merge,
 )
+
+# Contract return types (ReclamationSlot / CasResult / CaptureResult) live in the
+# Protocol module (deduplicated there); re-exported here to keep
+# `ccs.coordinator.sqlite_registry.CasResult` a stable public import path.
 from .registry_protocol import (
     CLAIM_CAPTURE_TRIGGERS,
     EPOCH_BUMP_TRIGGERS,
@@ -685,9 +685,10 @@ CREATE TABLE transfer_records (
 # by its digest alone. ``owner`` is the beginning caller principal as UUID hex,
 # the way ``agent_states`` stores ids. The payload itself is never stored, only
 # ``payload_digest``. ``settled_by`` is the settling identity as UUID hex (the
-# owner, or a named reconciler) and ``evidence_digest`` the SHA-256 hex the
-# settler computed over its own proof; no raw evidence is ever stored. Both,
-# and ``settled_at``, stay NULL while the state is ``unknown``. No CHECK
+# owner, a named reconciler, or whoever held a leased key) and
+# ``evidence_digest`` the SHA-256 hex the settler computed over its own proof;
+# no raw evidence is ever stored. Both, and ``settled_at``, stay NULL while the
+# state is ``unknown``. No CHECK
 # constraints (house style): the state vocabulary (EFFECT_STATES, never
 # ``not_attempted``) and every bound are validated in Python before a row is
 # written. Timestamps are wall-clock unix seconds. The four ``lease_`` columns say
@@ -1331,6 +1332,10 @@ class _WriterLock:
 #: Every writer lock this process holds, so a forked child can drop its copies.
 _HELD_WRITER_LOCKS: "set[_WriterLock]" = set()
 
+#: Held while a lock file is opened and put in the set, and by a fork, so a child
+#: never has a copy that is not in its set.
+_opening_a_lock_file = threading.RLock()
+
 
 def _drop_writer_locks_in_child() -> None:
     """Close a forked child's copies of its parent's writer locks.
@@ -1339,6 +1344,8 @@ def _drop_writer_locks_in_child() -> None:
     its copy would keep the store locked after the parent exits, and an unlock
     from it would free the live parent's lock. So close, never unlock.
     """
+    global _opening_a_lock_file
+    _opening_a_lock_file = threading.RLock()
     for lock in tuple(_HELD_WRITER_LOCKS):
         fd, lock.fd = lock.fd, None
         if fd is not None:
@@ -1348,7 +1355,11 @@ def _drop_writer_locks_in_child() -> None:
 
 
 if hasattr(os, "register_at_fork"):
-    os.register_at_fork(after_in_child=_drop_writer_locks_in_child)
+    os.register_at_fork(
+        before=lambda: _opening_a_lock_file.acquire(),
+        after_in_parent=lambda: _opening_a_lock_file.release(),
+        after_in_child=_drop_writer_locks_in_child,
+    )
 
 
 def _warn_unlocked(path: str | Path, exc: OSError) -> None:
@@ -1417,7 +1428,8 @@ def _take_writer_lock(db_path: Path) -> _WriterLock | None:
         return None
     lock_path = writer_lock_path(db_path)
     # Tracked from the open, so a fork or an interrupt mid-take frees it.
-    lock = _WriterLock(_open_lock_file(lock_path))
+    with _opening_a_lock_file:
+        lock = _WriterLock(_open_lock_file(lock_path))
     try:
         _flock_exclusive(lock.fd)
     except BaseException as exc:
@@ -1656,7 +1668,10 @@ class SqliteArtifactRegistry:
             self._writer_lock = _take_writer_lock(self._db_path)
             if self._writer_lock is not None:
                 # A registry dropped without close() frees its lock when collected.
-                weakref.finalize(self, self._writer_lock.release)
+                # Not when the interpreter exits: its threads still run then, and
+                # another process would own the store beside them. The system
+                # frees the lock once this process, and so every thread, is gone.
+                weakref.finalize(self, self._writer_lock.release).atexit = False
             self._conn = self._precreate_and_connect()
         except BaseException:
             self._release_writer_lock()
@@ -4503,8 +4518,11 @@ class SqliteArtifactRegistry:
     def offers_effect_leases(self) -> bool:
         """Whether no other process can hold a lease on this store: a writer that
         holds the store's single-writer lock, or a store SQLite keeps in memory.
-        ``False`` for a read-only open, after ``close``, and for a file opened
-        without that lock, where ``flock`` does not exist."""
+        ``False`` for a read-only open, after ``close``, in a forked child of the
+        process that opened it, and for a file opened without that lock, where
+        ``flock`` does not exist."""
+        if not self._effect_leases.made_here:
+            return False
         with self._lock:
             return (
                 not self._read_only
@@ -4516,9 +4534,19 @@ class SqliteArtifactRegistry:
         self._guard_writable()
         if not self.offers_effect_leases:
             raise EffectLeaseUnsupported(
-                f"the store at {self._db_path} is closed, or open without its single-writer lock, so "
-                "another process could hold an effect lease on it; nothing was changed"
+                f"the store at {self._db_path} is closed, or this process does not hold its single-writer "
+                "lock, so another process could hold an effect lease on it; nothing was changed"
             )
+
+    @contextmanager
+    def _leasing(self) -> Iterator[None]:
+        """The store's lock, for a verb that begins, settles or takes over a
+        leased key. Asked before the lock, which another thread may have held when
+        this process was forked, and under it, since a close may have come first."""
+        self._guard_effect_leases()
+        with self._lock:
+            self._guard_effect_leases()
+            yield
 
     def _effect_rows_unreadable(self) -> bool:
         # The caller holds _lock. With a transaction left open on the
@@ -4529,8 +4557,10 @@ class SqliteArtifactRegistry:
         """See :meth:`EffectLeaseStore.serve_effect_leases
         <ccs.coordinator.registry_protocol.EffectLeaseStore.serve_effect_leases>`.
         One scan of the effect records, and none while a transaction is open."""
+        if not self.offers_effect_leases:
+            return
         with self._lock:
-            if self.offers_effect_leases and not self._effect_rows_unreadable():
+            if not self._effect_rows_unreadable():
                 rows = self._conn.execute(_EFFECT_HOLDERS_SQL, (EFFECT_STATE_UNKNOWN,)).fetchall()
                 self._effect_leases.serve({row[0]: _holder_from_columns(row[1:]) for row in rows})
 
@@ -4554,8 +4584,7 @@ class SqliteArtifactRegistry:
         The lease starts once the record is committed. A failure between the two
         leaves the key held, not free: it has a full lease from when it is next
         asked about."""
-        self._guard_effect_leases()
-        with self._lock:
+        with self._leasing():
             seconds = check_lease_seconds(lease_seconds, shortest=self._effect_leases.shortest_seconds)
             check_effect_identity(owner, "owner")
             attempt, holder = new_attempt(owner, takeovers=0, lease_seconds=seconds)
@@ -4580,52 +4609,45 @@ class SqliteArtifactRegistry:
         """See :meth:`EffectLeaseStore.effect_settle_attempt
         <ccs.coordinator.registry_protocol.EffectLeaseStore.effect_settle_attempt>`.
         Decided and written in one durable transaction, fenced on the holder.
-        When the write raises, the key's lease is forgotten in memory, because
-        the commit may have landed: a later renewal reads the row, and so is not
-        confirmed for a settled key."""
-        self._guard_effect_leases()
-        with self._lock:
+        The key's lease is forgotten before the write, so however the write ends a
+        later renewal reads the row, and is not confirmed for a settled key."""
+        with self._leasing():
             check_effect_key(key)
             digest = None if attempt_id is None else attempt_digest(check_attempt_id(attempt_id))
             check_effect_settle_inputs(settler, reconciler, settled_as, evidence_digest, settled_at)
             self._start_effect_leases()
-            writing = False
-            try:
-                with self._durable_txn():
-                    stored = self._read_effect_record(key)
-                    holder = self._read_effect_holder(key)
-                    if holder is None and digest is None:
-                        answer = decide_effect_settle(
+            with self._durable_txn():
+                stored = self._read_effect_record(key)
+                holder = self._read_effect_holder(key)
+                if holder is None and digest is None:
+                    answer = decide_effect_settle(
+                        stored,
+                        settler=settler,
+                        reconciler=reconciler,
+                        settled_as=settled_as,
+                        evidence_digest=evidence_digest,
+                        settled_at=settled_at,
+                    )
+                else:
+                    answer = refuse_attempt_settle(
+                        stored,
+                        holder,
+                        settler=settler,
+                        reconciler=reconciler,
+                        attempt_sha256=digest,
+                        lease_left=lambda held: self._effect_leases.remaining(key, held),
+                    ) or EffectSettled(
+                        settled_effect_record(
                             stored,
                             settler=settler,
-                            reconciler=reconciler,
                             settled_as=settled_as,
                             evidence_digest=evidence_digest,
                             settled_at=settled_at,
                         )
-                    else:
-                        answer = refuse_attempt_settle(
-                            stored,
-                            holder,
-                            settler=settler,
-                            reconciler=reconciler,
-                            attempt_sha256=digest,
-                            lease_left=lambda held: self._effect_leases.remaining(key, held),
-                        ) or EffectSettled(
-                            settled_effect_record(
-                                stored,
-                                settler=settler,
-                                settled_as=settled_as,
-                                evidence_digest=evidence_digest,
-                                settled_at=settled_at,
-                            )
-                        )
-                    if isinstance(answer, EffectSettled):
-                        writing = True
-                        self._write_effect_settle(answer.record, holder=holder)
-            finally:
-                if writing:
-                    self._forget_effect_lease(key)
+                    )
+                if isinstance(answer, EffectSettled):
+                    self._effect_leases.drop(key)
+                    self._write_effect_settle(answer.record, holder=holder)
         return answer
 
     def effect_takeover(
@@ -4637,8 +4659,7 @@ class SqliteArtifactRegistry:
         refusal leaves the lease as it was. When the write raises, the commit may
         have landed, so the key's lease is forgotten in memory: whoever its row
         then names has a full lease."""
-        self._guard_effect_leases()
-        with self._lock:
+        with self._leasing():
             check_effect_key(key)
             check_effect_identity(taker, "taker")
             if reconciler is not None:
@@ -4646,7 +4667,6 @@ class SqliteArtifactRegistry:
             if self._effect_rows_unreadable():
                 return EffectLeaseNotConfirmed()
             self._start_effect_leases()
-            taking = False
             try:
                 with self._durable_txn():
                     stored = self._read_effect_record(key)
@@ -4660,16 +4680,13 @@ class SqliteArtifactRegistry:
                     )
                     if refused is not None:
                         return refused
-                    taking = True
                     attempt, holder = new_attempt(
                         taker, takeovers=former.takeovers + 1, lease_seconds=former.lease_seconds
                     )
                     self._write_effect_takeover(key, holder, former)
                 self._effect_leases.hold(key, holder)
-                taking = False
             finally:
-                if taking:
-                    self._forget_effect_lease(key)
+                self._effect_leases.end_takeover(key)
         return EffectTakenOver(stored, attempt)
 
     def _write_effect_takeover(self, key: str, holder: LeaseHolder, former: LeaseHolder) -> None:
@@ -4688,29 +4705,24 @@ class SqliteArtifactRegistry:
         if written != 1:
             raise RuntimeError("the effect key was not the former holder's at its takeover")
 
-    def _forget_effect_lease(self, key: str) -> None:
-        # Not while the transaction is still open: its rows cannot be read, so
-        # nothing may be answered from them, and no lease is confirmed there.
-        if not self._effect_rows_unreadable():
-            self._effect_leases.drop(key)
-
     def effect_renew(
         self, key: str, *, attempt_id: str
     ) -> EffectLeaseRenewed | EffectRenewRefused | EffectLeaseNotConfirmed:
         """See :meth:`EffectLeaseStore.effect_renew
         <ccs.coordinator.registry_protocol.EffectLeaseStore.effect_renew>`.
         Takes the store's lock, and reads the row, only for a key whose lease is
-        not held in memory: one that was settled, or one whose settle or takeover
-        raised."""
+        not held in memory, such as one that was settled, one whose settle or
+        takeover did not finish, or any key before the leases are served."""
         check_effect_key(key)
         digest = attempt_digest(check_attempt_id(attempt_id))
         answer = renewed_from_memory(self._effect_leases, key, digest)
         if answer is not None:
             return answer
-        self._guard_effect_leases()
         with self._lock:
+            # First, so a store closed since the table answered is not confirmed.
             if self._effect_rows_unreadable():
                 return EffectLeaseNotConfirmed()
+            self._guard_effect_leases()
             self._start_effect_leases()
             holder = self._read_effect_holder(key)
             refused = refuse_effect_renew(self._read_effect_record(key), holder, digest)

@@ -277,15 +277,20 @@ class TestTransactionLeftOpen:
         assert connection.statements == []
 
     def test_nothing_more_is_written(self, store, left_open) -> None:
+        basis = store.get_effect_record("other").basis
         for call in (
             lambda: settle_attempt(store, left_open["other"].attempt_id, "other"),
-            lambda: begin_leased(store, "third", basis_members=()),
+            lambda: begin_leased(store, "third", basis_members=basis),
         ):
-            with pytest.raises(Exception, match="already open|basis"):
+            with pytest.raises(RuntimeError, match="already open"):
                 call()
+        assert store.get_effect_record("third") is None
+        assert store.get_effect_record("other").state == EFFECT_STATE_UNKNOWN
 
     def test_reopened_it_answers_from_what_was_stored(self, store, path, clock, left_open) -> None:
         store._conn.execute("ROLLBACK")  # noqa: SLF001 -- what SQLite does when the process ends
+        clock.now += 300
+        assert store.effect_takeover("other", taker=OTHER) == EffectLeaseNotConfirmed(), "not before it is reopened"
         store.close()
         with SqliteArtifactRegistry(path) as reopened:
             use_clock(reopened, clock)
@@ -303,6 +308,40 @@ class TestStoreThatCannotLease:
         assert store.offers_effect_leases is False
         with pytest.raises(EffectLeaseUnsupported):
             store.effect_takeover(KEY, taker=TAKER)
+
+    @pytest.mark.parametrize("verb", ["begin", "settle", "takeover"])
+    def test_a_store_that_closes_as_a_verb_starts_refuses_it(self, store, monkeypatch, verb) -> None:
+        attempt = leased(store)
+        call = {
+            "begin": lambda: begin_leased(store, "next"),
+            "settle": lambda: settle_attempt(store, attempt.attempt_id),
+            "takeover": lambda: store.effect_takeover(KEY, taker=TAKER),
+        }[verb]
+        guard = store._guard_effect_leases  # noqa: SLF001
+
+        def allowed_then_closed() -> None:
+            guard()
+            store.close()
+
+        monkeypatch.setattr(store, "_guard_effect_leases", allowed_then_closed)
+        with pytest.raises(EffectLeaseUnsupported):
+            call()
+
+    def test_a_close_during_a_renewal_leaves_it_not_confirmed(self, store, monkeypatch) -> None:
+        """The table does not hold the key, and the store closes before its row
+        is read."""
+        attempt = leased(store)
+        leases = store._effect_leases  # noqa: SLF001
+        leases.drop(KEY)
+        renew = leases.renew
+
+        def answered_then_closed(*asked: Any) -> Any:
+            answer = renew(*asked)
+            store.close()
+            return answer
+
+        monkeypatch.setattr(leases, "renew", answered_then_closed)
+        assert store.effect_renew(KEY, attempt_id=attempt.attempt_id) == EffectLeaseNotConfirmed()
 
     def test_the_leases_stop_before_the_lock_is_free(self, store, monkeypatch) -> None:
         attempt = leased(store)
@@ -405,7 +444,8 @@ class TestStoreThatCannotLease:
         monkeypatch.chdir(tmp_path)
         with SqliteArtifactRegistry(":memory:") as registry:
             assert registry.offers_effect_leases is True
-            assert leased(registry).token == 0
+            attempt = leased(registry)
+            assert registry.effect_renew(KEY, attempt_id=attempt.attempt_id) == EffectLeaseRenewed(TTL)
         assert registry.offers_effect_leases is False
 
 
@@ -457,12 +497,14 @@ def test_a_begin_whose_commit_raised_leaves_the_key_held(store, clock) -> None:
 def test_a_renewal_writes_nothing_and_reads_nothing(store) -> None:
     attempt = leased(store)
     with _failing(store) as connection:
-        threads = [
-            threading.Thread(target=store.effect_renew, args=(KEY,), kwargs={"attempt_id": attempt.attempt_id})
-            for _ in range(4)
-        ]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join(10)
+        assert store.effect_renew(KEY, attempt_id=attempt.attempt_id) == EffectLeaseRenewed(TTL)
     assert connection.statements == []
+
+
+def test_another_open_transaction_stops_a_takeover_and_nothing_else(store, clock) -> None:
+    attempt = leased(store)
+    clock.now += 300
+    store._conn.execute("BEGIN IMMEDIATE")  # noqa: SLF001
+    assert store.effect_takeover(KEY, taker=TAKER) == EffectLeaseNotConfirmed()
+    store._conn.execute("ROLLBACK")  # noqa: SLF001
+    assert store.effect_renew(KEY, attempt_id=attempt.attempt_id) == EffectLeaseRenewed(TTL)

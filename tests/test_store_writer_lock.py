@@ -20,6 +20,8 @@ import stat
 import subprocess
 import sys
 import threading
+import time
+from contextlib import suppress
 from pathlib import Path
 
 import pytest
@@ -32,6 +34,7 @@ from ccs.coordinator.sqlite_registry import (
     SqliteArtifactRegistry,
     StoreHeldError,
     trial_writer_open,
+    writer_lock_path,
 )
 from ccs.core.exceptions import STORE_HELD_REASON
 
@@ -62,6 +65,14 @@ from ccs.coordinator.sqlite_registry import SqliteArtifactRegistry
 registry = SqliteArtifactRegistry(sys.argv[1])
 print("up", flush=True)
 time.sleep(240)
+"""
+
+_EXIT_UNCLOSED = """
+import atexit, subprocess, sys
+# Registered first, so it runs after every exit hook the store registers.
+atexit.register(lambda: subprocess.run([sys.executable, "-c", sys.argv[2], sys.argv[1]]))
+from ccs.coordinator.sqlite_registry import SqliteArtifactRegistry
+registry = SqliteArtifactRegistry(sys.argv[1])
 """
 
 _TAKE_WRITE_LOCK = """
@@ -223,6 +234,53 @@ def test_a_forked_child_closing_its_copy_keeps_the_parents_lock(tmp_path: Path) 
         registry.close()
 
 
+def _has_open(path: Path) -> bool:
+    wanted = os.stat(path)
+    for fd in range(1024):
+        with suppress(OSError):
+            if os.path.samestat(os.fstat(fd), wanted):
+                return True
+    return False
+
+
+def _opens_in_a_thread(db: Path) -> bool:
+    opener = threading.Thread(target=lambda: SqliteArtifactRegistry(db).close(), daemon=True)
+    opener.start()
+    opener.join(10)
+    return not opener.is_alive()
+
+
+@pytest.mark.filterwarnings("ignore::DeprecationWarning")  # fork() beside xdist's threads
+def test_a_child_forked_during_an_open_has_no_copy_of_the_lock(tmp_path: Path, monkeypatch) -> None:
+    """Another thread has opened the lock file and not yet recorded it. Parent
+    and child can both open stores afterwards."""
+    db, opened = tmp_path / "state.db", threading.Event()
+    open_lock_file = sqlite_registry._open_lock_file
+
+    def opened_slowly(path: Path) -> int:
+        fd = open_lock_file(path)
+        opened.set()
+        time.sleep(0.5)
+        return fd
+
+    monkeypatch.setattr(sqlite_registry, "_open_lock_file", opened_slowly)
+    opener = threading.Thread(target=lambda: SqliteArtifactRegistry(db).close())
+    opener.start()
+    assert opened.wait(20)
+    pid = os.fork()
+    if pid == 0:
+        status = 1
+        try:
+            signal.alarm(20)
+            has_a_copy = _has_open(writer_lock_path(db))
+            status = 0 if not has_a_copy and _opens_in_a_thread(tmp_path / "child.db") else 1
+        finally:
+            os._exit(status)
+    assert os.waitpid(pid, 0)[1] == 0
+    opener.join(20)
+    assert _opens_in_a_thread(db)
+
+
 def test_a_dead_parents_lock_does_not_survive_in_its_forked_child(tmp_path: Path) -> None:
     db = tmp_path / "state.db"
     parent = _start_child(_HOLD_THEN_FORK, str(db))
@@ -238,6 +296,13 @@ def test_a_dead_parents_lock_does_not_survive_in_its_forked_child(tmp_path: Path
         parent.wait(60)
         if child is not None:
             os.kill(child, signal.SIGKILL)
+
+
+def test_an_exiting_process_keeps_the_lock_until_it_is_gone(tmp_path: Path) -> None:
+    """Its threads still run while its exit hooks do."""
+    db = tmp_path / "state.db"
+    assert _run_child(_EXIT_UNCLOSED, str(db), _TRY_OPEN) == "refused"
+    assert _run_child(_TRY_OPEN, str(db)) == "granted"
 
 
 def test_the_lock_is_not_inherited_across_exec(tmp_path: Path) -> None:

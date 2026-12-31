@@ -2,8 +2,9 @@
 (* An owner lease, a takeover and a fence token for effect records.
 
    A DESIGN MODEL. The package keeps effect records (effect_begin and
-   effect_settle in src/ccs/coordinator/service.py), but it has no lease, no
-   takeover and no token. Nothing here is a claim about a released version.
+   effect_settle in src/ccs/coordinator/service.py), but no coordinator route,
+   client, tool or command of it offers a lease, a takeover or a token. Nothing
+   here is a claim about a released version.
 
    THE PROBLEM. A worker records an effect as `unknown` under a key, sends one
    write to a destination, and settles the record. If it dies in between, the
