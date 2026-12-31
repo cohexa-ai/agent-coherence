@@ -98,10 +98,17 @@ from ccs.adapters.claude_code.auth import (
     assert_serve_transport_acknowledged,
     build_host_allowlist,
     ensure_secret,
+    is_loopback_host,
     verify_bearer,
     verify_host,
 )
-from ccs.adapters.claude_code.backend_pin import BackendPin, check_start, settle_store, write_pin
+from ccs.adapters.claude_code.backend_pin import (
+    BackendPin,
+    check_start,
+    refuse_uncompared_epoch,
+    settle_store,
+    write_pin,
+)
 from ccs.adapters.claude_code.bash_path_detector import detect_tracked_paths
 from ccs.adapters.claude_code.bash_write_detector import detect_tracked_writes
 from ccs.adapters.claude_code.disk_content import hash_regular_file
@@ -118,6 +125,22 @@ from ccs.adapters.claude_code.door import (
     stored_file_policy,
 )
 from ccs.adapters.claude_code.effect_reconciler import read_effect_reconciler
+from ccs.adapters.claude_code.epoch_wire import (
+    EPOCH_TOKEN_FIELD,
+    WANT_EPOCH_FIELD,
+    ReadRow,
+    current_epoch,
+    epoch_answer,
+    read_epoch_claim,
+    read_row,
+    wants_epoch,
+)
+from ccs.adapters.claude_code.new_files_wire import (
+    NEW_FILES_KEY,
+    file_state,
+    read_new_mark,
+    read_new_paths,
+)
 from ccs.adapters.claude_code.policy import (
     MAX_POLICY_YAML_BYTES,
     POLICY_LOAD_ERRORS,
@@ -146,6 +169,7 @@ from ccs.coordinator.backend_selection import (
     RegistryArguments,
     open_selected_registry,
     read_backend_selection,
+    selected_backend_kind,
     store_faults,
     store_schema_version,
 )
@@ -201,10 +225,13 @@ from ccs.core.exceptions import (
     BIND_CAUSE_FOLD_PROFILE,
     CALLER_PRINCIPAL_ABSENT_REASON,
     CALLER_PRINCIPAL_FOREIGN_REASON,
+    CAS_UNISSUABLE_REASON,
     CHECKPOINT_UNKNOWN_REASON,
     COMMIT_LANDING_REASON,
     COMMIT_UNCONFIRMED_REASON,
     EFFECT_RECORD_UNSUPPORTED_REASON,
+    EPOCH_REQUIRED_REASON,
+    EPOCH_STALE_REASON,
     GIVER_FENCED_REASON,
     HANDLER_FAILURE_REASON_PREFIX,
     HANDOFF_ACCEPT_UNCONFIRMED_REASON,
@@ -233,6 +260,7 @@ from ccs.core.exceptions import (
     CallerPrincipalRefused,
     CasIndeterminate,
     CasRetryable,
+    CasUnissuable,
     CheckpointRegistrationRefused,
     CheckpointUnknown,
     CoherenceError,
@@ -241,6 +269,7 @@ from ccs.core.exceptions import (
     CommitUnconfirmed,
     EffectInputInvalid,
     EffectRecordUnsupported,
+    EpochRefused,
     ForgetRefused,
     GiverFenced,
     OccCallerTransientError,
@@ -250,6 +279,7 @@ from ccs.core.exceptions import (
     SessionInvalidated,
     StaleReadGeneration,
     WatchdogAbandoned,
+    _epoch_fields,
     _generation_pair_fields,
 )
 from ccs.core.fence import (
@@ -267,6 +297,7 @@ from ccs.core.types import (
     ConflictDetail,
     DataPlaneDeferredRead,
     EffectBeginRefused,
+    EpochClaim,
     FenceComparands,
     InvalidationSignal,
     MultiCommitConflict,
@@ -1358,10 +1389,12 @@ class CoordinatorHTTPServer:
         # without the CCS_REMOTE_COORDINATOR opt-in) raises.
         self.host_allowlist = build_host_allowlist(bind_host)
         # The bearer secret crosses a non-loopback bind's link, so such a bind is
-        # admitted only by the transport guard. Both this and the load of the
-        # certificate and key run before the store opens and the socket binds: a
-        # refused start leaves nothing behind.
+        # admitted only by the transport guard, and only on a store that compares
+        # the coordinator epoch. Both checks and the load of the certificate and
+        # key run before the store opens and the socket binds: a refused start
+        # leaves nothing behind.
         assert_serve_transport_acknowledged(bind_host, has_tls=tls is not None)
+        refuse_uncompared_epoch(selected_backend_kind(), bind_host)
         self._tls_context = None if tls is None else load_server_context(tls)
         # Monotonic reference points (NOT wall-clock): idle/uptime deltas must
         # survive NTP steps and suspend/resume (finding L5). time.time() stays
@@ -2017,6 +2050,13 @@ class CoordinatorHTTPServer:
     @property
     def shutting_down(self) -> bool:
         return self._shutting_down
+
+    @property
+    def requires_epoch_token(self) -> bool:
+        """Whether a commit must name the coordinator epoch it rests on. A rule
+        of this coordinator, from the address it serves on, never of a request.
+        It goes with each commit to a registry that compares the number."""
+        return not is_loopback_host(self.bind_host)
 
     def register_session(
         self, session_id: str, subagent_id: str | None = None
@@ -3022,6 +3062,10 @@ def _handle_pre_read(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) 
     # every reply is byte-unchanged; replies that report no version never
     # carry it.
     want_registration = bool(body.get("want_registration"))
+    # The coordinator epoch opt-in: an admitted reply that reports a version of
+    # a recorded row then carries the number that row was read under, from the
+    # same read. No other reply carries it.
+    want_epoch = wants_epoch(body)
     # Effect-gate verification read: the fence re-reads only to COMPARE
     # comparands and discards the body. Such a read must not mutate coordinator
     # state -- above all it must not re-grant SHARED to a preempted holder,
@@ -3067,13 +3111,18 @@ def _handle_pre_read(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) 
     # wrapper, which attaches the notice once the notice drain has run.
     out_of_band_change: dict[str, int] = {}
 
-    def work(seen: tuple[Artifact, int] | None = None) -> dict:
+    def work(seen: ReadRow | None = None) -> dict:
         """``seen`` is the row to classify the read against, for a read that is
         classified again; without it, the row as it is now."""
         coordinator.service.record_heartbeat(agent_id=agent_id, now_tick=now)
         artifact_id = find_requested(coordinator, name)
 
         if artifact_id is None:
+            if want_epoch:
+                # The number answered is read with the row, below, once the row and
+                # the grant are there. A store that cannot give one fails the read
+                # here instead, before it leaves either.
+                current_epoch(coordinator.registry)
             # First observation per KTD-9 — seed v1 with the on-disk hash if
             # the caller supplied one, else use a sentinel.
             seed_hash = content_hash or ""
@@ -3102,9 +3151,7 @@ def _handle_pre_read(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) 
             # one that lands after it invalidates the grant. Only a snapshot
             # still recording the seed is this caller's first observation; any
             # other is classified below as a read of a tracked artifact.
-            seeded_pair = coordinator.registry.get_artifact_and_generation(
-                artifact_id
-            )
+            seeded_pair = read_row(coordinator.registry, artifact_id, with_epoch=want_epoch)
             if seeded_pair is None or seeded_pair[0].content_hash == seed_hash:
                 seeded_version = seeded_pair[0].version if seeded_pair else 1
                 first: dict[str, Any] = {"status": "fresh", "version": seeded_version}
@@ -3120,6 +3167,8 @@ def _handle_pre_read(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) 
                     first["registration"] = _reported_registration(
                         seeded_pair[0] if seeded_pair is not None else None, content_hash
                     )
+                if seeded_pair is not None:
+                    first.update(epoch_answer(seeded_pair.epoch))
                 return first
 
         # KTD-J (Unit 8): if a prior pre-read on this exact (agent,
@@ -3138,8 +3187,8 @@ def _handle_pre_read(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) 
         # peer commit slip between the two and hand back a version newer than
         # the bytes and grant the response answers for.
         artifact_pair = (
-            seen if seen is not None and seen[0].id == artifact_id
-            else coordinator.registry.get_artifact_and_generation(artifact_id)
+            seen if seen is not None and seen.artifact.id == artifact_id
+            else read_row(coordinator.registry, artifact_id, with_epoch=want_epoch)
         )
         if artifact_pair is None:
             # #224: the row vanished between the lookup and this read, so there
@@ -3148,7 +3197,7 @@ def _handle_pre_read(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) 
             # a missing record. The fence holds on the same absence with
             # ``input_vanished``.
             return {"status": "fresh"}
-        artifact, owner_generation = artifact_pair
+        artifact, owner_generation, epoch = artifact_pair
         agent_state = coordinator.registry.get_agent_state(artifact_id, agent_id)
 
         # ONE clock read for the whole decision, handed IN rather than taken
@@ -3269,7 +3318,7 @@ def _handle_pre_read(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) 
                 _record_held_read(
                     coordinator, artifact_id, agent_id, trigger="held_read", tick=now,
                 )
-                artifact, recorded_since = _with_first_content(coordinator, artifact, agent_id, content_hash)
+                artifact, recorded_since = _with_first_content(coordinator, artifact_pair, agent_id, content_hash)
                 if recorded_since is not None:
                     return work(recorded_since)
             # #514: an admitted Read uses up a recovery a shell read left
@@ -3280,6 +3329,7 @@ def _handle_pre_read(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) 
                 fresh["owner_generation"] = decision.owner_generation
             if want_registration:
                 fresh["registration"] = _reported_registration(artifact, content_hash)
+            fresh.update(epoch_answer(epoch))
             return fresh
 
         # Stale: either first time this session sees the artifact OR they
@@ -3382,10 +3432,10 @@ def _handle_pre_read(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) 
                     coordinator, artifact_id, agent_id,
                     classified_version=decision.version, tick=now, content_hash=content_hash,
                 )
-                # No registration here: a request asking for one is not a hook
-                # read, so it never reaches this admit.
+                # No registration and no epoch here: a request asking for either is
+                # not a hook read, so it never reaches this admit.
                 return {"status": "fresh", "version": decision.version}
-            return _emit_pre_read_strict_deny(
+            denied = _emit_pre_read_strict_deny(
                 coordinator,
                 agent_id=agent_id,
                 session_id=session_id,
@@ -3397,6 +3447,13 @@ def _handle_pre_read(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) 
                 disk_differs=(agent_state is None) or not recorded_bytes,
                 arm_recovery=hook_read and agent_state == MESIState.INVALID,
             )
+            # The caller has the bytes all the same. Where they are known to be
+            # the content of the version answered, a commit at that version may
+            # rest on them, so it needs the number the row was read under. Bytes
+            # that differ, or that nothing recorded can be held against, may be
+            # from before that version and that number.
+            is_that_content = recorded_bytes and coordinator_holds_content_claim(artifact.content_hash)
+            return {**denied, **epoch_answer(epoch if is_that_content else None)}
 
         # Re-grant SHARED so this read doesn't re-fire stale on every call.
         # A verify_only fence read SKIPS the re-grant: healing the caller's
@@ -3414,7 +3471,7 @@ def _handle_pre_read(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) 
                 coordinator, artifact_id, agent_id,
                 classified_version=decision.version, tick=now, content_hash=content_hash,
             )
-            artifact, recorded_since = _with_first_content(coordinator, artifact, agent_id, content_hash)
+            artifact, recorded_since = _with_first_content(coordinator, artifact_pair, agent_id, content_hash)
             if recorded_since is not None:
                 return work(recorded_since)
             # #514: an admitted Read uses up a recovery left armed -- by an
@@ -3435,6 +3492,7 @@ def _handle_pre_read(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) 
             # Top-level beside the generation, from the snapshot that produced
             # summary.current_version.
             resp["registration"] = _reported_registration(artifact, content_hash)
+        resp.update(epoch_answer(epoch))
         if not verify_only:
             # KTD-J (Unit 8): bump the stale-warning emission counter +
             # mark the pair so a follow-up pre-read counts as a re-read. A
@@ -3984,7 +4042,7 @@ _BASIS_CHECK_ROUTE: tuple[str, str] = ("POST", "/basis/check")
 _BASIS_COMMIT_ROUTE: tuple[str, str] = ("POST", "/basis/commit")
 
 _BASIS_CHECK_FIELDS: frozenset[str] = frozenset({"session_id", "agent_id", "basis"})
-_BASIS_COMMIT_FIELDS: frozenset[str] = _BASIS_CHECK_FIELDS | {"target", "content_hash"}
+_BASIS_COMMIT_FIELDS: frozenset[str] = _BASIS_CHECK_FIELDS | {"target", "content_hash", EPOCH_TOKEN_FIELD}
 _BASIS_MEMBER_FIELDS: frozenset[str] = frozenset(
     {"path", "version", "registration", "name_kind", "content_hash"})
 """The strict schema of the two routes and of a member (the target is
@@ -4045,14 +4103,15 @@ deadline: nothing was read or written, so the same request may succeed later."""
 @dataclass(frozen=True)
 class _BasisRequest:
     """A validated basis request, as the service takes it: the members, a
-    commit's target and content hash, and every request name the resolver
-    looks up, computed before the hold."""
+    commit's target, content hash and coordinator epoch, and every request name
+    the resolver looks up, computed before the hold."""
 
     subagent_id: str | None
     members: tuple[BasisMember, ...]
     names: Mapping[str, RequestName]
     target: BasisMember | None = None
     content_hash: str | None = None
+    epoch_claim: EpochClaim | None = None
 
 
 _ReadMember = tuple[BasisMember, RequestName]
@@ -4175,6 +4234,9 @@ def _read_basis_request(
         error = _commit_hash_error(content_hash)
         if error is not None:
             return error
+    epoch_claim = read_epoch_claim(body, required=coordinator.requires_epoch_token) if commit else None
+    if isinstance(epoch_claim, str):
+        return epoch_claim
     if has_malformed_subagent_id(body):
         return _MALFORMED_SUBAGENT_ERROR
     described = [*read, *([target] if target is not None else [])]
@@ -4184,6 +4246,7 @@ def _read_basis_request(
         names={member.path: name for member, name in described},
         target=None if target is None else target[0],
         content_hash=content_hash if commit else None,
+        epoch_claim=epoch_claim,
     )
 
 
@@ -4311,6 +4374,9 @@ def _target_precondition_hold(
         )
     elif isinstance(exc, OccCallerTransientError):
         refusal = TargetRefusal(target.path, OCC_CALLER_TRANSIENT_REASON, version)
+    elif isinstance(exc, _EPOCH_REFUSALS):
+        named, store = (exc.named_epoch, exc.store_epoch) if isinstance(exc, EpochRefused) else (None, None)
+        refusal = TargetRefusal(target.path, exc.reason, version, named_epoch=named, store_epoch=store)
     else:
         refusal = TargetRefusal(target.path, OCC_IS_SHARED_OR_INVALID_ONLY_REASON, version)
     return BasisCommitAnswer(answer=ANSWER_HOLD, target=refusal).to_wire()
@@ -4322,7 +4388,8 @@ def _handle_basis_commit(req: _RequestProtocol, coordinator: CoordinatorHTTPServ
 
     Request: ``/basis/check``'s, plus ``"target"`` (described like a member;
     its ``version`` is the expected target version) and ``"content_hash"``
-    (64 lowercase hex, the hash of the bytes written). A target that names a member
+    (64 lowercase hex, the hash of the bytes written), and optionally one
+    ``"epoch_token"`` for the whole commit. A target that names a member
     must be that member, its content hash included; any other target is
     compared on the hash it names. Answers, HTTP 200:
 
@@ -4377,11 +4444,11 @@ def _handle_basis_commit(req: _RequestProtocol, coordinator: CoordinatorHTTPServ
                 request.members, target, target.version,
                 agent_id=agent_id, caller=caller, content_hash=request.content_hash,
                 issued_at_tick=now, resolve=resolve, abort=effects.abort, deadline=deadline,
-                landing_claim=landing_claim,
+                landing_claim=landing_claim, epoch_claim=request.epoch_claim,
             )
         except RegistryLockTimeout:
             return _basis_lock_timed_out(coordinator, effects, _BASIS_COMMIT_NOTHING_RAN_RESPONSE)
-        except (GiverFenced, OccCallerTransientError) as exc:
+        except (GiverFenced, OccCallerTransientError, *_EPOCH_REFUSALS) as exc:
             return _target_precondition_hold(coordinator, request, exc)
         except CoherenceError as exc:
             if not _refuses_an_exclusive_holder(exc):
@@ -4794,6 +4861,7 @@ def _handle_pre_edit(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) 
     # #670: read once too. A request that does not send it passes no probe
     # to the write, which then skips the check, so its answers are today's.
     guards_landing = _guards_commit_landing(body)
+    want_epoch = wants_epoch(body)
     degraded_answer = _pre_edit_degraded_answer(opted_in)
     req._degraded_response = degraded_answer
     # An opted-in request with a present but malformed subagent id is
@@ -4839,10 +4907,17 @@ def _handle_pre_edit(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) 
     # had lifted -- set by an admitted acquire, counted by the wrapper once
     # the answer's last registry read is done.
     commit_landing_expired_admit = False
+    # The coordinator epoch the acquire began under, for a request that asked.
+    acquired_under: str | None = None
 
     def work() -> dict:
-        nonlocal observed_before_acquire, out_of_band_version, commit_landing_expired_admit
+        nonlocal observed_before_acquire, out_of_band_version, commit_landing_expired_admit, acquired_under
         coordinator.service.record_heartbeat(agent_id=agent_id, now_tick=now)
+        # Before the acquire: a number read after it could be newer than the
+        # grant. A store that cannot give one fails the request here, with no
+        # row and no grant left behind.
+        if want_epoch:
+            acquired_under = current_epoch(coordinator.registry)
         # Seed the artifact row if this is the first Edit on a fresh path.
         artifact_id = find_requested(coordinator, name)
         if artifact_id is None:
@@ -5117,6 +5192,9 @@ def _handle_pre_edit(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) 
         # first, on its own line: it is what sets
         # ``observed_before_acquire``, which the attach then reads.
         produced = work()
+        if produced.get("ok") is True:
+            # Here, for every shape of an admit, and never on a refusal.
+            produced = {**produced, **epoch_answer(acquired_under)}
         result = _attach_hook_handoff(
             coordinator, produced, path=path, caller=caller,
             acquired=True, observed=observed_before_acquire,
@@ -5165,10 +5243,33 @@ _OUTCOME_UNKNOWN_STORE_FAULTS: tuple[type[CoherenceError], ...] = (CommitUnconfi
 answering them in its generic ``CoherenceError`` arm. ``CommitUnconfirmed``
 (an indeterminate store call, or a promotion refused after the version moved)
 may follow a commit that landed. ``CasRetryable`` speaks only for the call that
-raised it, and an earlier call of the same commit may have landed. Neither
-settles the commit, and every client reads the envelope as outcome unknown,
-where the generic arm's ``{ok: false, reason}`` reads as a refusal that landed
-nothing."""
+raised it, and on a registry that commits in several calls an earlier one may
+have landed. So the type does not settle the commit, and every client reads the
+envelope as outcome unknown, where the generic arm's ``{ok: false, reason}``
+reads as a refusal that landed nothing."""
+
+_EPOCH_REFUSALS: tuple[type[CoherenceError], ...] = (EpochRefused, CasUnissuable)
+"""The refusals over the coordinator epoch a commit names. Nothing landed, and
+each names itself with a stable ``reason``, so a commit route answers it by that
+value, ahead of its generic arm's prose."""
+
+
+def _epoch_refused_body(exc: CoherenceError) -> dict:
+    """The answer to a commit refused over the number it names: the reason and,
+    unless the store never gave that number out, the two that were compared."""
+    numbers = _epoch_fields(exc) if isinstance(exc, EpochRefused) else {}
+    return {"ok": False, "reason": exc.reason, **numbers}
+
+
+def _conflict_fields(detail: ConflictDetail) -> dict:
+    """What an answered conflict says of itself: why, the version it found, and
+    the pair of generations or of coordinator epochs that decided it."""
+    return {
+        "reason": detail.reason,
+        "current_version": detail.current_version,
+        **_generation_pair_fields(detail),
+        **_epoch_fields(detail),
+    }
 
 
 def _handle_post_edit(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) -> None:
@@ -5193,6 +5294,10 @@ def _handle_post_edit(req: _RequestProtocol, coordinator: CoordinatorHTTPServer)
     err = validate_content_hash(content_hash, required=bool(success))
     if err:
         req._json(400, {"error": err})
+        return
+    epoch_claim = read_epoch_claim(body, required=coordinator.requires_epoch_token)
+    if isinstance(epoch_claim, str):
+        req._json(400, {"error": epoch_claim})
         return
     # Require-class: the write is attributed to the id _admit_caller returns —
     # PresentedCaller.attributed_agent_id, the session component checked
@@ -5252,6 +5357,7 @@ def _handle_post_edit(req: _RequestProtocol, coordinator: CoordinatorHTTPServer)
                 content_hash=content_hash,
                 abort=abort,
                 caller=caller,
+                epoch_claim=epoch_claim,
             )
         except GiverFenced as exc:
             # Ahead of the generic arm, which would read a preemption notice
@@ -5259,6 +5365,10 @@ def _handle_post_edit(req: _RequestProtocol, coordinator: CoordinatorHTTPServer)
             # in flight when the transfer landed: the handoff arm, never the
             # preemption or reclaim one, reaches it in the post-tool envelope.
             return _giver_commit_refused_body(exc, path=path)
+        except _EPOCH_REFUSALS as exc:
+            # Ahead of the generic arm too, which would consume the session's
+            # preemption notice into this answer. The grant is untouched.
+            return _epoch_refused_body(exc)
         except StaleReadGeneration as exc:
             # Read-generation fence: a sweep reclaimed this committer in the race
             # window between its grant and this commit. Surface the STABLE machine
@@ -5360,9 +5470,11 @@ def _handle_post_edit_cas(req: _RequestProtocol, coordinator: CoordinatorHTTPSer
 
     - WIN → ``{ok: true, version: N+1}``.
     - :class:`~ccs.core.types.ConflictDetail` → ``{ok: false,
-      reason: "version_mismatch"|"other_holder"|"stale_read_generation",
-      current_version: N}`` — a clean typed conflict, NOT a degrade. The client
-      re-reads + retries. ``stale_read_generation`` is the read-generation
+      reason: "version_mismatch"|"other_holder"|"stale_read_generation"
+      |"epoch_stale"|"epoch_required", current_version: N}`` — a clean typed
+      conflict, NOT a degrade. The client re-reads + retries. The last two are
+      about the ``epoch_token`` a commit may carry, and only the Postgres
+      registry answers with them. ``stale_read_generation`` is the read-generation
       fence: the caller's captured claim was superseded by a sweep reclamation.
       When the caller has a recorded claim the body also carries
       ``captured_generation`` and ``owner_generation``; otherwise neither key.
@@ -5412,6 +5524,10 @@ def _handle_post_edit_cas(req: _RequestProtocol, coordinator: CoordinatorHTTPSer
     if not isinstance(expected_version, int) or isinstance(expected_version, bool) or expected_version < 0:
         req._json(400, {"error": "expected_version must be a non-negative integer"})
         return
+    epoch_claim = read_epoch_claim(body, required=coordinator.requires_epoch_token)
+    if isinstance(epoch_claim, str):
+        req._json(400, {"error": epoch_claim})
+        return
     # Require-class: the write is attributed to the id _admit_caller returns —
     # PresentedCaller.attributed_agent_id, the session component checked
     # against its caller principal (plan U6 / R3).
@@ -5457,10 +5573,14 @@ def _handle_post_edit_cas(req: _RequestProtocol, coordinator: CoordinatorHTTPSer
                 abort=abort,
                 caller=caller,
                 landing_claim=landing_claim,
+                epoch_claim=epoch_claim,
             )
         except GiverFenced as exc:
             # Ahead of the generic arm, which would answer the refusal as prose.
             return _giver_fenced_body(exc)
+        except _EPOCH_REFUSALS as exc:
+            # Ahead of the generic arm for the same reason.
+            return _epoch_refused_body(exc)
         except OccCallerTransientError:
             # Retry-eligible (AC2): a peer invalidated the caller between its
             # read and this CAS. Surface a STABLE machine reason decoupled from
@@ -5485,12 +5605,7 @@ def _handle_post_edit_cas(req: _RequestProtocol, coordinator: CoordinatorHTTPSer
         if isinstance(result, ConflictDetail):
             # Retry-eligible typed conflict: NO mutation happened. Byte-stable
             # body the client maps to reacquire() + retry.
-            return {
-                "ok": False,
-                "reason": result.reason,
-                "current_version": result.current_version,
-                **_generation_pair_fields(result),
-            }
+            return {"ok": False, **_conflict_fields(result)}
 
         updated, _signals = result
         # WIN: commit_cas already did the peer-invalidation + S/I→SHARED
@@ -5974,13 +6089,14 @@ def _clear_acknowledged_marker(registry: RegistryBase, artifact_id: UUID, agent_
 
 
 _NOT_A_HOOK_READ_FIELDS = (
-    "want_owner_generation", "verify_only", "name_kind", "want_registration",
+    "want_owner_generation", "verify_only", "name_kind", "want_registration", WANT_EPOCH_FIELD,
 )
 """Fields only a pre-read caller other than a Claude Code hook client sends:
 CoherentVolume and the documented raw capture send the generation opt-in, the
-effect fence sends ``verify_only``, the substrate sends ``name_kind``, and a
-caller recording a basis sends the registration opt-in, which a raw client may
-send alone. The hook clients send ``{session_id, path, content_hash,
+effect fence sends ``verify_only``, the substrate sends ``name_kind``, a
+caller recording a basis sends the registration opt-in, and a remote client
+the coordinator epoch opt-in. A raw client may send either of the last two
+alone. The hook clients send ``{session_id, path, content_hash,
 agent_id}`` and nothing else."""
 
 
@@ -6106,10 +6222,10 @@ def _regrant_unless_overtaken(
 
 
 def _with_first_content(
-    coordinator: CoordinatorHTTPServer, artifact: Artifact, agent_id: UUID, content_hash: str | None
-) -> tuple[Artifact, tuple[Artifact, int] | None]:
-    """``artifact`` as this admitted read leaves it: with a hash when none was
-    recorded and this read recorded it. And the row, with its generation, when
+    coordinator: CoordinatorHTTPServer, row: ReadRow, agent_id: UUID, content_hash: str | None
+) -> tuple[Artifact, ReadRow | None]:
+    """The artifact of ``row`` as this admitted read leaves it: with a hash when none
+    was recorded and this read recorded it. And the row read again, when
     another read recorded content since, at the same version. This read was
     classified as if nothing were recorded, so the caller classifies it again
     against that row. Without that, a reader whose bytes are not the recorded
@@ -6132,14 +6248,15 @@ def _with_first_content(
 
     A store fault here fails the read. Answering as if nothing were recorded
     would hide other bytes that another read may have recorded just now."""
+    artifact = row.artifact
     if artifact.content_hash or not coordinator_holds_content_claim(content_hash):
         return artifact, None
     assert content_hash is not None  # the check above
     registry = coordinator.registry
     if registry.record_first_content(artifact.id, reader=agent_id, content_hash=content_hash):
         return replace(artifact, content_hash=content_hash), None
-    latest = registry.get_artifact_and_generation(artifact.id)
-    if latest is None or latest[0].version != artifact.version or not latest[0].content_hash:
+    latest = read_row(registry, artifact.id, with_epoch=row.epoch is not None)
+    if latest is None or latest.artifact.version != artifact.version or not latest.artifact.content_hash:
         return artifact, None
     return artifact, latest
 
@@ -6894,10 +7011,28 @@ def _cut_by_requested_name(
     return {name.requested: cut[aid] for name, aid in zip(names, ids)}
 
 
+def _new_files_answer(
+    coordinator: CoordinatorHTTPServer, names: list[RequestName], ids: list[UUID], asked: frozenset[str]
+) -> dict[str, dict[str, str]]:
+    """What the coordinator knows of the paths the opener expects to be new, or
+    nothing when it named none. Looked up before the session is opened, so that a
+    failure here leaves none open, and only advice: the commit decides
+    (:mod:`~ccs.adapters.claude_code.new_files_wire`)."""
+    if not asked:
+        return {}
+    return {NEW_FILES_KEY: {
+        name.requested: file_state(
+            coordinator.registry.get_artifact(artifact_id), is_tracked=is_tracked_request(coordinator, name))
+        for name, artifact_id in zip(names, ids)
+        if name.requested in asked
+    }}
+
+
 def _handle_session_begin(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) -> None:
     """POST /session/begin — open a consistent multi-artifact snapshot session.
 
-    Request: ``{session_id, read_set: [<repo-rel path>, ...]}``.
+    Request: ``{session_id, read_set: [<repo-rel path>, ...]}``, and optionally
+    ``must_be_new``, the paths of the read set the caller means to create.
 
     The CALLER/OWNER is derived from the caller-asserted ``session_id``
     (R9/R13) — the client does NOT supply a separate owner field. The server
@@ -6910,7 +7045,8 @@ def _handle_session_begin(req: _RequestProtocol, coordinator: CoordinatorHTTPSer
 
     Responses:
       - WIN → ``{ok: true, session_token, cut: {path: version}, coordinator_epoch,
-        retain_versions}``
+        retain_versions}``, with ``new_files: {path: "new" | "recorded" |
+        "untracked"}`` for the paths of ``must_be_new``
       - typed rejection (unknown id / caps) → ``{ok: false, reason, ...}``
       - watchdog timeout → ``{ok: true, degraded: true}`` with no token; a
         late body still waiting for the registry lock stops there before
@@ -6937,6 +7073,10 @@ def _handle_session_begin(req: _RequestProtocol, coordinator: CoordinatorHTTPSer
         if path_err:
             req._json(400, {"error": path_err})
             return
+    new_paths = read_new_paths(body, read_set)
+    if isinstance(new_paths, str):
+        req._json(400, {"error": new_paths})
+        return
     names = [file_request(coordinator, path) for path in read_set]
 
     # OWNER derived from the caller-asserted session_id, never an owner field (R9/R13).
@@ -6947,6 +7087,7 @@ def _handle_session_begin(req: _RequestProtocol, coordinator: CoordinatorHTTPSer
 
     def work() -> dict:
         read_set_ids = _resolve_read_set(coordinator, names)
+        new_files = _new_files_answer(coordinator, names, read_set_ids, new_paths)
         result = coordinator.service.begin_session(
             read_set=read_set_ids, owner=owner, created_at_tick=now, abort=abort,
         )
@@ -6966,6 +7107,7 @@ def _handle_session_begin(req: _RequestProtocol, coordinator: CoordinatorHTTPSer
             "cut": _cut_by_requested_name(names, read_set_ids, result.cut),
             "coordinator_epoch": result.coordinator_epoch,
             "retain_versions": result.retain_versions,
+            **new_files,
         }
 
     # A6 (#340): a begin answered degraded carries no token, so its late body
@@ -7095,10 +7237,12 @@ def _handle_session_read(req: _RequestProtocol, coordinator: CoordinatorHTTPServ
 def _handle_session_commit(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) -> None:
     """POST /session/commit — single-artifact OCC commit against the pinned base.
 
-    Request: ``{session_id, session_token, path, content}``.
+    Request: ``{session_id, session_token, path, content}``, and optionally
+    ``epoch_token``, which the Postgres registry compares and the SQLite and
+    in-memory ones do not.
 
-    R9 boundary lock: the request carries ONLY ``session_token`` + ``path`` +
-    ``content`` — NO client-supplied cut / pinned version / expected_version /
+    Boundary lock: beside that, the request carries ONLY ``session_token`` +
+    ``path`` + ``content`` — NO client-supplied cut / pinned version / expected_version /
     owner. The pinned ``expected_version`` is read SERVER-SIDE from the cut
     (``service.session_commit`` sources it from ``cut[artifact_id]``); a client
     cannot drive the CAS with a forged comparand. The caller is derived from the
@@ -7108,7 +7252,8 @@ def _handle_session_commit(req: _RequestProtocol, coordinator: CoordinatorHTTPSe
       - WIN → ``{ok: true, version: N+1, coordinator_epoch}``
       - retry-eligible ``ConflictDetail`` (HELD) → ``{ok: false, reason, current_version}``,
         plus ``captured_generation`` and ``owner_generation`` only when the committer
-        has a recorded claim
+        has a recorded claim, and ``epochs`` when ``reason`` is ``epoch_stale`` or
+        ``epoch_required``
       - typed validation rejection → ``{ok: false, reason, coordinator_epoch}``
       - corruption / foreign caller / dead session → ``{ok: false, reason}`` (raised
         ``CoherenceError`` / ``SessionInvalidated`` mapped to a fail-closed body)
@@ -7134,6 +7279,10 @@ def _handle_session_commit(req: _RequestProtocol, coordinator: CoordinatorHTTPSe
     if not isinstance(content, str):
         req._json(400, {"error": "content must be a string"})
         return
+    epoch_claim = read_epoch_claim(body, required=coordinator.requires_epoch_token)
+    if isinstance(epoch_claim, str):
+        req._json(400, {"error": epoch_claim})
+        return
     name = file_request(coordinator, path)
 
     if _admit_caller(req, coordinator, _presented_caller(req, session_id)) is None:
@@ -7142,6 +7291,8 @@ def _handle_session_commit(req: _RequestProtocol, coordinator: CoordinatorHTTPSe
     now = monotonic_seconds()
 
     def work() -> dict:
+        # Before the work: an answer never carries an epoch read after it.
+        epoch = coordinator.registry.coordinator_epoch
         artifact_id = find_requested(coordinator, name)
         if artifact_id is None:
             return {"ok": False, "reason": "artifact_not_in_cut"}
@@ -7152,12 +7303,14 @@ def _handle_session_commit(req: _RequestProtocol, coordinator: CoordinatorHTTPSe
         try:
             result = coordinator.service.session_commit(
                 session_token, artifact_id, content, caller=caller, issued_at_tick=now,
-                abort=abort,
+                abort=abort, epoch_claim=epoch_claim,
             )
         except GiverFenced as exc:
             # The session owner is the caller identity the fence keys on
             # (#185); ahead of the generic arm, which answers prose.
             return _giver_fenced_body(exc)
+        except _EPOCH_REFUSALS as exc:
+            return _epoch_refused_body(exc)
         except SessionInvalidated as exc:
             _session_audit.append_session_invalidate(
                 coordinator.coordinator_root,
@@ -7174,12 +7327,7 @@ def _handle_session_commit(req: _RequestProtocol, coordinator: CoordinatorHTTPSe
         if isinstance(result, ConflictDetail):
             # HELD: nothing mutated. Byte-stable typed conflict the client maps
             # to "open a new session + re-read + retry".
-            return {
-                "ok": False,
-                "reason": result.reason,
-                "current_version": result.current_version,
-                **_generation_pair_fields(result),
-            }
+            return {"ok": False, **_conflict_fields(result)}
         if isinstance(result, SessionCommitRejection):
             if result.reason == SESSION_INVALIDATED_REASON:
                 _session_audit.append_session_invalidate(
@@ -7203,7 +7351,7 @@ def _handle_session_commit(req: _RequestProtocol, coordinator: CoordinatorHTTPSe
         return {
             "ok": True,
             "version": updated.version,
-            "coordinator_epoch": coordinator.registry.coordinator_epoch,
+            "coordinator_epoch": epoch,
         }
 
     # Fail-closed degrade: a timed-out session.commit must NOT read as success
@@ -7221,12 +7369,16 @@ def _names_repeat(names: list[RequestName]) -> bool:
 def _handle_session_commit_all(req: _RequestProtocol, coordinator: CoordinatorHTTPServer) -> None:
     """POST /session/commit_all — atomic multi-artifact publish against the cut.
 
-    Request: ``{session_id, session_token, writes: [{path, content}, ...]}``.
+    Request: ``{session_id, session_token, writes: [{path, content}, ...]}``,
+    and optionally one ``epoch_token`` for the whole batch, as in
+    ``/session/commit``. A write may carry ``must_be_new: true``: the batch is
+    then refused, that member as ``version_mismatch``, once content has been
+    recorded for its file.
 
     The batch analog of ``/session/commit``: all-or-nothing over the write-set —
     either every member advances or none do, and a torn batch is never
-    observable. Same R9 boundary lock: the request carries ONLY ``session_token``
-    + a list of ``{path, content}`` — NO client-supplied cut / expected_version /
+    observable. Same boundary lock: beside that, the request carries ONLY
+    ``session_token`` + a list of ``{path, content}`` — NO client-supplied cut / expected_version /
     owner. Each member's ``expected_version`` is read SERVER-SIDE from the pinned
     cut (``service.session_commit_all`` sources it from ``cut[artifact_id]``), so
     a client cannot drive any member's CAS with a forged comparand. The caller is
@@ -7262,6 +7414,7 @@ def _handle_session_commit_all(req: _RequestProtocol, coordinator: CoordinatorHT
         return
     names: list[RequestName] = []
     contents: list[str] = []
+    new_marks: list[bool] = []
     for item in writes:
         if not isinstance(item, dict):
             req._json(400, {"error": "each write must be a {path, content} object"})
@@ -7275,13 +7428,22 @@ def _handle_session_commit_all(req: _RequestProtocol, coordinator: CoordinatorHT
         if not isinstance(content, str):
             req._json(400, {"error": "content must be a string"})
             return
+        new_mark = read_new_mark(item)
+        if isinstance(new_mark, str):
+            req._json(400, {"error": new_mark})
+            return
         names.append(file_request(coordinator, path))
         contents.append(content)
+        new_marks.append(new_mark)
     # A duplicate path would collapse in the id-keyed map — reject it up front so
     # a silently-dropped member can't turn an all-or-nothing batch into a partial.
     # Two spellings of one file reach one row, so they repeat by key.
     if _names_repeat(names):
         req._json(400, {"error": "writes contains duplicate paths"})
+        return
+    epoch_claim = read_epoch_claim(body, required=coordinator.requires_epoch_token)
+    if isinstance(epoch_claim, str):
+        req._json(400, {"error": epoch_claim})
         return
 
     if _admit_caller(req, coordinator, _presented_caller(req, session_id)) is None:
@@ -7290,19 +7452,24 @@ def _handle_session_commit_all(req: _RequestProtocol, coordinator: CoordinatorHT
     now = monotonic_seconds()
 
     def work() -> dict:
+        # Before the work: an answer never carries an epoch read after it.
+        epoch = coordinator.registry.coordinator_epoch
         # Resolve every path -> artifact id. An unknown path can be in no cut, so
         # the WHOLE batch is refused (all-or-nothing) — mirror session_commit's
         # not-in-cut signal rather than seeding a row a commit can't source.
         path_by_id: dict[UUID, str] = {}
         name_by_id: dict[UUID, RequestName] = {}
         writes_map: dict[UUID, tuple[str, int | None]] = {}
-        for name, content in zip(names, contents):
+        must_be_new: set[UUID] = set()
+        for name, content, new_mark in zip(names, contents, new_marks):
             artifact_id = find_requested(coordinator, name)
             if artifact_id is None:
                 return {"ok": False, "reason": "artifact_not_in_cut"}
             path_by_id[artifact_id] = name.requested
             name_by_id[artifact_id] = name
             writes_map[artifact_id] = (content, None)
+            if new_mark:
+                must_be_new.add(artifact_id)
         # Pinned bases read BEFORE the commit for the content-free WIN audit.
         cut = coordinator.registry.get_session_cut(session_token)
         # #670: the client writes every member's bytes after the win, so the
@@ -7313,12 +7480,16 @@ def _handle_session_commit_all(req: _RequestProtocol, coordinator: CoordinatorHT
         try:
             result = coordinator.service.session_commit_all(
                 session_token, writes_map, caller=caller, issued_at_tick=now,
-                abort=abort, landing_claims=landing_claims,
+                abort=abort, landing_claims=landing_claims, epoch_claim=epoch_claim,
+                must_be_new=must_be_new,
             )
         except GiverFenced as exc:
             # One handed-off member refuses the whole batch (#185); the
             # body names which, ahead of the generic arm's prose.
             return _giver_fenced_body(exc, path=path_by_id.get(exc.artifact_id))
+        except _EPOCH_REFUSALS as exc:
+            # About the one token the batch carries, so no member is named.
+            return _epoch_refused_body(exc)
         except SessionInvalidated as exc:
             _session_audit.append_session_invalidate(
                 coordinator.coordinator_root,
@@ -7338,12 +7509,7 @@ def _handle_session_commit_all(req: _RequestProtocol, coordinator: CoordinatorHT
                 "ok": False,
                 "reason": "conflict",
                 "per_artifact": {
-                    path_by_id[aid]: {
-                        "reason": detail.reason,
-                        "current_version": detail.current_version,
-                        **_generation_pair_fields(detail),
-                    }
-                    for aid, detail in result.per_artifact.items()
+                    path_by_id[aid]: _conflict_fields(detail) for aid, detail in result.per_artifact.items()
                 },
             }
         if isinstance(result, SessionCommitRejection):
@@ -7373,7 +7539,7 @@ def _handle_session_commit_all(req: _RequestProtocol, coordinator: CoordinatorHT
         return {
             "ok": True,
             "versions": versions_by_path,
-            "coordinator_epoch": coordinator.registry.coordinator_epoch,
+            "coordinator_epoch": epoch,
         }
 
     # Fail-closed degrade: a timed-out batch commit must NOT read as success —
@@ -8417,6 +8583,8 @@ def _handle_workspace_checkpoint(
     now = monotonic_seconds()
 
     def work() -> dict:
+        # Before the work: an answer never carries an epoch read after it.
+        epoch = coordinator.registry.coordinator_epoch
         try:
             record = coordinator.service.create_workspace_checkpoint(
                 name=name,
@@ -8442,7 +8610,7 @@ def _handle_workspace_checkpoint(
             "name": record.name,
             "window_min": record.window_min,
             "window_max": record.window_max,
-            "coordinator_epoch": coordinator.registry.coordinator_epoch,
+            "coordinator_epoch": epoch,
         }
         # #191: present only when the request named a receiver.
         if record.receiver is not None:
@@ -8492,6 +8660,8 @@ def _handle_workspace_checkpoints(
     """
 
     def work() -> dict:
+        # Before the work: an answer never carries an epoch read after it.
+        epoch = coordinator.registry.coordinator_epoch
         checkpoints = []
         for record in coordinator.registry.list_checkpoints():
             members = coordinator.registry.get_checkpoint_members(record.checkpoint_id)
@@ -8519,7 +8689,7 @@ def _handle_workspace_checkpoints(
         return {
             "ok": True,
             "checkpoints": checkpoints,
-            "coordinator_epoch": coordinator.registry.coordinator_epoch,
+            "coordinator_epoch": epoch,
         }
 
     _run_or_degrade(
@@ -8564,6 +8734,30 @@ def _restore_controller_refused_response(exc: CheckpointRegistrationRefused) -> 
     return {**_typed_reason_response(exc), "member_paths": list(exc.member_paths)}
 
 
+_ASK_THE_STATUS_ROUTE = (
+    "send /workspace/restore/status for this checkpoint and name the "
+    "coordinator_epoch it answers as epoch_token"
+)
+_RESTORE_EPOCH_DETAIL: dict[str, str] = {
+    EPOCH_REQUIRED_REASON: (
+        "No version moved. This coordinator takes no registration that names no "
+        f"coordinator epoch: {_ASK_THE_STATUS_ROUTE}."
+    ),
+    EPOCH_STALE_REASON: (
+        "No version moved. The coordinator epoch has advanced since this restore was "
+        "answered the number it names, and another agent may have written the files "
+        f"since. Look at them, then {_ASK_THE_STATUS_ROUTE}."
+    ),
+    CAS_UNISSUABLE_REASON: (
+        "No version moved. The store in use has no record of giving out the number this "
+        "registration names. Make sure that it goes to the coordinator that answered it, "
+        f"then {_ASK_THE_STATUS_ROUTE}."
+    ),
+}
+"""What a restore refused over the coordinator epoch is told. It read no file,
+so the advice of the other commit routes, to read again, does not help it."""
+
+
 def _validate_checkpoint_id(checkpoint_id: Any) -> str | None:
     """Boundary shape check for a wire checkpoint id (reason, or None if ok)."""
     if not isinstance(checkpoint_id, str) or not checkpoint_id.strip():
@@ -8595,6 +8789,10 @@ def _handle_workspace_restore_status(
     ``{ok: false, reason: "not_the_receiver", detail, member_paths: []}``;
     one another controller registered answers ``already_registered``. No
     claim is made here.
+
+    ``coordinator_epoch`` in the answer is the store's number of this moment,
+    read before the status is written: the one the registration that follows
+    names as its ``epoch_token``.
     """
     body = req._read_json()
     if body is None:
@@ -8620,6 +8818,10 @@ def _handle_workspace_restore_status(
     now = monotonic_seconds()
 
     def work() -> dict:
+        # Before the work: an answer never carries an epoch read after it. From
+        # the store: the number this process read last may be an old one, and
+        # the registration that names it would be refused.
+        epoch = current_epoch(coordinator.registry)
         try:
             coordinator.service.set_workspace_checkpoint_restore_status(
                 checkpoint_id,
@@ -8639,7 +8841,7 @@ def _handle_workspace_restore_status(
             "ok": True,
             "checkpoint_id": checkpoint_id,
             "restore_status": status,
-            "coordinator_epoch": coordinator.registry.coordinator_epoch,
+            "coordinator_epoch": epoch,
         }
 
     abort = WatchdogAbort()
@@ -8713,6 +8915,8 @@ def _handle_workspace_restore_member(
     controller = _session_owner_from_request(coordinator, session_id)
 
     def work() -> dict:
+        # Before the work: an answer never carries an epoch read after it.
+        epoch = coordinator.registry.coordinator_epoch
         try:
             coordinator.service.set_workspace_checkpoint_member_restore(
                 checkpoint_id,
@@ -8737,7 +8941,7 @@ def _handle_workspace_restore_member(
             "checkpoint_id": checkpoint_id,
             "member_path": member_path,
             "restore_outcome": restore_outcome,
-            "coordinator_epoch": coordinator.registry.coordinator_epoch,
+            "coordinator_epoch": epoch,
         }
 
     abort = WatchdogAbort()
@@ -8756,7 +8960,9 @@ def _handle_workspace_restore_register(
     """POST /workspace/restore/register — the Unit-5 coordinator registration.
 
     Request: ``{session_id, checkpoint_id, writes: [{member_path,
-    fingerprint}, ...]}`` — the restore run's WRITTEN file members, hash-only
+    fingerprint}, ...]}``, and optionally ``epoch_token``, the number the
+    restore's own ``/workspace/restore/status`` call was answered (never the
+    checkpoint's) — the restore run's WRITTEN file members, hash-only
     (fingerprints, never content bytes; the boundary enforces 64-hex). The
     CONTROLLER identity derives from the caller-asserted ``session_id``
     (R9/R13), never a separate client field. One
@@ -8794,6 +9000,13 @@ def _handle_workspace_restore_register(
         or ``not_the_receiver`` / ``already_registered`` (``member_paths``
         empty; neither names another controller). Nothing resolved, minted or
         committed.
+      - refused over the coordinator epoch → ``{ok: false, reason, detail,
+        epochs}`` with ``reason`` one of ``epoch_stale`` / ``epoch_required`` /
+        ``cas_unissuable`` (no ``epochs``), and ``detail`` saying where the
+        number comes from. Before the checkpoint is claimed, unless the store
+        advanced after that look: then the claim stays with this controller,
+        no version moved, and reads the registration had already ended stay
+        ended, which this answer does not count.
       - watchdog degrade → fail-closed
         :data:`_RESTORE_REGISTER_DEGRADED_RESPONSE`
     """
@@ -8843,6 +9056,11 @@ def _handle_workspace_restore_register(
             WorkspaceRestoreWrite(member_path=member_path, fingerprint=fingerprint)
         )
 
+    epoch_claim = read_epoch_claim(body, required=coordinator.requires_epoch_token)
+    if isinstance(epoch_claim, str):
+        req._json(400, {"error": epoch_claim})
+        return
+
     # CONTROLLER derived from the caller-asserted session_id, never a separate field (R9/R13).
     if _admit_caller(req, coordinator, _presented_caller(req, session_id)) is None:
         return
@@ -8850,6 +9068,8 @@ def _handle_workspace_restore_register(
     now = monotonic_seconds()
 
     def work() -> dict:
+        # Before the work: an answer never carries an epoch read after it.
+        epoch = coordinator.registry.coordinator_epoch
         try:
             result = coordinator.service.register_workspace_restore(
                 checkpoint_id=checkpoint_id,
@@ -8857,6 +9077,7 @@ def _handle_workspace_restore_register(
                 writes=entries,
                 issued_at_tick=now,
                 abort=abort,
+                epoch_claim=epoch_claim,
             )
         except CheckpointUnknown as exc:
             return {"ok": False, "reason": exc.reason}
@@ -8864,6 +9085,8 @@ def _handle_workspace_restore_register(
             return _restore_controller_refused_response(exc)
         except ValueError as exc:
             return {"ok": False, "reason": str(exc)}
+        except _EPOCH_REFUSALS as exc:
+            return {**_epoch_refused_body(exc), "detail": _RESTORE_EPOCH_DETAIL[exc.reason]}
         except OccCallerTransientError:
             # Retry-eligible: the controller is mid-transient (a peer's commit
             # invalidated it between read and CAS). Byte-stable reason.
@@ -8890,7 +9113,7 @@ def _handle_workspace_restore_register(
                 path: conflict.reason for path, conflict in result.refused.items()
             },
             "invalidated": len(result.signals),
-            "coordinator_epoch": coordinator.registry.coordinator_epoch,
+            "coordinator_epoch": epoch,
         }
         # #191: present only when this controller had already claimed.
         if result.retry_of_own_registration:

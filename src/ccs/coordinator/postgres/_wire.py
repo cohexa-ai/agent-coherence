@@ -17,6 +17,7 @@ from ccs.coordinator.postgres._vocab import (
     EFFECT_INPUT_SQLSTATE,
     FORGET_REFUSED_SQLSTATE,
     MISSING_ARTIFACT_SQLSTATE,
+    MISSING_EPOCH_SQLSTATE,
     NULL_COMPARAND_SQLSTATE,
     REGISTRATION_REFUSED_SQLSTATE,
     SENTINEL_TENANT_ID,
@@ -51,6 +52,13 @@ class PostgresBindingError(RuntimeError):
     def __init__(self, message: str, sqlstate: str | None = None) -> None:
         super().__init__(message)
         self.sqlstate = sqlstate
+
+
+class AdvanceStillBehind(PostgresBindingError):
+    """An advance of the coordinator epoch that was made, and whose number is
+    still below one this registry read before: the store went back to an
+    earlier state. Any other :class:`PostgresBindingError` from an advance
+    means that none was made."""
 
 
 @dataclass(frozen=True)
@@ -188,6 +196,12 @@ def _classify(exc: BaseException, call: _Call, lost: bool) -> Exception:
     if state == DUPLICATE_CHECKPOINT_SQLSTATE:
         return ValueError(
             f"create_checkpoint: duplicate checkpoint_id {call.about!r} or duplicate member path in the manifest"
+        )
+    if state == MISSING_EPOCH_SQLSTATE:
+        return PostgresBindingError(
+            "the store holds no coordinator epoch for this tenant, though this registry read one before: "
+            "its row was removed",
+            state,
         )
     if state == EFFECT_INPUT_SQLSTATE:
         # The binding checks every input first, so only a call that skipped

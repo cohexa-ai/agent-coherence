@@ -250,7 +250,7 @@ def test_concurrent_fetch_and_write_never_leave_two_write_holders(registry) -> N
 import inspect
 from types import SimpleNamespace
 
-from ccs.coordinator.registry_protocol import CheckpointRecord, LivenessThresholds
+from ccs.coordinator.registry_protocol import CheckpointRecord, HeldCommitRequest, LivenessThresholds, WriteRequest
 from ccs.core.states import TransientState
 
 # The ONLY members allowed to skip the lock: accessors of fields assigned once
@@ -375,6 +375,11 @@ def _synth_value(param: inspect.Parameter):
         return [MESIState.SHARED]
     if name == "transient_state":
         return TransientState.ISG
+    if name == "request" and "WriteRequest" in ann:
+        return WriteRequest(artifact_id=uuid4(), agent_id=uuid4(), identity=uuid4())
+    if name == "request" and "HeldCommitRequest" in ann:
+        ids = {"artifact_id": uuid4(), "agent_id": uuid4(), "identity": uuid4()}
+        return HeldCommitRequest(**ids, expected_version=1, content_hash="h")
     if name == "checkpoint":
         # Real header: create_checkpoint fail-closed-validates owner and
         # duplicates BEFORE its lock, so a bogus value never reaches the hold.
@@ -399,7 +404,7 @@ def _synth_value(param: inspect.Parameter):
         return []
     if name == "writes":
         return {uuid4(): SimpleNamespace(
-            expected_version=1, content_hash="h", size_tokens=None, content=None
+            expected_version=1, content_hash="h", size_tokens=None, content=None, must_be_new=False
         )}
     if name == "read_set":
         return [uuid4()]

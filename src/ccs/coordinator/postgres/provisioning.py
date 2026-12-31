@@ -6,7 +6,7 @@
 :func:`render_provisioning_sql` returns the schema the binding needs as one
 script: the tables, the ``SECURITY DEFINER`` functions a binding calls
 (``commit_cas``, ``commit_cas_if_basis``, ``commit_all``, ``set_agent_state``,
-``set_artifact_and_content``, the transient pair, ``capture_version_vector``,
+``persist_artifact``, the transient pair, ``capture_version_vector``,
 the session reads ``session_cut`` and ``session_owner``, the session sweep's
 ``session_handles``, ``session_total`` and ``release_session``, the
 checkpoint writes, the transfer-record functions, ``register_artifact``,
@@ -19,7 +19,10 @@ checkpoint writes, the transfer-record functions, ``register_artifact``,
 ``record_detection_tick``, ``record_detection_uncoverable``,
 ``record_foreign_write`` and ``clear_detection_edges``, and the effect-record
 functions ``effect_read``, ``effect_basis_view``, ``effect_begin_apply`` and
-``effect_settle_apply``), the commit decision
+``effect_settle_apply``, the coordinator epoch's ``start_epoch``,
+``current_epoch`` and ``advance_epoch``, and ``acquire_write`` and
+``commit_held``, a write grant and the commit under it in one call each), the
+commit decision
 ``decide_commit_cas`` that ``commit_cas`` calls, and their privileges.
 This module only emits text, as
 :func:`ccs.adapters.coherent_row.provisioning_sql` does: it imports no
@@ -111,17 +114,21 @@ every other agent holding a copy and leaves the committer SHARED, so it never
 adds a writer and never meets the index. It refuses a missing expected
 version with an error rather than skipping the version check. Only the
 schema's owner may call ``decide_commit_cas``: every commit, a basis commit
-included, reaches it through ``commit_cas``.
+included, reaches it through ``commit_cas``. ``commit_all`` takes a word for
+each member on whether it must be new, and refuses such a member as a version
+mismatch once it has recorded content, a first read's included.
 
 Conflict counts. ``conflict_counters`` keeps, per tenant, artifact, agent and
 reason, how many times a commit was refused. ``commit_cas`` adds one for
-each ``version_mismatch``, ``other_holder`` and ``stale_read_generation`` it
-returns, in the transaction that refused, so a basis commit's refusal is
-counted there too; a moved basis returns before ``commit_cas`` and counts
-nothing. ``commit_all`` adds one for each member it refused, once no later
-member turned the batch into corruption. A win, corruption and a grant
-transition's refusal count nothing. No foreign key: a removal leaves the
-counts, and nothing in the script prunes them.
+each ``version_mismatch``, ``other_holder``, ``stale_read_generation``,
+``epoch_stale`` and ``epoch_required`` it returns, in the transaction that
+refused, so a basis commit's refusal is counted there too; a moved basis
+returns before ``commit_cas`` and counts nothing. ``commit_all`` adds one for
+each member it refused, once no later member turned the batch into
+corruption. ``commit_held`` counts the two epoch refusals and nothing else. A
+win, corruption, ``cas_unissuable`` and a grant transition's refusal count
+nothing. No foreign key: a removal leaves the counts, and nothing in the
+script prunes them.
 
 Commit tokens. Every write that lands records its commit token and the
 version it wrote in ``commit_tokens``, in the same call: a won commit, each
@@ -272,13 +279,40 @@ to lowercase hex, the state to ``unknown``, ``confirmed`` or ``rejected``,
 and the settled fields present exactly when settled. No foreign key: a
 removal leaves the records, and nothing in the script prunes them.
 
+Coordinator epoch. ``coordinator_epochs`` keeps one number per tenant, which
+only rises, and ``epoch_advances`` one row per advance: the number it set, the
+reason given, the login that called and the store's clock. Provisioning writes
+neither. ``start_epoch`` writes a tenant's number at the store's clock when it
+has none, which a coordinator's first bind calls; ``current_epoch`` reads it;
+``advance_epoch`` sets it to one above the last or to the store's clock,
+whichever is higher, and writes the advance's row in the same transaction,
+with ``synchronous_commit`` on. A read or an advance in a tenant with no
+number raises :data:`MISSING_EPOCH_SQLSTATE`. Each function that commits takes
+the number the commit names, or NULL, and whether one is required. A commit
+that names one, or needs one, compares it last, after every other check has
+passed: it answers ``epoch_required`` for none, ``cas_unissuable`` for one the
+store cannot have given out and ``epoch_stale`` for one below the tenant's,
+each with the tenant's number, and raises the same SQLSTATE when there is none.
+Such commits share a transaction-scoped advisory lock keyed to the schema and
+the tenant, and an advance takes that lock alone, so of a commit and an advance
+that meet, the later one sees the earlier. A commit that names none and needs
+none takes no such lock and does not read the number.
+
+A store restored from a dump has the dump's number until it is advanced once;
+that advance is above every number given out since the dump, once the store's
+clock is past the last of them. It is not if the clock was set back, if it runs
+behind the clock of the server that gave them out, or if the number had been
+advanced more often than once a second.
+
 Upgrading. :func:`render_upgrade_sql` moves a store at any earlier version to
 :data:`SCHEMA_VERSION`, in one transaction applied as this script is. Drain
 every workspace on the store first (``agent-coherence-coordinator
 --prepare-for-migration`` in each): a coordinator checks the version only when
-it connects, so one left running keeps its old code on the upgraded store. The
-script takes a transaction-scoped advisory lock keyed to the schema, so a
-second upgrade waits for the first and then finds the store at the new
+it connects, so one left running keeps its old code on the upgraded store. Once
+the store is at version 5 the commits of such a coordinator fail: every
+function that moves an artifact's version has another name or other parameters
+than before. The script takes a transaction-scoped advisory lock keyed to the
+schema, so a second upgrade waits for the first and then finds the store at the new
 version. Before it changes anything it refuses, with
 :data:`UPGRADE_REFUSED_SQLSTATE`, a caller that does not own the schema, a
 store at no version it moves, a store that already has a table a later version
@@ -286,15 +320,17 @@ adds or lacks one its own version has, and a ``role`` the store's functions are
 not granted to by name: a superuser, a member of the granted role, or the owner
 in place of it would leave the coordinator's role without the functions the
 upgrade adds. A store whose functions are granted to several roles is upgraded
-for one of them, and the script is then run once for each other.
+for one of them, and the script is then run once for each other: until then the
+other role may not call the functions a step dropped and the script created
+again, the commits among them.
 
 It then runs every version's step in order (:mod:`._upgrade_steps`: new tables,
 functions whose header changed dropped, stored data changed), whatever version
 it found, and creates or replaces every function but ``schema_version()`` with
 its REVOKE and GRANT. So a changed body reaches the store without a step of its
 own, and a function the store lacks comes back, except the two the script
-starts from: ``schema_version``, and ``commit_cas``, whose grants it reads to
-find the role. Last it refuses when a table or function it created grants
+starts from: ``schema_version``, and ``register_artifact``, whose grants it
+reads to find the role, and which no step drops. Last it refuses when a table or function it created grants
 anything provisioning does not, which a default privilege added since would do,
 and stamps the version. A grant on an object the store already had is left as
 it is. A failure anywhere leaves the store as it was, and on a store already at
@@ -309,7 +345,7 @@ Layout. This module assembles the script. Each family's tables and functions
 are rendered by its own private module (commits, sessions, checkpoints,
 transfers, the artifact lifecycle, caller principals, heartbeats and agent
 records, the sweep, notices, foreign-write detection, conflict counts, effect
-records)
+records, the coordinator epoch, the write grant)
 over the shared names in ``_vocab``, and joined here in a fixed order;
 :func:`_signatures` lists every function once, in the order REVOKE and GRANT
 name them, and GRANT leaves out the owner's own.
@@ -347,14 +383,18 @@ from ccs.coordinator.postgres._ddl_commits import (
 from ccs.coordinator.postgres._ddl_counters import render_counter_tables
 from ccs.coordinator.postgres._ddl_detection import render_detection_functions, render_detection_tables
 from ccs.coordinator.postgres._ddl_effects import render_effect_functions, render_effect_tables
+from ccs.coordinator.postgres._ddl_epoch import render_epoch_functions, render_epoch_tables
 from ccs.coordinator.postgres._ddl_lifecycle import render_lifecycle_functions, render_lifecycle_tables
 from ccs.coordinator.postgres._ddl_liveness import render_liveness_functions, render_liveness_tables
 from ccs.coordinator.postgres._ddl_notices import render_notice_functions, render_notice_tables
 from ccs.coordinator.postgres._ddl_principals import render_principal_functions, render_principal_tables
 from ccs.coordinator.postgres._ddl_sessions import render_session_functions, render_session_tables
 from ccs.coordinator.postgres._ddl_transfers import render_transfer_functions, render_transfer_tables
+from ccs.coordinator.postgres._ddl_writes import render_write_functions
 from ccs.coordinator.postgres._upgrade_steps import UPGRADE_STEPS
 from ccs.coordinator.postgres._vocab import (
+    _ACQUIRE_WRITE_ARG_TYPES,
+    _ADVANCE_EPOCH_ARG_TYPES,
     _ARBITRATION_ARG_TYPES,
     _BASIS_ARG_TYPES,
     _BIND_PRINCIPAL_ARG_TYPES,
@@ -364,7 +404,9 @@ from ccs.coordinator.postgres._vocab import (
     _CLEAR_EDGES_ARG_TYPES,
     _CLEAR_TRANSIENT_ARG_TYPES,
     _COMMIT_ALL_ARG_TYPES,
+    _COMMIT_HELD_ARG_TYPES,
     _CREATE_CHECKPOINT_ARG_TYPES,
+    _CURRENT_EPOCH_ARG_TYPES,
     _EFFECT_BASIS_ARG_TYPES,
     _EFFECT_BEGIN_ARG_TYPES,
     _EFFECT_READ_ARG_TYPES,
@@ -392,6 +434,7 @@ from ccs.coordinator.postgres._vocab import (
     _SESSION_LIST_ARG_TYPES,
     _SESSION_READ_ARG_TYPES,
     _SET_TRANSIENT_ARG_TYPES,
+    _START_EPOCH_ARG_TYPES,
     _SWEEP_CANDIDATES_ARG_TYPES,
     _SWEEP_PAIR_ARG_TYPES,
     _TRANSFER_ARG_TYPES,
@@ -405,11 +448,16 @@ from ccs.coordinator.postgres._vocab import (
     EFFECT_INPUT_SQLSTATE,
     FORGET_REFUSED_SQLSTATE,
     GRANT_TRANSITION_FUNCTION,
+    GRANT_WITNESS_FUNCTION,
     MISSING_ARTIFACT_SQLSTATE,
+    MISSING_EPOCH_SQLSTATE,
     NULL_COMPARAND_SQLSTATE,
     OUTCOME_ADMITTED,
     OUTCOME_BASIS_MOVED,
+    OUTCOME_CAS_UNISSUABLE,
     OUTCOME_CORRUPTION,
+    OUTCOME_EPOCH_REQUIRED,
+    OUTCOME_EPOCH_STALE,
     OUTCOME_MISSING,
     OUTCOME_MOVED,
     OUTCOME_NEGATIVE,
@@ -420,6 +468,7 @@ from ccs.coordinator.postgres._vocab import (
     OUTCOME_VERSION_MISMATCH,
     OUTCOME_WIN,
     OUTSIDE_REQUEST_SQLSTATE,
+    PERSIST_FUNCTION,
     REGISTRATION_REFUSED_SQLSTATE,
     SCHEMA_VERSION,
     SCHEMA_VERSION_FUNCTION,
@@ -439,6 +488,7 @@ __all__ = [
     "DECIDE_FUNCTION",
     "GRANT_TRANSITION_FUNCTION",
     "MISSING_ARTIFACT_SQLSTATE",
+    "MISSING_EPOCH_SQLSTATE",
     "DUPLICATE_CHECKPOINT_SQLSTATE",
     "DUPLICATE_MEMBER_SQLSTATE",
     "EFFECT_INPUT_SQLSTATE",
@@ -446,7 +496,10 @@ __all__ = [
     "NULL_COMPARAND_SQLSTATE",
     "OUTCOME_ADMITTED",
     "OUTCOME_BASIS_MOVED",
+    "OUTCOME_CAS_UNISSUABLE",
     "OUTCOME_CORRUPTION",
+    "OUTCOME_EPOCH_REQUIRED",
+    "OUTCOME_EPOCH_STALE",
     "OUTCOME_MISSING",
     "OUTCOME_MOVED",
     "OUTCOME_NEGATIVE",
@@ -540,7 +593,7 @@ def _signatures(sch: str) -> list[str]:
         f"{sch}.commit_cas_if_basis({_BASIS_ARG_TYPES})",
         f"{sch}.commit_all({_COMMIT_ALL_ARG_TYPES})",
         f"{sch}.{GRANT_TRANSITION_FUNCTION}({_TRANSITION_ARG_TYPES})",
-        f"{sch}.set_artifact_and_content({_PERSIST_ARG_TYPES})",
+        f"{sch}.{PERSIST_FUNCTION}({_PERSIST_ARG_TYPES})",
         f"{sch}.capture_version_vector({_CAPTURE_ARG_TYPES})",
         f"{sch}.session_cut({_SESSION_READ_ARG_TYPES})",
         f"{sch}.session_owner({_SESSION_READ_ARG_TYPES})",
@@ -582,6 +635,11 @@ def _signatures(sch: str) -> list[str]:
         f"{sch}.effect_basis_view({_EFFECT_BASIS_ARG_TYPES})",
         f"{sch}.effect_begin_apply({_EFFECT_BEGIN_ARG_TYPES})",
         f"{sch}.effect_settle_apply({_EFFECT_SETTLE_ARG_TYPES})",
+        f"{sch}.start_epoch({_START_EPOCH_ARG_TYPES})",
+        f"{sch}.current_epoch({_CURRENT_EPOCH_ARG_TYPES})",
+        f"{sch}.advance_epoch({_ADVANCE_EPOCH_ARG_TYPES})",
+        f"{sch}.acquire_write({_ACQUIRE_WRITE_ARG_TYPES})",
+        f"{sch}.commit_held({_COMMIT_HELD_ARG_TYPES})",
         _SCHEMA_VERSION_SIG.format(sch=sch),
     ]
 
@@ -615,6 +673,7 @@ def _render_tables(sch: str) -> str:
         render_notice_tables(sch),
         render_detection_tables(sch),
         render_counter_tables(sch),
+        render_epoch_tables(sch),
     )
     return "\n\n".join(slices)
 
@@ -642,6 +701,8 @@ def _render_families(sch: str) -> str:
         render_liveness_functions(sch),
         render_notice_functions(sch),
         render_detection_functions(sch),
+        render_epoch_functions(sch),
+        render_write_functions(sch),
     )
     return "\n\n".join(slices)
 
@@ -677,7 +738,9 @@ _UPGRADE_HEADER = """\
 -- Upgrade the coordinator's Postgres binding schema from any earlier version
 -- to version {version}. First stop every coordinator on this store: run
 -- agent-coherence-coordinator --prepare-for-migration in each workspace. One
--- left running keeps its old code on the upgraded store. Then apply this
+-- left running keeps its old code on the upgraded store, and its commits fail
+-- there. If the functions are granted to more than one role, apply the script
+-- for each: until its own run, the commits of another role fail too. Apply this
 -- script as the provisioning script is applied: as one batch with no
 -- parameters, a single execute, or
 -- psql -v ON_ERROR_STOP=1 --single-transaction -f <file>. Never split it.
@@ -700,12 +763,13 @@ SELECT pg_catalog.pg_advisory_xact_lock({lock_key});
 -- new objects are owned as provisioning's are; the store is at a version this
 -- script moves, with no table of a later one, which would not be this
 -- script's to keep, and every table of its own, which nothing below would
--- create; and the role holds EXECUTE on commit_cas by a grant of
+-- create; and the role holds EXECUTE on {witness_fn} by a grant of
 -- its own. A superuser may call it without one and a member of the granted
 -- role inherits it, but functions granted to either would not reach the role
 -- the coordinators use, and nor would functions left to the owner alone.
--- commit_cas is found by its name, since its arguments may differ in an older
--- store. Then note which tables and functions the store has, for the check
+-- {witness_fn} is found by its name, since its arguments may differ in an
+-- older store, and no step drops it, so its grants say which roles the store
+-- was provisioned for. Then note which tables and functions the store has, for the check
 -- at the end.
 DO $ccs$
 DECLARE
@@ -744,13 +808,13 @@ BEGIN
         CROSS JOIN LATERAL pg_catalog.aclexplode(
             coalesce(p.proacl, pg_catalog.acldefault('f', p.proowner))) a
         JOIN pg_catalog.pg_roles r ON r.oid = a.grantee
-        WHERE p.pronamespace = '{sch}'::regnamespace AND p.proname = '{commit_fn}' AND a.privilege_type = 'EXECUTE';
+        WHERE p.pronamespace = '{sch}'::regnamespace AND p.proname = '{witness_fn}' AND a.privilege_type = 'EXECUTE';
     IF v_grantees IS NULL OR {role_name} <> ALL (v_grantees) THEN
-        RAISE EXCEPTION 'ccs: role % holds no EXECUTE of its own on {commit_fn} of schema {sch}', {role_name}
+        RAISE EXCEPTION 'ccs: role % holds no EXECUTE of its own on {witness_fn} of schema {sch}', {role_name}
             USING ERRCODE = '{upgrade_refused}';
     END IF;
     IF {role_name} = current_user AND cardinality(v_grantees) > 1 THEN
-        RAISE EXCEPTION 'ccs: {commit_fn} of schema {sch} is granted to %: render the upgrade for that role',
+        RAISE EXCEPTION 'ccs: {witness_fn} of schema {sch} is granted to %: render the upgrade for that role',
             array_to_string(v_grantees[2:], ', ')
             USING ERRCODE = '{upgrade_refused}';
     END IF;
@@ -871,7 +935,7 @@ def render_upgrade_sql(schema: str, role: str) -> str:
     fields = {
         "sch": sch,
         "version": SCHEMA_VERSION,
-        "commit_fn": ARBITRATION_FUNCTION,
+        "witness_fn": GRANT_WITNESS_FUNCTION,
         "role_name": "current_user" if role == _PROVISIONING_ROLE else f"'{role}'",
         "found_setting": _UPGRADE_FOUND_SETTING,
         "upgrade_refused": UPGRADE_REFUSED_SQLSTATE,

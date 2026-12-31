@@ -33,6 +33,19 @@ OCC_IS_SHARED_OR_INVALID_ONLY_REASON = "occ_is_shared_or_invalid_only"
 # (pessimistic path) so the two surfaces cannot drift.
 STALE_READ_GENERATION_REASON = "stale_read_generation"
 
+# The coordinator epoch a commit names: the number the coordinator answered the
+# view with that the commit rests on. ``epoch_stale``: the store's number has
+# advanced since. ``epoch_required``: the commit names none, and the coordinator
+# takes none without. The Postgres registry compares the number and answers with
+# either; the words are fixed here for every surface at once.
+EPOCH_STALE_REASON = "epoch_stale"
+EPOCH_REQUIRED_REASON = "epoch_required"
+EPOCH_REFUSAL_REASONS: frozenset[str] = frozenset({EPOCH_STALE_REASON, EPOCH_REQUIRED_REASON})
+
+#: The class reason of :class:`CasUnissuable`: a commit names a value that the
+#: store has no record of giving out.
+CAS_UNISSUABLE_REASON = "cas_unissuable"
+
 # Effect-gate HOLD classes. A HOLD says "the effect did not fire"; the cause
 # says WHY. Kept as typed constants (never substring-matched on the message) so
 # an agent or operator can branch.
@@ -961,6 +974,26 @@ def _generation_pair_fields(refusal: _PairCarrier) -> dict[str, int]:
     return {"captured_generation": captured, "owner_generation": owner}
 
 
+class _EpochCarrier(Protocol):
+    """A refusal that may say which coordinator epochs it compared."""
+
+    @property
+    def named_epoch(self) -> str | None: ...
+
+    @property
+    def store_epoch(self) -> str | None: ...
+
+
+def _epoch_fields(refusal: _EpochCarrier) -> dict[str, dict[str, str | None]]:
+    """The two numbers of an epoch refusal as one body key, the one the commit
+    named and the store's, or nothing for any other refusal. The key is not the
+    one a view's number is answered under, so a client cannot take the store's
+    number here for the number of what it read."""
+    if refusal.store_epoch is None:
+        return {}
+    return {"epochs": {"named": refusal.named_epoch, "store": refusal.store_epoch}}
+
+
 class _CarriesGenerationPair:
     """The keyword-only ``captured_generation`` / ``owner_generation`` a commit
     refusal carries, kept or dropped whole by :func:`_generation_pair` and
@@ -1005,6 +1038,44 @@ class StaleReadGeneration(_CarriesGenerationPair, CoherenceError):
     reason = STALE_READ_GENERATION_REASON
 
 
+#: What to do after each epoch refusal, shared by every message that names one.
+_EPOCH_ADVICE: dict[str, str] = {
+    EPOCH_STALE_REASON: (
+        "(no write landed; the coordinator epoch has advanced since this view was "
+        "read — reacquire and re-read, then make the change on what that returns)"
+    ),
+    EPOCH_REQUIRED_REASON: (
+        "(no write landed; the commit names no coordinator epoch, and this "
+        "coordinator takes none without — reacquire and re-read, then make the "
+        "change on what that returns; if that is refused too, upgrade this client "
+        "and give it the coordinator's https address)"
+    ),
+}
+
+
+class EpochRefused(CoherenceError):
+    """A commit under a write grant was refused over the coordinator epoch it
+    names. Nothing landed, and the refusal says nothing about the grant.
+
+    The form of the refusal for a commit that raises; a compare-and-swap
+    returns a :class:`~ccs.core.types.ConflictDetail` with the same reason.
+    ``reason`` is one of :data:`EPOCH_REFUSAL_REASONS`; any other is a
+    ``ValueError``. :attr:`named_epoch` and :attr:`store_epoch` are the two
+    numbers compared, as on :class:`~ccs.core.types.ConflictDetail`,
+    keyword-only and never in the message. Pickles whole."""
+
+    def __init__(self, reason: str, *, named_epoch: str | None = None, store_epoch: str | None = None) -> None:
+        if reason not in EPOCH_REFUSAL_REASONS:
+            raise ValueError(f"not a coordinator epoch refusal: {reason!r}")
+        super().__init__(f"{reason} {_EPOCH_ADVICE[reason]}")
+        self.reason = reason
+        self.named_epoch = named_epoch
+        self.store_epoch = store_epoch
+
+    def __reduce__(self) -> tuple[type[EpochRefused], tuple[str], dict[str, str | None]]:
+        return type(self), (self.reason,), {"named_epoch": self.named_epoch, "store_epoch": self.store_epoch}
+
+
 class CommitNotAllowed(_CarriesGenerationPair, CoherenceError):
     """The coordinator refused a pessimistic commit because the committer does
     not hold the artifact's write grant (M or E): a sweep reclaimed it, a peer
@@ -1012,9 +1083,9 @@ class CommitNotAllowed(_CarriesGenerationPair, CoherenceError):
 
     Raised by ``CoordinatorService.commit``. The message is the refusal's
     prose, ``commit_not_allowed ...`` (naming the reclaim trigger and tick
-    when a sweep reclaimed the grant). A registry whose writers run in
-    several processes raises it too, from the persist, when another process
-    preempted the committer after the service's own check; the pair then
+    when a sweep reclaimed the grant). A registry whose store takes the
+    commit in one call raises it from that call, and a registry's fenced
+    persist raises it when another writer took the grant first; the pair then
     comes from the store's deciding read.
 
     :attr:`captured_generation` is the read_generation the coordinator
@@ -1693,6 +1764,43 @@ class CommitPreempted(_CarriesGenerationPair, CoherenceError):
     reason = COMMIT_PREEMPTED_REASON
 
 
+#: Why a plain write's commit was refused over the coordinator epoch it names,
+#: for a caller whose bytes are on disk already.
+_EPOCH_ON_DISK_ADVICE: dict[str, str] = {
+    EPOCH_STALE_REASON: "the coordinator epoch has advanced since this view was read, so read the file again",
+    EPOCH_REQUIRED_REASON: (
+        "the commit names no coordinator epoch, and this coordinator takes none without, so read the "
+        "file again; if that is refused too, upgrade this client and give it the coordinator's https address"
+    ),
+    CAS_UNISSUABLE_REASON: "the store in use has no record of giving out the epoch that the commit names",
+}
+
+
+class CommitEpochRefused(CommitPreempted):
+    """A plain write's commit was refused over the coordinator epoch it names,
+    after its bytes replaced the file. They are on disk with no recorded
+    version, as after any :class:`CommitPreempted`, but no peer took the write
+    grant: the volume gives it back when it raises this.
+
+    ``reason`` is the coordinator's, one of :data:`EPOCH_REFUSAL_REASONS` or
+    :data:`CAS_UNISSUABLE_REASON`; any other is a ``ValueError``. After the
+    first two, read the file again and write on what that returns; after
+    ``cas_unissuable`` the same write is refused again. :attr:`named_epoch` and
+    :attr:`store_epoch` are as on :class:`EpochRefused`."""
+
+    def __init__(self, reason: str, *, named_epoch: str | None = None, store_epoch: str | None = None) -> None:
+        if reason not in _EPOCH_ON_DISK_ADVICE:
+            raise ValueError(f"not a refusal over the coordinator epoch: {reason!r}")
+        advice = _EPOCH_ON_DISK_ADVICE[reason]
+        super().__init__(f"{reason} (the bytes are on disk, but the coordinator did not record them: {advice})")
+        self.reason = reason
+        self.named_epoch = named_epoch
+        self.store_epoch = store_epoch
+
+    def __reduce__(self) -> tuple[type[CommitEpochRefused], tuple[str], dict[str, str | None]]:
+        return type(self), (self.reason,), {"named_epoch": self.named_epoch, "store_epoch": self.store_epoch}
+
+
 class ViewWedged(CoherenceError):
     """OCC comparand wedged (MCP-C Unit 1): a ``write_cas`` comparand read stayed
     strict-denied across the bounded reacquire streak — the view never cleared to
@@ -1845,6 +1953,12 @@ class CasRetryable(CoherenceError):
     timeout, a connection that could not be opened, or a lost connection
     during a read. Re-read, then retry now, as a version conflict asks.
 
+    The cause ``commit_version_moved`` is a commit under a write grant that
+    found the artifact at another version than the one its coordinator read,
+    in a store that takes such a commit in one call. Its agent still holds the
+    grant, so nothing need be read again: its next commit of the artifact is
+    decided on the version there is.
+
     It speaks for the call that raised it only. A caller that composes several
     registry calls must not read it as "the whole operation landed nothing":
     an earlier call in the same operation may have landed.
@@ -1867,12 +1981,39 @@ class CasRetryable(CoherenceError):
         return (type(self), (self.artifact_id, self.cause))
 
 
+class CasUnissuable(CoherenceError):
+    """A commit names a value that the store has no record of giving out: not
+    one from an earlier view, which would be stale, but another store's, or one
+    from before this store was restored from a copy. Nothing landed. The same
+    request is refused again, so it is not retry-eligible: find out which
+    coordinator the value came from, or whether the store was restored.
+
+    ``artifact_id`` names what the commit was about (one id, several, or
+    ``None``); ``comparand`` names the refused value's field, never the value.
+    Rebuilds from those two, so it pickles whole."""
+
+    reason = CAS_UNISSUABLE_REASON
+
+    def __init__(self, artifact_id: object, comparand: str) -> None:
+        super().__init__(
+            f"{CAS_UNISSUABLE_REASON} artifact={artifact_id} comparand={comparand} "
+            "(nothing landed; the store in use has no record of giving this value out, "
+            "so the same request is refused again)"
+        )
+        self.artifact_id = artifact_id
+        self.comparand = comparand
+
+    def __reduce__(self) -> tuple[type[CasUnissuable], tuple[object, str]]:
+        return (type(self), (self.artifact_id, self.comparand))
+
+
 class CasIndeterminate(CommitUnconfirmed):
     """A registry call that changes state lost its answer after it reached the
     store, so it may or may not have landed. It is not retry-eligible on its
     own: re-read what the call would have changed first. For a commit that is
     the artifact's commit token; for a grant or transient change, the agent's
-    row; for a session capture, the session's pins.
+    row; for a session capture, the session's pins; for an advance of the
+    coordinator epoch, the epoch.
 
     An unconfirmed commit, so it carries :data:`COMMIT_UNCONFIRMED_REASON`.
     ``artifact_id`` and ``cause`` are as on :class:`CasRetryable`; the message
@@ -2163,6 +2304,14 @@ class LivenessSourceMismatch(CoherenceError):
     Message only, so it pickles whole across a process boundary."""
 
 
+class StoreStepUnavailable(CoherenceError):
+    """A registry declares that its store takes one of the coordinator's
+    sequences in one call and does not offer the call, or its declaration could
+    not be read. Nothing was changed. Never answered by running the sequence:
+    another process's write could then land in the middle of it.
+    Message only, so it pickles whole across a process boundary."""
+
+
 class EffectInputInvalid(CoherenceError, ValueError):
     """An effect verb's input is outside its bounds: the key, the payload
     digest, the basis members, an identity, the settled state, the evidence
@@ -2245,8 +2394,17 @@ class InternalConcurrencyError(CoherenceError):
     reason = INTERNAL_CONCURRENCY_REASON
 
 
+#: Why a batch refused a member it named at version 0, a file that must not
+#: exist yet. A client says these itself, before the batch is committed.
+NEW_FILE_ON_DISK_REASON = "new_file_on_disk"
+NEW_FILE_RECORDED_REASON = "new_file_recorded"
+NEW_FILE_UNTRACKED_REASON = "new_file_untracked"
+NEW_FILE_UNCHECKED_REASON = "new_file_unchecked"
+
+_UNTRACKED_ADVICE = "have it tracked and then read it again, or leave it out of the batch"
+
 #: Per-reason recovery advice for :class:`CasVersionConflict`'s message. The
-#: four reasons do not share a recovery: only a genuine lost race is fixed by
+#: reasons do not share a recovery: only a genuine lost race is fixed by
 #: re-reading and re-merging.
 _CAS_CONFLICT_ADVICE: dict[str, str] = {
     VERSION_MISMATCH_REASON: (
@@ -2264,6 +2422,32 @@ _CAS_CONFLICT_ADVICE: dict[str, str] = {
     OCC_CALLER_TRANSIENT_REASON: (
         "(no write landed; a peer invalidated this session between its read "
         "and its CAS — recover with a fresh identity)"
+    ),
+    **_EPOCH_ADVICE,
+    NEW_FILE_ON_DISK_REASON: (
+        "(nothing was published; version 0 in a batch means a file that must not "
+        "exist yet, and this one is on disk — read it, make the change on what that "
+        "returns and name the version it returns; if that is 0 too, the coordinator "
+        f"does not track the file: {_UNTRACKED_ADVICE})"
+    ),
+    NEW_FILE_RECORDED_REASON: (
+        "(nothing was published; version 0 in a batch means a file that must not "
+        "exist yet, and the coordinator has content recorded for this one, though it "
+        "was not on disk here: it was deleted, another agent is making it, or an earlier "
+        "publish of it landed without an answer — look for the file again: if it is on "
+        "disk now, read it, make the change on what that returns and name that version. "
+        "Only if it is still missing and still to be made, write() it, read it, and "
+        "publish at the version that read returns. Do so for each such file of the batch)"
+    ),
+    NEW_FILE_UNTRACKED_REASON: (
+        "(nothing was published; the coordinator does not track this file, so it "
+        "cannot say that it is new — have it tracked and publish the batch again, still "
+        "at version 0, or leave it out of the batch)"
+    ),
+    NEW_FILE_UNCHECKED_REASON: (
+        "(nothing was published; this coordinator does not say whether a file is new, "
+        "as an earlier release does not — upgrade it, or write() the file, read it, and "
+        "publish at the version that read returns)"
     ),
 }
 
@@ -2293,6 +2477,7 @@ _CAS_EXHAUSTED_ADVICE: dict[str, str] = {
         "(no write landed — a peer's write() invalidated this caller between its "
         "last read and its CAS; that peer may still hold the grant)"
     ),
+    **_EPOCH_ADVICE,
 }
 
 
@@ -2301,7 +2486,7 @@ class CasVersionConflict(_CarriesGenerationPair, CoherenceError):
     write landed, and both versions are carried so the client can recover
     without another read.
 
-    WHY it was rejected is :attr:`reason`, and the four values do not share a
+    WHY it was rejected is :attr:`reason`, and its values do not share a
     recovery. ``version_mismatch`` is the lost race the class is named for — a
     peer committed in between, so re-read at ``current_version``, re-merge and
     retry. ``other_holder`` means a pessimistic peer holds the grant with the
@@ -2309,7 +2494,11 @@ class CasVersionConflict(_CarriesGenerationPair, CoherenceError):
     makes progress. ``stale_read_generation`` means the claim this read was
     taken under was reclaimed by the sweep: reacquire, then re-read.
     ``caller_in_transient_state`` means a peer invalidated this session between
-    its read and its CAS: recover with a fresh identity.
+    its read and its CAS: recover with a fresh identity. ``epoch_stale`` and
+    ``epoch_required`` are about the coordinator epoch the commit names, which
+    the Postgres registry compares: reacquire, then re-read. The four
+    ``new_file_…`` reasons are a batch's, about a member named at version 0, a
+    file that must not exist yet: the message says what each asks for.
 
     ``current_version`` is authoritative when the coordinator itself reported it
     (a volume's refused compare-and-swap). On a substrate-side CAS loss — where
@@ -2339,9 +2528,10 @@ class CasVersionConflict(_CarriesGenerationPair, CoherenceError):
         owner_generation: object = None,
     ) -> None:
         """``reason`` is the coordinator's refusal reason when the raise site
-        has one. The coordinator distinguishes four — ``version_mismatch``,
-        ``other_holder``, ``stale_read_generation`` and
-        ``caller_in_transient_state`` — and each needs different recovery, so
+        has one. The coordinator distinguishes ``version_mismatch``,
+        ``other_holder``, ``stale_read_generation``,
+        ``caller_in_transient_state``, ``epoch_stale`` and ``epoch_required``,
+        and they need different recoveries, so
         collapsing them into the class default misdirected the caller. The
         worst case is ``other_holder``: the version has NOT moved, so
         "re-read at current and re-merge" produces a byte-identical CAS that

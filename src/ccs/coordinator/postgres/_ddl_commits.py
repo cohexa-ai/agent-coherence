@@ -23,6 +23,7 @@ from ccs.coordinator.postgres._vocab import (
     MISSING_ARTIFACT_SQLSTATE,
     NULL_COMPARAND_SQLSTATE,
     OUTCOME_OTHER_HOLDER,
+    _epoch_check,
     _format_functions,
     _format_tables,
     _indented,
@@ -178,14 +179,17 @@ CREATE FUNCTION {sch}.{fn_name}(
     p_expected_version bigint,
     p_content_hash text,
     p_commit_token text,
-    p_size_tokens bigint DEFAULT NULL,
+    p_size_tokens bigint,
+    p_epoch_token text,
+    p_epoch_required boolean,
     OUT outcome text,
     OUT current_version bigint,
     OUT captured_generation bigint,
     OUT owner_gen bigint,
     OUT invalidated text[],
     OUT artifact_name text,
-    OUT artifact_size_tokens bigint
+    OUT artifact_size_tokens bigint,
+    OUT store_epoch bigint
 )
 RETURNS record
 LANGUAGE plpgsql
@@ -247,6 +251,13 @@ BEGIN
         outcome := '{stale_read_generation}'; RETURN;
     END IF;
 
+    -- Epoch leg, last: only a commit that passed every other check asks for
+    -- the tenant's number.
+    {epoch_check}
+    IF outcome IS NOT NULL THEN
+        RETURN;
+    END IF;
+
     -- Win, in the same transaction as the decision. The version moves, every
     -- other agent holding a copy is invalidated (dropping its grant tick if it
     -- held the artifact for writing), and the committer ends SHARED, having
@@ -277,7 +288,7 @@ INSERT INTO agent_states AS s (tenant_id, artifact_id, agent, state, read_genera
 
 
 _COMMIT_FUNCTIONS_DDL = """\
--- The commit decision: one SECURITY DEFINER plpgsql function owns all three
+-- The commit decision: one SECURITY DEFINER plpgsql function owns all four
 -- legs. It runs inside the calling statement's transaction; on an autocommit
 -- connection the whole decision is one transaction. No role but the owner
 -- may call it, so every commit reaches it through commit_cas below.
@@ -286,8 +297,8 @@ _COMMIT_FUNCTIONS_DDL = """\
 -- The public commit, called as one SELECT: the decision's answer, unchanged,
 -- and when the decision refused, one more count of that refusal under the
 -- artifact, the committer and the reason, in the same transaction, so a
--- refusal and its count land together or not at all. A win and corruption
--- are not counted.
+-- refusal and its count land together or not at all. A win, corruption and a
+-- number the store never gave out are not counted.
 CREATE FUNCTION {sch}.{arbitration_fn_name}(
     p_tenant_id text,
     p_artifact_id text,
@@ -295,14 +306,17 @@ CREATE FUNCTION {sch}.{arbitration_fn_name}(
     p_expected_version bigint,
     p_content_hash text,
     p_commit_token text,
-    p_size_tokens bigint DEFAULT NULL,
+    p_size_tokens bigint,
+    p_epoch_token text,
+    p_epoch_required boolean,
     OUT outcome text,
     OUT current_version bigint,
     OUT captured_generation bigint,
     OUT owner_gen bigint,
     OUT invalidated text[],
     OUT artifact_name text,
-    OUT artifact_size_tokens bigint
+    OUT artifact_size_tokens bigint,
+    OUT store_epoch bigint
 )
 RETURNS record
 LANGUAGE plpgsql
@@ -312,13 +326,15 @@ SET search_path = {sch}, pg_temp
 AS $ccs$
 BEGIN
     SELECT d.outcome, d.current_version, d.captured_generation, d.owner_gen, d.invalidated,
-           d.artifact_name, d.artifact_size_tokens
+           d.artifact_name, d.artifact_size_tokens, d.store_epoch
         INTO outcome, current_version, captured_generation, owner_gen, invalidated,
-             artifact_name, artifact_size_tokens
+             artifact_name, artifact_size_tokens, store_epoch
         FROM {sch}.{decide_fn}(
-            p_tenant_id, p_artifact_id, p_agent, p_expected_version, p_content_hash, p_commit_token, p_size_tokens
+            p_tenant_id, p_artifact_id, p_agent, p_expected_version, p_content_hash, p_commit_token, p_size_tokens,
+            p_epoch_token, p_epoch_required
         ) d;
-    IF outcome IN ('{version_mismatch}', '{other_holder}', '{stale_read_generation}') THEN
+    IF outcome IN ('{version_mismatch}', '{other_holder}', '{stale_read_generation}',
+                   '{epoch_stale}', '{epoch_required}') THEN
         INSERT INTO conflict_counters AS c (tenant_id, artifact_id, agent, reason, count)
             VALUES (p_tenant_id, p_artifact_id, p_agent, outcome, 1)
             ON CONFLICT (tenant_id, artifact_id, agent, reason) DO UPDATE SET count = c.count + 1;
@@ -346,6 +362,8 @@ CREATE FUNCTION {sch}.commit_cas_if_basis(
     p_size_tokens bigint,
     p_basis_ids text[],
     p_basis_versions bigint[],
+    p_epoch_token text,
+    p_epoch_required boolean,
     OUT outcome text,
     OUT current_version bigint,
     OUT captured_generation bigint,
@@ -354,7 +372,8 @@ CREATE FUNCTION {sch}.commit_cas_if_basis(
     OUT artifact_name text,
     OUT artifact_size_tokens bigint,
     OUT moved_ids text[],
-    OUT moved_versions bigint[]
+    OUT moved_versions bigint[],
+    OUT store_epoch bigint
 )
 RETURNS record
 LANGUAGE plpgsql
@@ -386,11 +405,12 @@ BEGIN
         outcome := '{basis_moved}'; RETURN;
     END IF;
     SELECT c.outcome, c.current_version, c.captured_generation, c.owner_gen, c.invalidated,
-           c.artifact_name, c.artifact_size_tokens
+           c.artifact_name, c.artifact_size_tokens, c.store_epoch
         INTO outcome, current_version, captured_generation, owner_gen, invalidated,
-             artifact_name, artifact_size_tokens
+             artifact_name, artifact_size_tokens, store_epoch
         FROM {sch}.{arbitration_fn_name}(
-            p_tenant_id, p_artifact_id, p_agent, p_expected_version, p_content_hash, p_commit_token, p_size_tokens
+            p_tenant_id, p_artifact_id, p_agent, p_expected_version, p_content_hash, p_commit_token, p_size_tokens,
+            p_epoch_token, p_epoch_required
         ) c;
 END;
 $ccs$;
@@ -402,9 +422,12 @@ $ccs$;
 -- of legs as commit_cas: corruption on any member ends the call at once,
 -- counting nothing, and any refused member refuses the batch, returning every
 -- refused member with its pair and writing nothing but one more count of each
--- member's refusal, as commit_cas counts one. Otherwise every member takes a
--- won commit's writes. No member write adds a writer, so the call opens no
--- subtransaction.
+-- member's refusal, as commit_cas counts one. A member that must be new is
+-- refused as a version mismatch once the artifact has recorded content or a
+-- second version: a first read records content without moving the version. When
+-- no member is refused, the one number the batch names is checked, and a refusal
+-- of it is every member's. Otherwise every member takes a won commit's writes.
+-- No member write adds a writer, so the call opens no subtransaction.
 CREATE FUNCTION {sch}.commit_all(
     p_tenant_id text,
     p_agent text,
@@ -412,7 +435,10 @@ CREATE FUNCTION {sch}.commit_all(
     p_expected_versions bigint[],
     p_content_hashes text[],
     p_size_tokens bigint[],
-    p_commit_tokens text[]
+    p_commit_tokens text[],
+    p_must_be_new boolean[],
+    p_epoch_token text,
+    p_epoch_required boolean
 )
 RETURNS TABLE (
     member text,
@@ -422,7 +448,8 @@ RETURNS TABLE (
     owner_gen bigint,
     invalidated text[],
     artifact_name text,
-    artifact_size_tokens bigint
+    artifact_size_tokens bigint,
+    store_epoch bigint
 )
 LANGUAGE plpgsql
 VOLATILE
@@ -433,16 +460,22 @@ DECLARE
     v_order int[];
     v_i int;
     v_versions bigint[];
+    v_captured bigint[];
+    v_owners bigint[];
     v_version bigint;
+    v_content_hash text;
     v_refused boolean := false;
     v_refused_ids text[] := '{{}}';
     v_refused_reasons text[] := '{{}}';
 BEGIN
     -- A comparison with NULL is never true, so a member without an expected
-    -- version would pass both version checks; refuse the batch first.
+    -- version, or without a word on whether it must be new, would pass its
+    -- check; refuse the batch first.
     IF p_expected_versions IS NULL OR array_position(p_expected_versions, NULL) IS NOT NULL
-       OR cardinality(p_expected_versions) IS DISTINCT FROM cardinality(p_artifact_ids) THEN
-        RAISE EXCEPTION 'ccs: no expected version for a member of the batch'
+       OR cardinality(p_expected_versions) IS DISTINCT FROM cardinality(p_artifact_ids)
+       OR p_must_be_new IS NULL OR array_position(p_must_be_new, NULL) IS NOT NULL
+       OR cardinality(p_must_be_new) IS DISTINCT FROM cardinality(p_artifact_ids) THEN
+        RAISE EXCEPTION 'ccs: no expected version, or no word on whether it must be new, for a member of the batch'
             USING ERRCODE = '{null_comparand}';
     END IF;
     -- A member named twice would be decided twice at one version and then
@@ -464,8 +497,8 @@ BEGIN
 
     FOREACH v_i IN ARRAY v_order LOOP
         member := p_artifact_ids[v_i];
-        SELECT a.version, a.owner_generation, s.read_generation
-            INTO STRICT current_version, owner_gen, captured_generation
+        SELECT a.version, a.owner_generation, a.content_hash, s.read_generation
+            INTO STRICT current_version, owner_gen, v_content_hash, captured_generation
             FROM artifacts a
             LEFT JOIN agent_states s
               ON s.tenant_id = a.tenant_id AND s.artifact_id = a.artifact_id AND s.agent = p_agent
@@ -475,7 +508,8 @@ BEGIN
             outcome := '{corruption}';
             RETURN NEXT;
             RETURN;
-        ELSIF p_expected_versions[v_i] < current_version THEN
+        ELSIF p_expected_versions[v_i] < current_version
+              OR (p_must_be_new[v_i] AND (current_version > 1 OR coalesce(v_content_hash, '') <> '')) THEN
             outcome := '{version_mismatch}';
         ELSIF EXISTS (
             SELECT 1 FROM agent_states h
@@ -493,7 +527,28 @@ BEGIN
             RETURN NEXT;
         END IF;
         v_versions[v_i] := current_version;
+        v_captured[v_i] := captured_generation;
+        v_owners[v_i] := owner_gen;
     END LOOP;
+    -- The epoch last, once for the batch. A number the store never gave out is
+    -- returned for every member and, like corruption, counted for none.
+    IF NOT v_refused THEN
+        {batch_epoch_check}
+        IF outcome IS NOT NULL THEN
+            v_refused := true;
+            FOREACH v_i IN ARRAY v_order LOOP
+                member := p_artifact_ids[v_i];
+                current_version := v_versions[v_i];
+                captured_generation := v_captured[v_i];
+                owner_gen := v_owners[v_i];
+                IF outcome <> '{cas_unissuable}' THEN
+                    v_refused_ids := v_refused_ids || member;
+                    v_refused_reasons := v_refused_reasons || outcome;
+                END IF;
+                RETURN NEXT;
+            END LOOP;
+        END IF;
+    END IF;
     -- Count the refused members only here, once no later member can still
     -- turn the batch into corruption, which counts nothing.
     IF v_refused THEN
@@ -642,8 +697,10 @@ $ccs$;
 -- refused first (stale_read_generation), then an agent whose grant another
 -- writer revoked (not_held: its row is INVALID); an agent with no row is
 -- admitted, as the fence admits an absent claim. Without one, the write is
--- unconditional. A missing artifact is a loud error either way.
-CREATE FUNCTION {sch}.set_artifact_and_content(
+-- unconditional. A missing artifact is a loud error either way. It takes no
+-- coordinator epoch and compares none: commit_held calls it after its own
+-- checks, and a direct call is not compared.
+CREATE FUNCTION {sch}.{persist_fn}(
     p_tenant_id text,
     p_artifact_id text,
     p_fence_agent text,
@@ -787,6 +844,7 @@ def _arbitration_fn_ddl(sch: str, fn_name: str, grant_leg: str) -> str:
         sch=sch,
         fn_name=fn_name,
         grant_leg=grant_leg,
+        epoch_check=_epoch_check(sch, 4),
         win_writes=_win_writes("p_artifact_id", "p_content_hash, p_commit_token, p_size_tokens, v_version", 4),
         missing_artifact=MISSING_ARTIFACT_SQLSTATE,
         null_comparand=NULL_COMPARAND_SQLSTATE,
@@ -829,6 +887,7 @@ def render_commit_functions(sch: str) -> str:
         transition_trap=_one_writer_trap(_transition_deny(), 8),
         upsert_trapped=_indented(_STATE_UPSERT_SQL, 12),
         upsert=_indented(_STATE_UPSERT_SQL, 8),
+        batch_epoch_check=_epoch_check(sch, 8),
         member_win_writes=_win_writes(
             "member", "p_content_hashes[v_i], p_commit_tokens[v_i], p_size_tokens[v_i], v_version", 8
         ),

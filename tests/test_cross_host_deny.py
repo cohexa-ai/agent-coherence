@@ -9,6 +9,8 @@ examples/cross_host/ (Linux-only); that Host-check logic is unit-covered in
 tests/test_claude_code_bind_validation.py.
 """
 
+# ruff: noqa: F401, F811 - the coordinator that compares the epoch comes from the module that made it
+
 from __future__ import annotations
 
 import importlib.util
@@ -33,6 +35,8 @@ from ccs.cli._coherence_client import (
     resolve_remote_endpoint,
 )
 from ccs.core.exceptions import CasVersionConflict
+from tests.adapters.test_coherent_volume_epoch_token import _Desk, certificates, desk, desks
+from tests.tls_cert_helpers import requires_openssl
 
 
 @pytest.fixture
@@ -409,6 +413,17 @@ def test_the_demo_reports_an_unreachable_coordinator_as_a_failure(
         monkeypatch.setenv(f"CCS_REMOTE_{name}", value)
     assert _demo_main().main([]) == 1
     assert "RESULT: FAIL" in capsys.readouterr().out
+
+
+@requires_openssl
+def test_the_demo_runs_on_a_coordinator_that_needs_a_number_with_every_commit(desk: _Desk) -> None:
+    """The container example serves from such a coordinator, and no job runs it."""
+    desk.compare()
+    demo = _demo_main()
+    demo._track(desk.endpoint)  # noqa: SLF001
+    assert demo._run_slices(lambda: desk.endpoint, baseline=True) is True  # noqa: SLF001
+    named = desk.named()
+    assert named and set(named) == {"5"}
 
 
 def test_main_baseline_flag_runs_negative_control_then_with_ccs(

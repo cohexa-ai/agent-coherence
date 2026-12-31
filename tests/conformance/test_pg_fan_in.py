@@ -1,11 +1,12 @@
 # Copyright (c) 2026 agent-coherence contributors.
 # The Coherence Protocol for AI Agents
 
-"""Many sessions committing to one artifact on the Postgres store at once.
+"""Many sessions committing to one artifact on the Postgres store at once, or
+asking for it while it is free.
 
 Each session is a process with its own registry, all of them queued at the
-artifact's anchor before the first may go on. One commit lands and every other
-session gets a typed answer. At the default lock timeout of 1.5 seconds a long
+artifact's anchor before the first may go on. One commit lands, or one session
+is given the artifact, and every other session gets a typed answer. At the default lock timeout of 1.5 seconds a long
 queue can also answer ``CasRetryable``; these tests wait longer, so they say
 nothing about how many writers the default settings serve.
 
@@ -16,11 +17,16 @@ from __future__ import annotations
 
 import os
 from collections.abc import Iterator
+from dataclasses import dataclass
+from typing import Any
 from uuid import UUID
 
 import pytest
 
 from ccs.adapters.claude_code.coordinator_server import session_to_agent_id
+from ccs.coordinator.postgres.registry import PostgresArtifactRegistry
+from ccs.coordinator.service import CoordinatorService
+from ccs.core.exceptions import OtherHolder
 from ccs.core.states import MESIState
 from ccs.core.types import ConflictDetail
 from tests.conformance import _pg_races as races
@@ -95,3 +101,43 @@ def test_fan_in_with_pessimistic_holder_all_losers_other_holder(store: races.Rac
     assert (landed.version, rows.version, invalidated) == (2, 2, [])
     assert (rows.content_hash, rows.writer, rows.won_versions) == ("from the holder", holder, [2])
     assert rows.refusals == refusals
+
+
+@dataclass(frozen=True)
+class _WriteIfFree:
+    """A coordinator of its own, asked for the artifact only if no other agent
+    holds it. Answers the holder that refused it, or None once it has it."""
+
+    artifact: UUID
+    agent: UUID
+
+    def __call__(self, ctx: Any, registry: PostgresArtifactRegistry) -> UUID | None:
+        ctx.delay()
+        try:
+            CoordinatorService(registry).write(agent_id=self.agent, artifact_id=self.artifact, if_unheld=True)
+        except OtherHolder as refused:
+            return refused.holder_agent_id
+        return None
+
+
+@pytest.mark.parametrize("count", [8, 16])
+def test_n_writers_that_ask_for_a_free_artifact_one_is_given_it(store: races.RaceStore, count: int) -> None:
+    """Half of the writers read version 1 first, and each asks through its own
+    coordinator. One is given the artifact, and every other is told which
+    writer has it and keeps no grant. The copies the readers held end with the
+    one grant."""
+    agents = _sessions(count)
+    readers = agents[: count // 2]
+    artifact = store.seed(MESIState.SHARED, readers)
+    before = store.rows(artifact)
+
+    answers = [answer.value for answer in races.race_behind(
+        store, races.anchor_of(store, artifact), [_WriteIfFree(artifact, agent) for agent in agents]
+    )]
+
+    (won,) = [place for place, answer in enumerate(answers) if answer is None]
+    winner = agents[won]
+    assert answers == [None if agent == winner else winner for agent in agents]
+    rows = store.rows(artifact)
+    assert rows.states == {**dict.fromkeys(readers, "INVALID"), winner: "EXCLUSIVE"}
+    assert (rows.version, rows.generation, rows.refusals) == (1, before.generation, {})

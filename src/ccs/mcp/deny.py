@@ -13,10 +13,10 @@ first deliverable, built and tested before any tool binding.
 Two input types (plan §"Deny reason-flow"):
 
 - **Type A** — typed adapter exceptions, matched by EXACT ``type(exc)`` and read
-  via the ``.reason`` constant carried on the exception class — or, for the two
+  via the ``.reason`` constant carried on the exception class — or, for the
   types that carry the coordinator's reason per INSTANCE (``CasVersionConflict``,
-  ``CallerPrincipalRefused``), by that reason's exact membership in its
-  vocabulary. The split-pair read refusal also carries a reason per instance
+  ``CallerPrincipalRefused``, ``CommitEpochRefused``), by that reason's exact
+  membership in its vocabulary. The split-pair read refusal also carries a reason per instance
   (``split_pair``, #264), but it is the client's own name for one kind of
   ``StaleView``, not a coordinator reason, so it is answered by the class
   constant like every other ``StaleView``. The exception
@@ -67,6 +67,7 @@ from mcp.types import CallToolResult, TextContent
 
 from ccs.core.exceptions import (
     CALLER_PRINCIPAL_REASONS,
+    CAS_UNISSUABLE_REASON,
     COORDINATOR_UNAVAILABLE_REASON,
     EFFECT_ALREADY_CONFIRMED_REASON,
     EFFECT_ALREADY_SETTLED_REASON,
@@ -80,6 +81,8 @@ from ccs.core.exceptions import (
     EFFECT_RECONCILER_INVALID_KIND,
     EFFECT_RECONCILER_ONLY_REASON,
     EFFECT_RECORD_UNSUPPORTED_REASON,
+    EPOCH_REQUIRED_REASON,
+    EPOCH_STALE_REASON,
     HANDOFF_ENDED_REASON,
     HANDOFF_IN_FLIGHT_REASON,
     HANDOFF_NOT_GIVER_REASON,
@@ -98,9 +101,11 @@ from ccs.core.exceptions import (
     VERSION_MISMATCH_REASON,
     CallerPrincipalRefused,
     CasRetriesExhausted,
+    CasUnissuable,
     CasVersionConflict,
     CoherenceDirRefused,
     CoherenceError,
+    CommitEpochRefused,
     CommitLanding,
     CommitPreempted,
     CommitUnconfirmed,
@@ -116,6 +121,7 @@ from ccs.core.exceptions import (
     StaleView,
     ViewWedged,
     WorkspacePathRefused,
+    _epoch_fields,
     _generation_pair_fields,
 )
 
@@ -403,6 +409,46 @@ COMMIT_UNCONFIRMED_NEXT_STEP = (
     "only if it is absent there. If swg_read is refused, follow that refusal."
 )
 
+# A commit that names a value this coordinator has no record of giving out.
+CAS_UNISSUABLE_NEXT_STEP = (
+    "Nothing was written. This server's view of the file did not come from the store as this "
+    "coordinator serves it now, so the same call gets the same answer. Do not send it again, and do not "
+    "write the path by any other route. Report the detail to your user or host, and go on only when "
+    "they tell you to."
+)
+
+# A swg_write whose bytes are on disk and whose commit the coordinator refused
+# over the epoch it names. The file is as after a preempted write, and nothing
+# says that nobody else wrote it, so the words wait out an open edit, end that
+# wait on a read that returns another agent's content, and have a loss reported
+# before the bytes are recorded. A read that returns this agent's own change does
+# not end it: on a path that is not enforced those bytes may be unrecorded. The
+# shipped server cannot meet this: it speaks only to a coordinator on its own
+# machine, which asks for no epoch.
+WRITE_EPOCH_REFUSED_NEXT_STEP = (
+    "Your content is in the file on disk, but the coordinator did not record it: it could not take "
+    "this session's view of the file as current. Do not send this write again yet. If a swg_read in "
+    "the steps below returns content without your change, merge your change into it and "
+    "swg_write_cas at the version that read returned. If your change is in it, that may be your own "
+    "unrecorded content: go on as if that read had been refused. First, "
+    + _WAIT_FOR_AN_OPEN_EDIT
+    + "call swg_reacquire on the path and look for your change in what it returns. If your change is "
+    "not in it, merge your change into it and swg_write that once. If your change is in it, even "
+    "beside newer changes, tell your user or host that another agent's change to this path at about "
+    "that time may be lost, since your content may have replaced it; then swg_write what "
+    "swg_reacquire returned once, which records it. If the same answer comes back, stop and report "
+    "the detail to your user or host."
+)
+
+# The same, where the store never gave the named epoch out. A read answers from
+# that store too, so no route of this server is known to be safe.
+WRITE_EPOCH_UNISSUABLE_NEXT_STEP = (
+    "Your content is in the file on disk, but the coordinator did not record it: this server's view "
+    "of the file did not come from the store as this coordinator serves it now. It may have replaced "
+    "another agent's change: say so in your report. Do not write the path again by any route. Report "
+    "the detail to your user or host, and go on only when they tell you to."
+)
+
 # A failure no row recognises, on any tool: a read, a write, a transfer, an
 # effect call.
 INTERNAL_ERROR_NEXT_STEP = (
@@ -429,6 +475,7 @@ _TERMINALS: dict[type, _Terminal] = {
         CommitUnconfirmed.reason, "read_then_retry", False, COMMIT_UNCONFIRMED_NEXT_STEP
     ),
     CasRetriesExhausted: _Terminal(CasRetriesExhausted.reason, "stop", False, CAS_EXHAUSTED_NEXT_STEP),
+    CasUnissuable: _Terminal(CasUnissuable.reason, "stop", False, CAS_UNISSUABLE_NEXT_STEP),
     InternalConcurrencyError: _Terminal(
         InternalConcurrencyError.reason, "none", False, INTERNAL_ERROR_NEXT_STEP
     ),
@@ -658,10 +705,10 @@ HANDOFF_PARTIAL_TRANSFER_LEAD = (
 )
 
 
-# A CAS refusal is four different terminals wearing one exception type. The
+# A CAS refusal is six different terminals wearing one exception type. The
 # recover verb is what the agent acts on, so it is keyed on the coordinator's
 # reason rather than on the exception class. ``version_mismatch`` keeps its
-# existing contract exactly; the other three used to inherit it and send the
+# existing contract exactly; three others used to inherit it and send the
 # caller to re-merge, which cannot make progress on any of them.
 _CAS_TERMINALS: dict[str, _Terminal] = {
     VERSION_MISMATCH_REASON: _Terminal(
@@ -681,6 +728,24 @@ _CAS_TERMINALS: dict[str, _Terminal] = {
     OCC_CALLER_TRANSIENT_REASON: _Terminal(
         OCC_CALLER_TRANSIENT_REASON, "reacquire", False
     ),
+    # The commit names an old coordinator epoch, or none. A read alone does not
+    # always bring a current one: once a peer has opened an edit of the path, the
+    # coordinator refuses this session's read of it, and a refused read carries
+    # none. After a reacquire it does, and the next commit then waits for that
+    # peer instead of writing over it.
+    EPOCH_STALE_REASON: _Terminal(EPOCH_STALE_REASON, "reacquire_and_reread", False),
+    EPOCH_REQUIRED_REASON: _Terminal(EPOCH_REQUIRED_REASON, "reacquire_and_reread", False),
+}
+
+# A plain write refused over the epoch it names, keyed the same way.
+_WRITE_EPOCH_TERMINALS: dict[str, _Terminal] = {
+    EPOCH_STALE_REASON: _Terminal(
+        EPOCH_STALE_REASON, "reacquire_and_reconcile", False, WRITE_EPOCH_REFUSED_NEXT_STEP
+    ),
+    EPOCH_REQUIRED_REASON: _Terminal(
+        EPOCH_REQUIRED_REASON, "reacquire_and_reconcile", False, WRITE_EPOCH_REFUSED_NEXT_STEP
+    ),
+    CAS_UNISSUABLE_REASON: _Terminal(CAS_UNISSUABLE_REASON, "stop", False, WRITE_EPOCH_UNISSUABLE_NEXT_STEP),
 }
 
 # A caller-principal refusal is three terminals wearing one exception type,
@@ -749,7 +814,10 @@ def _result(terminal: _Terminal, detail: str, extra: dict | None = None) -> Call
 
 def _terminal_for(exc: BaseException) -> _Terminal:
     """``exc``'s row, by exact type; a refused reconciler file has its own
-    next step under the ``.coherence`` refusal's reason and verb."""
+    next step under the ``.coherence`` refusal's reason and verb, and a write
+    refused over its epoch goes by the reason it carries."""
+    if type(exc) is CommitEpochRefused:
+        return _WRITE_EPOCH_TERMINALS.get(exc.reason, _UNRECOGNIZED)
     if type(exc) is CoherenceDirRefused and exc.kind == EFFECT_RECONCILER_INVALID_KIND:
         return _RECONCILER_FILE_REFUSED
     return _TERMINALS.get(type(exc), _UNRECOGNIZED)
@@ -801,6 +869,8 @@ def deny_result(exc: BaseException) -> CallToolResult:
         # The two commit terminals add the refusal's lost token beside their
         # unchanged recover verb. Diagnostic only: it changes no recovery.
         extra = _generation_pair_fields(exc)
+    elif type(exc) is CommitEpochRefused:
+        extra = _epoch_fields(exc)
     return _result(terminal, str(exc), extra)
 
 

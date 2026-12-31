@@ -3406,9 +3406,10 @@ def test_the_giver_reason_is_never_in_the_cas_retry_set() -> None:
     from unittest.mock import MagicMock
 
     assert CoherentVolume._CAS_RETRY_REASONS == frozenset(
-        {"version_mismatch", "other_holder", "caller_in_transient_state", "stale_read_generation"}
+        {"version_mismatch", "other_holder", "caller_in_transient_state", "stale_read_generation",
+         "epoch_stale", "epoch_required"}
     )
-    assert len(CoherentVolume._CAS_RETRY_REASONS) == 4
+    assert len(CoherentVolume._CAS_RETRY_REASONS) == 6
     assert "handed_off" not in CoherentVolume._CAS_RETRY_REASONS
     stub = MagicMock(spec=CoherentVolume)
     stub._CAS_RETRY_REASONS = CoherentVolume._CAS_RETRY_REASONS
@@ -8031,6 +8032,44 @@ def test_a_pre_read_answer_with_nothing_usable_in_it_is_unreachable(
             vol.read(rel)
 
         assert rel not in vol._read_incarnations, "an unusable answer registered a view"
+    finally:
+        stop_coordinator(tmp_path)
+
+
+@pytest.mark.parametrize("read", [CoherentVolume.read, CoherentVolume.reacquire], ids=["read", "reacquire"])
+@pytest.mark.parametrize("raw", [b'["x"]', b'"busy"', b"true"], ids=["list", "text", "bool"])
+def test_a_degrade_read_answered_with_json_that_is_no_object_returns_the_bytes(
+    tmp_path: Path, fast_cfg: LifecycleConfig, monkeypatch: pytest.MonkeyPatch, raw: bytes, read: Callable,
+) -> None:
+    """A stranger on the port can answer anything. A degrade volume reads on,
+    and records no view for it."""
+    rel = "data/shared.txt"
+    _seed(tmp_path, content=b"v1")
+    vol = CoherentVolume(tmp_path, managed=("data/**",), on_error="degrade", config=fast_cfg)
+    try:
+        _answer_with_body(monkeypatch, "/hooks/pre-read", raw)
+
+        assert read(vol, rel) == b"v1"
+
+        assert rel not in vol._read_incarnations, "an unusable answer registered a view"
+    finally:
+        stop_coordinator(tmp_path)
+
+
+@pytest.mark.parametrize("raw", [b"[]", b'["x"]', b'"busy"', b"true"], ids=["empty", "list", "text", "bool"])
+def test_a_degrade_write_whose_commit_is_answered_with_json_that_is_no_object_stands(
+    tmp_path: Path, fast_cfg: LifecycleConfig, monkeypatch: pytest.MonkeyPatch, raw: bytes,
+) -> None:
+    rel = "data/shared.txt"
+    target = _seed(tmp_path, content=b"v1")
+    vol = CoherentVolume(tmp_path, managed=("data/**",), on_error="degrade", config=fast_cfg)
+    try:
+        assert vol.read(rel) == b"v1"
+        _answer_with_body(monkeypatch, "/hooks/post-edit", raw)
+
+        assert vol.write(rel, b"v2").path == rel
+
+        assert target.read_bytes() == b"v2"
     finally:
         stop_coordinator(tmp_path)
 

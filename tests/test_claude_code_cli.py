@@ -5102,7 +5102,7 @@ def test_no_detach_prints_a_backend_refusal_the_start_raises_after_the_cli_check
     which reads as "not in a git repository": it is printed, with exit 2."""
     checked: list[Path] = []
 
-    def pinned_after_the_check(root: Path) -> None:
+    def pinned_after_the_check(root: Path, _bind_host: str) -> None:
         checked.append(root)
         _pin_to_postgres(root)
 

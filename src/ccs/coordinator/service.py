@@ -16,7 +16,7 @@ import warnings
 from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
-from typing import Callable, Iterable, Iterator, Literal, Mapping, Optional, Sequence
+from typing import Callable, Collection, Iterable, Iterator, Literal, Mapping, Optional, Sequence
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from ccs.coordinator.retention import collectible_versions
@@ -48,6 +48,7 @@ from ccs.core.exceptions import (
     CHECKPOINT_NOT_A_MEMBER_REASON,
     CURRENT_VERSION_REASON,
     EPOCH_MISMATCH_REASON,
+    EPOCH_REFUSAL_REASONS,
     FUTURE_VERSION_REASON,
     HANDOFF_NOT_GIVER_REASON,
     HANDOFF_NOT_LIVE_REASON,
@@ -76,8 +77,8 @@ from ccs.core.exceptions import (
     CheckpointUnknown,
     CoherenceError,
     CommitLanding,
-    CommitNotAllowed,
     EffectRecordUnsupported,
+    EpochRefused,
     ForgetRefused,
     GiverFenced,
     LivenessSourceMismatch,
@@ -111,6 +112,7 @@ from ccs.core.types import (
     EffectSettled,
     EffectSettleRefused,
     EndedReads,
+    EpochClaim,
     FetchRequest,
     FetchResponse,
     InvalidationSignal,
@@ -130,6 +132,7 @@ from ccs.core.types import (
 from .fold_merge import FOLD_MERGE_PREEMPTER_ID, FOLD_MERGE_TRIGGER, index_key_of
 from .liveness_clock import liveness_store, stamps_are_caller_ticks
 from .registry_protocol import (
+    INVALIDATION_MARKS,
     RELEASE_TRIGGER,
     SWEEP_NO_GRANT_TIME,
     SWEEP_RECLAIM_TRIGGERS,
@@ -138,14 +141,20 @@ from .registry_protocol import (
     CheckpointMember,
     CheckpointRecord,
     EffectRecordStore,
+    GrantNotHeld,
+    HeldCommitRequest,
+    HeldCommitStore,
     LivenessSweepStore,
     LivenessThresholds,
     RegistryBase,
     SqliteExtended,
     TransferRecord,
     TransferRequest,
+    WriteAcquireStore,
+    WriteRequest,
 )
 from .sqlite_registry import row_registration
+from .store_steps import epoch_argument, held_commit_store, refuse_outlived_epoch, write_acquire_store
 
 # The write-claim states, as one membership set (mirrors the registries' _M_OR_E_STATES).
 _M_OR_E_STATES: frozenset[MESIState] = frozenset({MESIState.MODIFIED, MESIState.EXCLUSIVE})
@@ -504,6 +513,7 @@ class _BasisWrite:
     size_tokens: int | None
     issued_at_tick: int
     landing_claim: LandingClaim | None = None
+    epoch_claim: EpochClaim | None = None
 
 
 @dataclass(frozen=True)
@@ -1175,11 +1185,15 @@ class CoordinatorService:
             # The ceiling reads THIS, not the heartbeat lease, so a live-heartbeat
             # session past the ceiling is still reaped (threat-model #3).
             self._session_created[session_token] = created_at_tick
+            # Read again under the hold: a registry whose store moves the epoch
+            # reads it as it takes the cut, and after the hold another request
+            # may have read a later one, which must not mark this cut.
+            epoch = self.registry.coordinator_epoch
         retain_versions, _policy = self.registry.retention_meta()
         return SnapshotSession(
             session_token=session_token,
             cut=result,
-            coordinator_epoch=self.registry.coordinator_epoch,
+            coordinator_epoch=epoch,
             retain_versions=retain_versions,
         )
 
@@ -1389,6 +1403,7 @@ class CoordinatorService:
         size_tokens: int | None = None,
         issued_at_tick: int = 0,
         abort: threading.Event | None = None,
+        epoch_claim: EpochClaim | None = None,
     ) -> tuple[Artifact, list[InvalidationSignal]] | ConflictDetail | SessionCommitRejection:
         """Validate one artifact's commit against its PINNED version via the
         shipped ``commit_cas`` — the single-artifact OCC commit from a snapshot
@@ -1470,6 +1485,8 @@ class CoordinatorService:
                 registry write lock instead of landing as a phantom write after the
                 caller already got a degraded response. ``None`` for in-process
                 callers with no watchdog.
+            epoch_claim: The coordinator epoch the commit names, as
+                :meth:`commit_cas` takes it.
 
         Returns:
             ``(updated_artifact, signals)`` on a WIN, a :class:`ConflictDetail` on a
@@ -1546,6 +1563,7 @@ class CoordinatorService:
             content=content,
             abort=abort,
             caller=caller,
+            epoch_claim=epoch_claim,
         )
 
     def _validate_session_owner(
@@ -2200,6 +2218,7 @@ class CoordinatorService:
         abort: threading.Event | None = None,
         deadline: float | None = None,
         landing_claim: LandingClaim | None = None,
+        epoch_claim: EpochClaim | None = None,
     ) -> BasisCommitResult:
         """Compare-and-swap ``target`` only while every member of ``basis``
         is still what the caller read.
@@ -2235,7 +2254,8 @@ class CoordinatorService:
         won, nothing runs (``WatchdogAbandoned``).
 
         ``landing_claim`` marks a win for the commit-landing check, inside the
-        same hold, as :meth:`commit_cas` does."""
+        same hold, as :meth:`commit_cas` does. ``epoch_claim`` is the coordinator
+        epoch the commit names, as :meth:`commit_cas` takes it."""
         registration_required = resolve is None
         members = _validated_basis(basis, registration_required=registration_required)
         compared = _with_target(
@@ -2250,6 +2270,7 @@ class CoordinatorService:
             size_tokens=size_tokens,
             issued_at_tick=issued_at_tick,
             landing_claim=landing_claim,
+            epoch_claim=epoch_claim,
         )
         with self._basis_hold(abort=abort, deadline=deadline):
             resolved = self._resolve_basis(compared, resolve)
@@ -2277,6 +2298,7 @@ class CoordinatorService:
             size_tokens=write.size_tokens,
             content=write.content,
             tick=write.issued_at_tick,
+            **epoch_argument(self.registry, write.epoch_claim),
         )
         if isinstance(result, BasisMoved):
             return BasisCommitResult(_rederive(_moved_in_transaction(resolved, result.moved)))
@@ -2656,8 +2678,11 @@ class CoordinatorService:
         another composite holding it EXCLUSIVE or MODIFIED refuses the write
         with :class:`OtherHolder`, and nothing changes. The check runs inside
         the same hold as the grant, so two such writers never both win, among
-        the writers of this one service: a second read-write registry on the
-        same store is outside that hold.
+        the writers of this one service. On a registry whose store takes a
+        write in one call
+        (:class:`~ccs.coordinator.registry_protocol.WriteAcquireStore`) the
+        store makes every check but the commit-landing one, the grant and the
+        label together, so that also holds between services on one store.
 
         ``editor_probe`` is the writer's probe of its file, taken outside the
         hold, or :class:`ProbeFailed`; ``None`` (the default) skips the
@@ -2672,7 +2697,8 @@ class CoordinatorService:
         failed probe shows nothing, and a mark whose committer's probe failed
         is lifted by no probe); ``COMMIT_LANDING_TTL_SEC`` passes since it was
         set. The refusal's ``expires_in_sec`` is the whole-second ceiling of
-        the time left.
+        the time left. The marks are this service's own, so a commit that is
+        landing through another one is not seen.
 
         Returns the invalidation signals as a :class:`WriteSignals`, a list.
         Its ``commit_landing_expired_admit`` is True when this admit passed a
@@ -2702,8 +2728,16 @@ class CoordinatorService:
         if_unheld: bool = False,
         editor_probe: FileProbe | ProbeFailed | None = None,
     ) -> WriteSignals:
-        artifact = self._require_artifact(artifact_id)
         identity = caller if caller is not None else agent_id
+        store = write_acquire_store(self.registry)
+        if store is not None:
+            request = WriteRequest(
+                artifact_id=artifact_id, agent_id=agent_id, identity=identity, if_unheld=if_unheld,
+                issued_at_tick=issued_at_tick,
+            )
+            landing = self._check_landing_before_the_store(request, editor_probe)
+            return self._write_in_the_store(store, request, landing)
+        artifact = self._require_artifact(artifact_id)
         # Before the acquire: a giver's re-acquire must never invalidate
         # the successor's read and then meet it as another holder. Every row
         # of the fold bucket, since the acquire demotes the writers of all.
@@ -2719,11 +2753,8 @@ class CoordinatorService:
             # Before the first state write, so a refusal changes nothing,
             # transfer labels included.
             self._refuse_other_holder(artifact_id, agent_id)
-        # Every refusal has passed. Only an admit drops the lifted marks, so
-        # one the bound lifted is still there for the next admit to count if
-        # this write was refused.
-        for row_id in landing.lifted:
-            del self._commit_landing_marks[row_id]
+        # Every refusal has passed.
+        self._drop_lifted_marks(landing)
         self.registry.set_agent_transient(
             artifact_id,
             agent_id,
@@ -2738,7 +2769,7 @@ class CoordinatorService:
         for peer_id, state in self.registry.get_state_map(artifact_id).items():
             if peer_id == agent_id or state == MESIState.INVALID:
                 continue
-            transient = _invalidation_transient_for_state(state)
+            transient = INVALIDATION_MARKS.get(state)
             if transient is not None:
                 self.registry.set_agent_transient(
                     artifact_id,
@@ -2764,6 +2795,34 @@ class CoordinatorService:
         self._label_live_transfer(admitted, identity)
         return WriteSignals(signals, commit_landing_expired_admit=landing.expired)
 
+    def _check_landing_before_the_store(
+        self, request: WriteRequest, editor_probe: FileProbe | ProbeFailed | None
+    ) -> _LandingCheck:
+        """The commit-landing check ahead of a write the store decides. Its
+        marks are in this process, so the store cannot make it. With a mark to
+        check, the giver of a live handoff is refused here first, so it is told
+        so whichever refusal comes; the store judges it again. Changes nothing.
+        Caller holds the abort guard."""
+        if editor_probe is None or not self._commit_landing_marks:
+            return _LandingCheck()
+        artifact = self._require_artifact(request.artifact_id)
+        self._refuse_handed_off_giver(request.artifact_id, request.identity)
+        return self._refuse_commit_landing(artifact, request.identity, editor_probe)
+
+    def _write_in_the_store(
+        self, store: WriteAcquireStore, request: WriteRequest, landing: _LandingCheck
+    ) -> WriteSignals:
+        """Take the artifact by the store's one call. Caller holds the abort
+        guard, which keeps this process's calls apart; the store keeps every
+        other's."""
+        try:
+            grant = store.acquire_write(request)
+        except KeyError:
+            raise CoherenceError(f"artifact_not_found artifact={request.artifact_id}") from None
+        self._drop_lifted_marks(landing)
+        signals = _signals_of_ended(request, grant.ended, new_version=grant.version)
+        return WriteSignals(signals, commit_landing_expired_admit=landing.expired)
+
     def upgrade(
         self,
         *,
@@ -2785,6 +2844,7 @@ class CoordinatorService:
         size_tokens: int | None = None,
         abort: threading.Event | None = None,
         caller: UUID | None = None,
+        epoch_claim: EpochClaim | None = None,
     ) -> tuple[Artifact, list[InvalidationSignal]]:
         """Commit modified content under the A6 abort guard (see _commit_impl).
 
@@ -2793,7 +2853,13 @@ class CoordinatorService:
         body must pass the hash of the bytes it committed.
 
         ``caller`` is the caller's session-level identity; ``None``
-        compares ``agent_id`` itself."""
+        compares ``agent_id`` itself. ``epoch_claim`` is the coordinator epoch
+        the commit names, as :meth:`commit_cas` takes it.
+
+        On a registry whose store takes such a commit in one call
+        (:class:`~ccs.coordinator.registry_protocol.HeldCommitStore`) the
+        store checks the grant, writes the version, ends the readers and marks
+        the writer together, so all of it landed or none did."""
         with self.registry.abort_guard(abort):
             return self._commit_impl(
                 agent_id=agent_id,
@@ -2803,6 +2869,7 @@ class CoordinatorService:
                 content_hash=content_hash,
                 size_tokens=size_tokens,
                 caller=caller,
+                epoch_claim=epoch_claim,
             )
 
     def _commit_impl(
@@ -2815,6 +2882,7 @@ class CoordinatorService:
         content_hash: str | None = None,
         size_tokens: int | None = None,
         caller: UUID | None = None,
+        epoch_claim: EpochClaim | None = None,
     ) -> tuple[Artifact, list[InvalidationSignal]]:
         """Commit modified content, increment version, and invalidate peers.
 
@@ -2833,52 +2901,52 @@ class CoordinatorService:
                 Retry-eligible: ``reacquire()`` / re-acquire, take a fresh read,
                 and re-commit; there is no built-in retry loop on this path
                 (unlike ``write_cas``).
+            CasRetryable: the store refused one call. Where it takes the
+                commit in one call, nothing landed; where the commit is several
+                calls, an earlier one may have. With the cause
+                ``commit_version_moved`` the version moved after this method
+                read it and the grant still stands; the caller may commit
+                again, and this method does not do it for the caller.
         """
         artifact = self._require_artifact(artifact_id)
-        self._refuse_handed_off_giver(artifact_id, caller if caller is not None else agent_id)
+        identity = caller if caller is not None else agent_id
+        store = held_commit_store(self.registry)
+        if store is not None:
+            updated = _next_version_of(artifact, _written_hash(content, content_hash), size_tokens)
+            request = HeldCommitRequest(
+                artifact_id=artifact_id,
+                agent_id=agent_id,
+                identity=identity,
+                expected_version=artifact.version,
+                content_hash=updated.content_hash,
+                size_tokens=updated.size_tokens,
+                issued_at_tick=issued_at_tick,
+            )
+            return updated, self._commit_in_the_store(store, request, epoch_claim)
+        self._refuse_handed_off_giver(artifact_id, identity)
         agent_state = self.registry.get_agent_state(artifact_id, agent_id)
         if agent_state not in {MESIState.EXCLUSIVE, MESIState.MODIFIED}:
             # Read under commit()'s abort_guard hold, the one this refusal is
             # decided in, so no reclaim or release can land between the state
             # check and the pair the refusal reports: the store has no other
             # writer, since a second read-write open is refused (#453, #364).
-            pair = {
-                "captured_generation": self.registry.get_read_generation(
-                    artifact_id, agent_id
+            raise GrantNotHeld(
+                artifact_id=artifact_id,
+                agent_id=agent_id,
+                state=agent_state,
+                generation_pair=(
+                    self.registry.get_read_generation(artifact_id, agent_id),
+                    self.registry.get_owner_generation(artifact_id),
                 ),
-                "owner_generation": self.registry.get_owner_generation(artifact_id),
-            }
-            reclamation = self.registry.get_last_reclamation(agent_id, artifact_id)
-            if reclamation is not None:
-                # On the clock the registry's stamps are on: the store's own
-                # where the store keeps the time.
-                trigger, reclaimed_at_tick = reclamation
-                raise CommitNotAllowed(
-                    f"commit_not_allowed agent={agent_id} artifact={artifact_id} "
-                    f"state={agent_state} reclaimed_by={trigger} at_tick={reclaimed_at_tick}",
-                    **pair,
-                )
-            raise CommitNotAllowed(
-                f"commit_not_allowed agent={agent_id} artifact={artifact_id} state={agent_state}",
-                **pair,
-            )
+                reclamation=self.registry.get_last_reclamation(agent_id, artifact_id),
+            ).refusal()
 
-        commit_hash = content_hash if content_hash is not None else compute_content_hash(content)
+        updated = _next_version_of(artifact, _written_hash(content, content_hash), size_tokens)
         self.registry.set_agent_transient(
             artifact_id,
             agent_id,
             TransientState.MWB,
             entered_tick=issued_at_tick,
-        )
-        next_version = artifact.version + 1
-        check_monotonic_version(artifact.version, next_version)
-        updated = Artifact(
-            id=artifact.id,
-            name=artifact.name,
-            version=next_version,
-            content_hash=commit_hash,
-            size_tokens=size_tokens if size_tokens is not None else artifact.size_tokens,
-            depends_on=artifact.depends_on,
         )
         try:
             self.registry.set_artifact_and_content(
@@ -2904,7 +2972,7 @@ class CoordinatorService:
         for peer_id, state in self.registry.get_state_map(artifact_id).items():
             if peer_id == agent_id or state == MESIState.INVALID:
                 continue
-            transient = _invalidation_transient_for_state(state)
+            transient = INVALIDATION_MARKS.get(state)
             if transient is not None:
                 self.registry.set_agent_transient(
                     artifact_id,
@@ -2918,7 +2986,7 @@ class CoordinatorService:
             signals.append(
                 InvalidationSignal(
                     artifact_id=artifact_id,
-                    new_version=next_version,
+                    new_version=updated.version,
                     issued_at_tick=issued_at_tick,
                     issuer_agent_id=agent_id,
                     victim_agent_id=peer_id,
@@ -2927,11 +2995,23 @@ class CoordinatorService:
             )
         self.registry.set_agent_state(
             artifact_id, agent_id, MESIState.MODIFIED,
-            trigger="commit", tick=issued_at_tick, content_hash=commit_hash,
+            trigger="commit", tick=issued_at_tick, content_hash=updated.content_hash,
         )
         self.registry.clear_agent_transient(artifact_id, agent_id)
         self._validate_single_writer(artifact_id)
         return updated, signals
+
+    def _commit_in_the_store(
+        self, store: HeldCommitStore, request: HeldCommitRequest, epoch_claim: EpochClaim | None
+    ) -> list[InvalidationSignal]:
+        """Commit under a write grant by the store's one call. Reads nothing
+        afterwards, so no fault can follow a commit that landed. Caller holds
+        the abort guard."""
+        try:
+            ended = store.commit_held(request, **epoch_argument(store, epoch_claim))
+        except KeyError:
+            raise CoherenceError(f"artifact_not_found artifact={request.artifact_id}") from None
+        return _signals_of_ended(request, ended, new_version=request.expected_version + 1)
 
     def commit_cas(
         self,
@@ -2946,6 +3026,7 @@ class CoordinatorService:
         abort: threading.Event | None = None,
         caller: UUID | None = None,
         landing_claim: LandingClaim | None = None,
+        epoch_claim: EpochClaim | None = None,
     ) -> tuple[Artifact, list[InvalidationSignal]] | ConflictDetail:
         """Optimistic-concurrency commit under the A6 abort guard (see _commit_cas_impl).
 
@@ -2955,7 +3036,12 @@ class CoordinatorService:
         ``landing_claim`` marks a win, inside the same hold, so that until
         its bytes reach the file another session's plain write that brings a
         probe is refused (see :meth:`write`). A newer win on the artifact
-        replaces the mark. Without a claim nothing is marked."""
+        replaces the mark. Without a claim nothing is marked.
+
+        ``epoch_claim`` is the coordinator epoch the commit names, and whether
+        one is required. It goes to a registry that declares that it compares
+        it (see :mod:`~ccs.coordinator.store_steps`). On any other a commit is
+        admitted whatever it names."""
         with self.registry.abort_guard(abort):
             return self._commit_cas_impl(
                 agent_id=agent_id,
@@ -2967,6 +3053,7 @@ class CoordinatorService:
                 content=content,
                 caller=caller,
                 landing_claim=landing_claim,
+                epoch_claim=epoch_claim,
             )
 
     def _commit_cas_impl(
@@ -2981,6 +3068,7 @@ class CoordinatorService:
         content: bytes | str | None = None,
         caller: UUID | None = None,
         landing_claim: LandingClaim | None = None,
+        epoch_claim: EpochClaim | None = None,
     ) -> tuple[Artifact, list[InvalidationSignal]] | ConflictDetail:
         """Optimistic-concurrency commit via an atomic version-checked CAS.
 
@@ -3053,6 +3141,7 @@ class CoordinatorService:
             size_tokens=size_tokens,
             content=content,
             tick=issued_at_tick,
+            **epoch_argument(self.registry, epoch_claim),
         )
 
         if isinstance(result, CasCorruption):
@@ -3146,6 +3235,7 @@ class CoordinatorService:
         abort: threading.Event | None = None,
         caller: UUID | None = None,
         landing_claims: Mapping[UUID, LandingClaim] | None = None,
+        epoch_claim: EpochClaim | None = None,
     ) -> tuple[MultiCommitResult, list[InvalidationSignal]] | MultiCommitConflict:
         """Atomic multi-artifact publish (SB-18) under the A6 abort guard.
 
@@ -3164,6 +3254,9 @@ class CoordinatorService:
         ``landing_claims`` maps a member's artifact id to its claim: a WIN
         marks each claimed member inside the same hold, as :meth:`commit_cas`
         marks its artifact. A member without a claim is not marked.
+
+        ``epoch_claim`` is the one coordinator epoch the whole batch names, as
+        :meth:`commit_cas` takes it.
         """
         with self.registry.abort_guard(abort):
             return self._commit_all_impl(
@@ -3172,6 +3265,7 @@ class CoordinatorService:
                 issued_at_tick=issued_at_tick,
                 caller=caller,
                 landing_claims=landing_claims or {},
+                epoch_claim=epoch_claim,
             )
 
     def _commit_all_impl(
@@ -3182,6 +3276,7 @@ class CoordinatorService:
         issued_at_tick: int = 0,
         caller: UUID | None = None,
         landing_claims: Mapping[UUID, LandingClaim],
+        epoch_claim: EpochClaim | None = None,
     ) -> tuple[MultiCommitResult, list[InvalidationSignal]] | MultiCommitConflict:
         if not writes:
             raise CoherenceError("commit_all requires a non-empty write-set")
@@ -3214,7 +3309,9 @@ class CoordinatorService:
             artifact_id: self.registry.get_state_map(artifact_id)
             for artifact_id in writes
         }
-        result = self.registry.commit_all(agent_id, writes, tick=issued_at_tick)
+        result = self.registry.commit_all(
+            agent_id, writes, tick=issued_at_tick, **epoch_argument(self.registry, epoch_claim)
+        )
 
         if isinstance(result, CasCorruption):
             raise CoherenceError(
@@ -3256,6 +3353,8 @@ class CoordinatorService:
         issued_at_tick: int = 0,
         abort: threading.Event | None = None,
         landing_claims: Mapping[UUID, LandingClaim] | None = None,
+        epoch_claim: EpochClaim | None = None,
+        must_be_new: Collection[UUID] = (),
     ) -> (
         tuple[MultiCommitResult, list[InvalidationSignal]]
         | MultiCommitConflict
@@ -3279,7 +3378,11 @@ class CoordinatorService:
         ``MultiCommitConflict``; corruption RAISES).
 
         ``landing_claims`` passes to :meth:`commit_all` unchanged: a claim
-        names the caller as committer, never the token-derived committer id.
+        names the caller as committer, never the token-derived committer id. So
+        does ``epoch_claim``. ``must_be_new`` names the members the caller means
+        to create: opening the session registered them, so the cut cannot say
+        whether anything was recorded for one, and the store looks again in the
+        step that commits (:class:`~ccs.core.types.CommitAllEntry`).
         """
         if not writes:
             raise CoherenceError("session_commit_all requires a non-empty write-set")
@@ -3307,6 +3410,7 @@ class CoordinatorService:
                 content_hash=compute_content_hash(content),
                 size_tokens=size_tokens,
                 content=content,
+                must_be_new=artifact_id in must_be_new,
             )
             for artifact_id, (content, size_tokens) in writes.items()
         }
@@ -3319,6 +3423,7 @@ class CoordinatorService:
             abort=abort,
             caller=caller,
             landing_claims=landing_claims,
+            epoch_claim=epoch_claim,
         )
 
     def create_workspace_checkpoint(
@@ -3669,6 +3774,7 @@ class CoordinatorService:
         writes: "Sequence[WorkspaceRestoreWrite]",
         issued_at_tick: int = 0,
         abort: threading.Event | None = None,
+        epoch_claim: EpochClaim | None = None,
     ) -> WorkspaceRegistrationResult:
         """Register a restore run's WRITTEN file members with the coordinator —
         all-or-nothing (WV plan Unit 5 / R4–R5).
@@ -3743,7 +3849,13 @@ class CoordinatorService:
            fingerprint. Checked before resolution on purpose: resolution mints
            an artifact on first observation, so a refused path the coordinator
            never saw must not get one.
-        4. The CLAIM — :meth:`RegistryBase.claim_checkpoint_registration`,
+        4. The coordinator epoch ``epoch_claim`` names, on a registry that
+           compares it: an old, a missing or an unknown one is refused before
+           the claim, which cannot be given back. The registry compares it once
+           more in the ``commit_all`` of step 3 above, which is the authority. A
+           registration with nothing to commit gets this look alone. A caller in
+           this process names none, and none is required of it.
+        5. The CLAIM — :meth:`RegistryBase.claim_checkpoint_registration`,
            atomic first-claim-wins. A loser of a concurrent race (both passed
            step 2) is refused ``already_registered`` here, still before any
            resolution. The claim is sticky: a registration that then HELDs
@@ -3762,6 +3874,10 @@ class CoordinatorService:
             CheckpointUnknown: ``checkpoint_id`` names no persisted manifest.
             CheckpointRegistrationRefused: one of the four typed reasons above
                 (``reason`` matched by identity); nothing resolved or minted.
+            EpochRefused, CasUnissuable: the coordinator epoch ``epoch_claim``
+                names was refused, before the claim or in the commit. No version
+                moved; in the commit, reads the registration had already ended
+                stay ended, and nothing counts them.
             ValueError: blank/duplicate member paths or a blank fingerprint
                 (caller bugs, refused before any resolution). Two spellings
                 that resolve to one row are duplicates.
@@ -3787,7 +3903,7 @@ class CoordinatorService:
                 )
             seen.add(member_key)
         retry_of_own = self._claim_workspace_registration(
-            record, controller, entries, abort=abort
+            record, controller, entries, abort=abort, epoch_claim=epoch_claim
         )
         if not entries:
             return WorkspaceRegistrationResult(
@@ -3846,8 +3962,10 @@ class CoordinatorService:
             writes=batch,
             issued_at_tick=issued_at_tick,
             abort=abort,
+            epoch_claim=epoch_claim,
         )
         if isinstance(out, MultiCommitConflict):
+            self._raise_epoch_refusal(out)
             # All-or-nothing HELD: nothing committed. Typed per-path
             # reasons — stale_read_generation is the fence rejecting a
             # superseded controller's late apply.
@@ -3888,6 +4006,18 @@ class CoordinatorService:
             retry_of_own_registration=retry_of_own,
         )
 
+    @staticmethod
+    def _raise_epoch_refusal(conflict: MultiCommitConflict) -> None:
+        """Raise a batch's refusal over the coordinator epoch as the look before
+        the claim does, so a caller sees one form. It is about the one number
+        the batch names, and is decided when every member's own checks passed,
+        so any member tells it."""
+        for detail in conflict.per_artifact.values():
+            if detail.reason in EPOCH_REFUSAL_REASONS:
+                raise EpochRefused(
+                    detail.reason, named_epoch=detail.named_epoch, store_epoch=detail.store_epoch
+                )
+
     def _end_reads_of_unrecorded_writes(
         self,
         checkpoint_id: str,
@@ -3919,9 +4049,11 @@ class CoordinatorService:
         entries: "Sequence[WorkspaceRestoreWrite]",
         *,
         abort: threading.Event | None = None,
+        epoch_claim: EpochClaim | None = None,
     ) -> bool:
         """The #191 pre-resolution gate of :meth:`register_workspace_restore`:
-        receiver, prior claim, membership + fingerprint, then the atomic claim.
+        receiver, prior claim, membership + fingerprint, the coordinator epoch,
+        then the atomic claim.
 
         Returns ``True`` when ``controller`` already held the claim before this
         call (a retry of its own registration), ``False`` when this call made
@@ -3958,6 +4090,7 @@ class CoordinatorService:
                 CHECKPOINT_FINGERPRINT_MISMATCH_REASON,
                 member_paths=mismatched,
             )
+        refuse_outlived_epoch(self.registry, epoch_claim)
         with self.registry.abort_guard(abort):
             holder, newly_claimed = self.registry.claim_checkpoint_registration(
                 checkpoint_id, controller
@@ -4058,7 +4191,7 @@ class CoordinatorService:
 
     # ------------------------------------------------------------------
     # Targeted grant handoff (#185): transfer, accept, decline and
-    # withdraw; the giver fence every write path consults; and the
+    # withdraw; the giver fence the write paths here consult; and the
     # completion or overtake an admitted acquire or win records.
     # ------------------------------------------------------------------
 
@@ -4135,9 +4268,11 @@ class CoordinatorService:
         return self._settle_transfer(_WITHDRAW, artifact_id=artifact_id, caller=caller, abort=abort)
 
     def live_handoff_given_by(self, artifact_id: UUID, identity: UUID) -> TransferRecord | None:
-        """The giver predicate, the one read every write path consults: the
-        live transfer record of ``artifact_id`` whose giver is ``identity``, or
-        ``None``.
+        """The giver predicate, the one read the write paths of this service
+        consult: the live transfer record of ``artifact_id`` whose giver is
+        ``identity``, or ``None``. A registry whose store takes a write or the
+        commit under it in one call (``WriteAcquireStore``, ``HeldCommitStore``)
+        applies the same rule there itself, so a change here is made there too.
 
         Present-record, like the read-generation fence's admit-on-absent: a path
         with NO record fences nobody, so a plain optimistic writer is never
@@ -4234,6 +4369,13 @@ class CoordinatorService:
                 expires_in_sec = math.ceil(bound - (now - mark.set_at))
                 raise CommitLanding(artifact.name, mark.version, expires_in_sec)
         return _LandingCheck(tuple(lifted), expired)
+
+    def _drop_lifted_marks(self, landing: _LandingCheck) -> None:
+        """Drop the marks an admitted write passed. Only an admit drops them,
+        so one the bound lifted is still there for the next admit to count if a
+        write was refused."""
+        for row_id in landing.lifted:
+            del self._commit_landing_marks[row_id]
 
     def _fold_bucket_peers(self, artifact_id: UUID) -> list[UUID]:
         """The artifact's fold-bucket siblings; none on a registry that keeps
@@ -4990,16 +5132,6 @@ def _landing_shown(
     )
 
 
-def _invalidation_transient_for_state(state: MESIState) -> TransientState | None:
-    if state == MESIState.SHARED:
-        return TransientState.SIA
-    if state == MESIState.EXCLUSIVE:
-        return TransientState.EIA
-    if state == MESIState.MODIFIED:
-        return TransientState.MSA
-    return None
-
-
 def _cas_corruption(
     agent_id: UUID, artifact_id: UUID, expected_version: int, result: CasCorruption
 ) -> CoherenceError:
@@ -5074,6 +5206,41 @@ def _with_target(
             "registration or content hash"
         )
     return members
+
+
+def _written_hash(content: str, content_hash: str | None) -> str:
+    """The hash a commit under a write grant records: the one it was given,
+    else that of its content."""
+    return content_hash if content_hash is not None else compute_content_hash(content)
+
+
+def _next_version_of(artifact: Artifact, content_hash: str, size_tokens: int | None) -> Artifact:
+    """The artifact as a commit on top of it leaves it. Its size stays when
+    the commit names none."""
+    next_version = artifact.version + 1
+    check_monotonic_version(artifact.version, next_version)
+    size = size_tokens if size_tokens is not None else artifact.size_tokens
+    return replace(artifact, version=next_version, content_hash=content_hash, size_tokens=size)
+
+
+def _signals_of_ended(
+    request: WriteRequest | HeldCommitRequest,
+    ended: Iterable[tuple[UUID, MESIState]],
+    *,
+    new_version: int,
+) -> list[InvalidationSignal]:
+    """One signal for each copy the store ended for ``request``."""
+    return [
+        InvalidationSignal(
+            artifact_id=request.artifact_id,
+            new_version=new_version,
+            issued_at_tick=request.issued_at_tick,
+            issuer_agent_id=request.agent_id,
+            victim_agent_id=ended_id,
+            victim_state=state,
+        )
+        for ended_id, state in ended
+    ]
 
 
 def _commit_hash(content: bytes | str | None, content_hash: str | None) -> str:
@@ -5188,4 +5355,6 @@ def _target_refusal(path: str, detail: ConflictDetail) -> TargetRefusal:
         current_version=detail.current_version,
         captured_generation=detail.captured_generation,
         owner_generation=detail.owner_generation,
+        named_epoch=detail.named_epoch,
+        store_epoch=detail.store_epoch,
     )

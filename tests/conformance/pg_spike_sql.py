@@ -162,14 +162,14 @@ def build_out_of_anchor_sweep_ddl(schema: str) -> str:
 # (artifact, agent, expected_version, content_hash, commit_token)
 ARBITRATE_SQL = (
     f"SELECT outcome, current_version "
-    f"FROM {SPIKE_SCHEMA}.{ARBITRATION_FUNCTION}('{SPIKE_TENANT}', %s, %s, %s, %s, %s)"
+    f"FROM {SPIKE_SCHEMA}.{ARBITRATION_FUNCTION}('{SPIKE_TENANT}', %s, %s, %s, %s, %s, NULL, NULL, false)"
 )
 
 # Same signature against the teeth-check mutant (grant leg removed).
 # (artifact, agent, expected_version, content_hash, commit_token)
 MUTANT_ARBITRATE_SQL = (
     f"SELECT outcome, current_version "
-    f"FROM {SPIKE_SCHEMA}.{MUTANT_FN_NAME}('{SPIKE_TENANT}', %s, %s, %s, %s, %s)"
+    f"FROM {SPIKE_SCHEMA}.{MUTANT_FN_NAME}('{SPIKE_TENANT}', %s, %s, %s, %s, %s, NULL, NULL, false)"
 )
 
 # (artifact, agent, state). The store applies the transition rules itself: a

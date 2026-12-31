@@ -55,7 +55,7 @@ class ConflictDetail:
 
     Returned (never raised) by the registry ``commit_cas`` primitive and the
     service ``commit_cas`` orchestration when a compare-and-swap loses the
-    race (OCC write API, plan R2 / R-OCC-2). The three retry-eligible reasons:
+    race. The retry-eligible reasons:
 
     - ``"version_mismatch"`` — the caller's ``expected_version`` is *behind*
       the registry's current version (another writer committed first). Two
@@ -70,8 +70,13 @@ class ConflictDetail:
       catches this; version-CAS cannot (the version is unchanged on a
       no-successor reclaim). An absent read_generation is NOT this conflict
       (a plain OCC writer is arbitrated by version-CAS).
+    - ``"epoch_stale"`` / ``"epoch_required"`` — the coordinator epoch the
+      commit names is behind the store's, or it names none where one is
+      required. Decided last, when every other check has passed. Only a
+      registry that declares that it compares the number returns either
+      (``compares_coordinator_epoch``): the Postgres registry does.
 
-    Both are retry-eligible (re-read → recompute → retry). ``current_version``
+    All are retry-eligible (re-read → recompute → retry). ``current_version``
     is the registry's authoritative version at the point the conflict was
     detected, so the caller can re-seed its retry. Corruption
     (``expected_version > current``) is signalled separately (it is never a
@@ -87,12 +92,20 @@ class ConflictDetail:
     Keyword-only so positional construction is unchanged; out of repr so a
     message that embeds one is unchanged; compared, so an exact assertion
     sees a dropped or over-filled pair.
+
+    ``named_epoch`` and ``store_epoch`` are the coordinator epoch the commit
+    named, ``None`` when it named none, and the store's own, both in decimal.
+    Only the two epoch reasons carry them, in the same way.
     """
 
-    reason: Literal["version_mismatch", "other_holder", "stale_read_generation"]
+    reason: Literal[
+        "version_mismatch", "other_holder", "stale_read_generation", "epoch_stale", "epoch_required"
+    ]
     current_version: int
     captured_generation: Optional[int] = field(default=None, kw_only=True, repr=False)
     owner_generation: Optional[int] = field(default=None, kw_only=True, repr=False)
+    named_epoch: Optional[str] = field(default=None, kw_only=True, repr=False)
+    store_epoch: Optional[str] = field(default=None, kw_only=True, repr=False)
 
 
 @dataclass(frozen=True)
@@ -110,6 +123,19 @@ class CasCorruption:
     """
 
     current_version: int
+
+
+@dataclass(frozen=True)
+class EpochClaim:
+    """What a commit says about the coordinator epoch of the view it rests on.
+
+    ``token`` is the number the client was answered with and sent back, as it
+    arrived, or ``None`` when it sent none. ``required`` is the coordinator's
+    own rule, never the request's: whether a commit without one is refused.
+    Handed only to a registry that declares that it compares the two."""
+
+    token: Optional[str] = None
+    required: bool = False
 
 
 @dataclass(frozen=True)
@@ -163,12 +189,18 @@ class CommitAllEntry:
     commit_all). The per-artifact analog of ``commit_cas``'s keyword args —
     a single-shot version-checked comparand the caller supplies; the primitive
     NEVER re-reads or re-derives it (the split-comparand discipline).
+
+    ``must_be_new`` says that the artifact may have no recorded content yet. A
+    version cannot say it: a path is registered at version 1 without content,
+    and the first content recorded for it leaves the version at 1. The member
+    is refused as a ``version_mismatch`` once the row has any.
     """
 
     expected_version: int
     content_hash: str
     size_tokens: int | None = None
     content: bytes | str | None = None
+    must_be_new: bool = False
 
 
 @dataclass(frozen=True)
@@ -258,8 +290,10 @@ class VersionedContent:
       on the success surface because forensic consumers need it (omitting it
       would bake a surface change into the first consumer's contract) and it is
       also the T-expiry reference.
-    - ``coordinator_epoch`` is the store's epoch, stamped on every answer so a
-      consumer can pin which store-incarnation served the bytes.
+    - ``coordinator_epoch`` is the epoch the registry answered under, stamped
+      on every answer: a random label of the store on SQLite and in memory, and
+      on Postgres the tenant's number, which only rises and does not name the
+      store.
 
     The current version is never served here (``read_at_version`` rejects
     ``version == current`` with ``current_version``): this is a HISTORY surface.
@@ -295,10 +329,10 @@ class VersionedReadRejection:
       point the reason was decided, or ``None`` when it genuinely cannot be known
       (``unknown_artifact`` — there is no current version for a missing
       artifact). The single-scope read means a racing commit cannot mislabel it.
-    - ``coordinator_epoch`` is the store's epoch — ALWAYS populated (``str``,
-      never ``None``): the registry always has one, even for ``unknown_artifact``
-      (the artifact may be missing; the store is not), so every rejection tells
-      the consumer which store answered.
+    - ``coordinator_epoch`` is the epoch the registry answered under, as on
+      :class:`VersionedContent` — ALWAYS populated (``str``, never ``None``): the
+      registry always has one, even for ``unknown_artifact`` (the artifact may be
+      missing; the store is not).
     """
 
     reason: str
@@ -339,11 +373,9 @@ class SnapshotSession:
     - ``cut`` is the pinned version-vector ``{artifact_id: version}`` — the
       consistent cut, one entry per read-set member, captured atomically. This is
       the load-bearing inspectable surface (see the R11 note above).
-    - ``coordinator_epoch`` is the store's epoch, stamped to mirror
-      :class:`VersionedContent` / :class:`VersionedReadRejection` so a consumer
-      can pin which store-incarnation captured the cut (a durable sqlite session
-      survives restart only within the same epoch; an in-memory session does
-      not survive at all — R6).
+    - ``coordinator_epoch`` is the epoch the cut was captured under, as on
+      :class:`VersionedContent` (a durable sqlite session survives restart only
+      within the same epoch; an in-memory session does not survive at all — R6).
     - ``retain_versions`` is the deployment branch indicator: ``True`` when the
       store retains bodies durably (the LAZY serve branch — Unit 3 serves pinned
       bytes from ``artifact_versions``); ``False`` for the ``content=None`` /
@@ -388,9 +420,8 @@ class DataPlaneDeferredRead:
       (the artifact metadata carries a hash even when the body is not retained),
       else ``None`` — a hint the data-plane fetch can verify against; never a
       body.
-    - ``coordinator_epoch`` is the store's epoch, stamped to mirror
-      :class:`VersionedContent` / :class:`SnapshotSession` so the caller can pin
-      which store-incarnation captured the cut.
+    - ``coordinator_epoch`` is the epoch at this read, not at the cut, as on
+      :class:`VersionedContent`.
     """
 
     artifact_id: UUID
@@ -508,8 +539,8 @@ class EffectHeld:
       With ``conflict.reason == "other_holder"`` (a peer holds the target, so no
       version changed) ``moved`` can be empty: nothing moved, but the commit
       could not land.
-    - ``coordinator_epoch`` mirrors the other session results so the caller can
-      pin which store-incarnation evaluated the gate.
+    - ``coordinator_epoch`` is the epoch the gate was evaluated under, as on
+      :class:`VersionedContent`.
     """
 
     moved: Mapping[UUID, "tuple[int, int | None]"]

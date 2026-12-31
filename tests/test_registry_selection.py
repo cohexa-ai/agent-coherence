@@ -36,8 +36,10 @@ import threading
 import time
 import types
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
+from functools import partial
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
@@ -1880,6 +1882,17 @@ def _hold_the_workspace_lock(root: Path) -> None:
     (root / ".coherence").mkdir(parents=True, mode=0o700)
 
 
+@contextmanager
+def _rows_locked(store: AppRoleStore, table: str, where: str) -> Iterator[None]:
+    """Hold a lock on some rows of the store, so that a call which must change
+    one of them runs into its lock timeout."""
+    import psycopg  # noqa: PLC0415 - the live half needs the extra
+
+    with psycopg.connect(store.owner_dsn) as conn:
+        assert conn.execute(f"SELECT 1 FROM {store.schema}.{table} WHERE {where} FOR UPDATE").fetchall()
+        yield
+
+
 def _select_store(monkeypatch: pytest.MonkeyPatch, store: AppRoleStore) -> None:
     _select_named(monkeypatch, store.url(), store.schema)
 
@@ -1924,6 +1937,29 @@ def test_a_first_postgres_start_pins_a_minted_tenant_and_a_second_start_serves_o
     assert answers[0] == (200, {"status": "fresh", "version": 1})
     assert answers[1][0] == 200 and answers[1][1] != answers[0][1]
     assert not (tmp_path / ".coherence" / "state.db").exists()
+
+
+@pytest.mark.real_substrate
+def test_a_restarted_coordinator_answers_the_epoch_the_store_was_advanced_to(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    dsn = owner_dsn()  # first: it skips, naming the variable, before the driver is needed
+    _folds_no_names()
+    _hold_the_workspace_lock(tmp_path)
+    answered: list[str] = []
+    with app_role_store(dsn) as store:
+        _select_store(monkeypatch, store)
+        for _ in range(2):
+            server = CoordinatorHTTPServer(tmp_path, port=0, holds_workspace_lock=True)
+            try:
+                server.serve_in_thread()
+                answered.append(server.registry.coordinator_epoch)
+                if len(answered) == 1:
+                    answered.append(server.registry.advance_epoch("before the restart"))
+            finally:
+                server.shutdown()
+    started, advanced, restarted = answered
+    assert restarted == advanced and int(advanced) > int(started)
 
 
 @pytest.mark.real_substrate
@@ -2014,6 +2050,117 @@ def test_a_postgres_backed_gate_proceeds_once_a_read_has_sent_the_files_hash(
     assert verdicts == [(200, {"verdict": "hold", "reason": "content_claim_absent"}), (200, {"verdict": "proceed"})]
 
 
+def _edits_and_reads(root: Path, port: int) -> tuple[Callable[..., Any], ...]:
+    """A session that edits ``data/notes.md`` and one that reads it, as their
+    hooks report each step."""
+    writer, reader = (str(uuid4()) for _ in range(2))
+
+    def asked(session: str, route: str, **body: Any) -> dict[str, Any]:
+        status, answer = _post_at(root, port, route, {"session_id": session, "path": "data/notes.md", **body})
+        assert status == 200, answer
+        return answer
+
+    def read(content_hash: str) -> dict[str, Any]:
+        return asked(reader, "/hooks/pre-read", content_hash=content_hash)
+
+    def edited(content_hash: str) -> dict[str, Any]:
+        return asked(writer, "/hooks/post-edit", content_hash=content_hash, success=True)
+
+    return read, partial(asked, writer, "/hooks/pre-edit"), edited
+
+
+def _tracks_data(root: Path, strict: bool) -> None:
+    for name in ("tracked.yaml", *(["strict_mode.yaml"] if strict else [])):
+        (root / ".coherence" / name).write_text('- "data/**"\n')
+
+
+# What a session that saw version 1 is told when it reads the same bytes again
+# after another's edit was recorded as version 2: the same on every registry, but
+# for the times and the writer's id.
+_TOLD_OF_VERSION_2 = {
+    "allow": (
+        "\u26a0 Stale read [warning emitted THEN]: data/notes.md was updated by agent WRITER at THEN. Current version "
+        "is v2; you previously saw v1. Your worktree's current content also differs from the coordinator's "
+        "last-recorded hash, which suggests in-flight local edits or a different branch checkout. Consider "
+        "re-reading data/notes.md before acting on stale assumptions."
+    ),
+    "deny": (
+        "Stale read denied: data/notes.md on disk does not match v2, the last version committed through the "
+        "coordinator, and no session committed the change, so it was made outside the coordinator. Do not restore or "
+        "overwrite data/notes.md: the change may be your user's work. Tell your user that data/notes.md changed "
+        "outside the coordinator; the read stays denied until the change is committed through the coordinator. This "
+        "denial is structural (v0.2 strict mode); retrying the same operation will produce the same denial."
+    ),
+}
+
+
+def _assert_told_of_version_2(answer: dict[str, Any], strict: bool) -> None:
+    output, summary = answer["hookSpecificOutput"], answer["summary"]
+    decision = output["permissionDecision"]
+    words = output["permissionDecisionReason" if strict else "additionalContext"]
+    words = re.sub(r"\d{4}-\d\d-\d\dT[\d:.]+\+00:00", "THEN", re.sub(r"agent [0-9a-f]{8}", "agent WRITER", words))
+    seen = summary["prior_version_seen_by_session"], summary["current_version"]
+    assert (answer["status"], *seen, decision) == ("stale", 1, 2, "deny" if strict else "allow")
+    assert words == _TOLD_OF_VERSION_2[decision]
+
+
+@pytest.mark.parametrize("strict", [False, True], ids=["warn", "strict"])
+def test_a_reader_of_the_old_bytes_is_told_of_the_new_version_on_sqlite(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, strict: bool
+) -> None:
+    """The answer the Postgres test below expects, after a whole commit."""
+    for name in _SELECTION_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
+    (tmp_path / ".coherence").mkdir(mode=0o700)
+    _tracks_data(tmp_path, strict)
+    old, new = "a" * 64, "b" * 64
+    server = CoordinatorHTTPServer(tmp_path, port=0)
+    try:
+        server.serve_in_thread()
+        read, edit, edited = _edits_and_reads(tmp_path, server.port)
+        # A strict workspace denies the first read after the edit began.
+        _, _, _, admitted = read(old), edit(), read(old), read(old)
+        recorded, told = edited(new), read(old)
+    finally:
+        server.shutdown()
+    assert (admitted, recorded) == ({"status": "fresh", "version": 1}, {"ok": True})
+    _assert_told_of_version_2(told, strict)
+
+
+@pytest.mark.real_substrate
+@pytest.mark.parametrize("strict", [False, True], ids=["warn", "strict"])
+def test_a_postgres_backed_edit_whose_commit_was_cut_off_is_recorded_when_it_is_reported_again(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, strict: bool
+) -> None:
+    """A reader is admitted while an edit is in flight, and the store cannot
+    end the reader's copy when the edit is reported. Nothing is recorded: the
+    file is still at version 1, for the reader too. The writer reports the edit
+    again under the grant it still holds, with no new read. The reader's next
+    read of the old bytes is then told of version 2."""
+    dsn = owner_dsn()  # first: it skips, naming the variable, before the driver is needed
+    _folds_no_names()
+    _hold_the_workspace_lock(tmp_path)
+    _tracks_data(tmp_path, strict)
+    old, new = "a" * 64, "b" * 64
+    with app_role_store(dsn) as store:
+        _select_store(monkeypatch, store)
+        server = CoordinatorHTTPServer(tmp_path, port=0, holds_workspace_lock=True)
+        try:
+            server.serve_in_thread()
+            read, edit, edited = _edits_and_reads(tmp_path, server.port)
+            # A strict workspace denies the first read after the edit began.
+            _, _, _, admitted = read(old), edit(), read(old), read(old)
+            with _rows_locked(store, "agent_states", "state = 'SHARED'"):
+                cut_off = edited(new)
+            unchanged, recorded, told = read(old), edited(new), read(old)
+        finally:
+            server.shutdown()
+    at_version_1 = {"status": "fresh", "version": 1}
+    assert (admitted, cut_off) == (at_version_1, {"ok": False, "reason": "internal: CasRetryable"})
+    assert (unchanged, recorded) == (at_version_1, {"ok": True})
+    _assert_told_of_version_2(told, strict)
+
+
 @pytest.mark.real_substrate
 def test_a_postgres_backed_status_names_the_store_at_every_tier_and_degrades_once_it_is_closed(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
@@ -2039,7 +2186,7 @@ def test_a_postgres_backed_status_names_the_store_at_every_tier_and_degrades_onc
         assert body["registry_backend"] == "postgres", tier
         # A literal, not the binding's constant: a schema move must be a
         # visible edit here, as it is in the SQLite bodies the corpus pins.
-        assert body["registry_schema_version"] == 3, tier
+        assert body["registry_schema_version"] == 5, tier
         assert "degraded" not in body, tier
     status, body = closed
     assert status == 200 and body["degraded"] is True, body

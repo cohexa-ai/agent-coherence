@@ -5,9 +5,9 @@
 
 One autocommit connection per registry, checked at bind and on every
 reconnect; one statement per call, sent under the registry's lock, a failure
-typed by its SQLSTATE; a terminal close; the guard that holds that lock
-across a caller's sequence; and the single-row reads of an artifact and its
-agents.
+typed by its SQLSTATE; the coordinator epoch as last read; a terminal close;
+the guard that holds that lock across a caller's sequence; and the single-row
+reads of an artifact and its agents.
 """
 
 from __future__ import annotations
@@ -95,8 +95,17 @@ _OVER_PRIVILEGED = (
     "tables, and no select privilege beyond the tables the provisioning script grants"
 )
 _MALFORMED_INCARNATION = "the store's incarnation id is not a UUID, so the binding cannot tell which store it is"
+_CALL_START_EPOCH = "SELECT {sch}.start_epoch(%s)"
+_CALL_CURRENT_EPOCH = "SELECT {sch}.current_epoch(%s)"
 _SQL_ARTIFACT = (
     "SELECT name, version, content_hash, size_tokens, owner_generation "
+    "FROM {sch}.artifacts WHERE tenant_id = %s AND artifact_id = %s"
+)
+# The row and the tenant's coordinator epoch in one statement: the function is
+# STABLE, so it answers from the snapshot the row is read from, and an advance
+# that commits meanwhile shows in neither or in both.
+_SQL_ARTIFACT_WITH_EPOCH = (
+    "SELECT name, version, content_hash, size_tokens, owner_generation, {sch}.current_epoch(tenant_id) "
     "FROM {sch}.artifacts WHERE tenant_id = %s AND artifact_id = %s"
 )
 _SQL_AGENT_ROW = (
@@ -117,6 +126,17 @@ class _ArtifactRow(NamedTuple):
     content_hash: str | None
     size_tokens: int | None
     owner_generation: int
+
+    def as_pair(self, artifact_id: UUID) -> tuple[Artifact, int]:
+        """The artifact this row records and its owner generation."""
+        artifact = Artifact(
+            id=UUID(hex=_key(artifact_id)),
+            name=self.name,
+            version=self.version,
+            content_hash=self.content_hash or None,
+            size_tokens=self.size_tokens,
+        )
+        return artifact, self.owner_generation
 
 
 class _BindRow(NamedTuple):
@@ -168,6 +188,9 @@ class _ConnectionMixin:
     # A class default, so the property below answers before __init__ ran:
     # Python 3.11's isinstance against the protocol calls every property.
     _incarnation: str | None = None
+    # The tenant's coordinator epoch as this registry last read it, None
+    # before a bind. A class default for the same reason.
+    _epoch: int | None = None
     # Set by close, never cleared: a closed registry dials nothing again.
     _closed: bool = False
     # The server's fsync and synchronous_commit as the last bind read them.
@@ -183,7 +206,10 @@ class _ConnectionMixin:
         return template.format(sch=self._config.schema)
 
     def _connect(self) -> Any:
-        """A new autocommit connection that passed the bind checks."""
+        """A new autocommit connection that passed the bind checks and read
+        the tenant's coordinator epoch. That read is a statement of its own:
+        a store at an earlier version lacks its function, and has to be
+        refused by its version."""
         cfg = self._config
         # The password is the driver's own argument, so it never sits in a
         # string that could be logged or echoed with the DSN.
@@ -201,6 +227,7 @@ class _ConnectionMixin:
             raise CasRetryable(None, "connect") from None
         try:
             self._check_session(conn)
+            self._refresh_epoch(conn)
         except BaseException:
             conn.close()
             raise
@@ -287,16 +314,44 @@ class _ConnectionMixin:
         """Send one statement on this registry's connection and return its
         rows, raising the typed outcome of any failure."""
         with self._lock:
-            conn = self._live_connection()
-            try:
-                with conn.cursor() as cur:
-                    cur.execute(call.sql, call.params)
-                    return cur.fetchall() if cur.description else []
-            except self._pg.Error as exc:
-                # The driver marks a connection it lost as closed, and the
-                # next call reconnects through _live_connection.
-                lost = conn.closed or isinstance(exc, self._pg.InterfaceError)
-                raise _classify(exc, call, lost) from None
+            return self._send(self._live_connection(), call)
+
+    def _send(self, conn: Any, call: _Call) -> list[tuple[Any, ...]]:
+        try:
+            with conn.cursor() as cur:
+                cur.execute(call.sql, call.params)
+                return cur.fetchall() if cur.description else []
+        except self._pg.Error as exc:
+            # The driver marks a connection it lost as closed, and the
+            # next call reconnects through _live_connection.
+            lost = conn.closed or isinstance(exc, self._pg.InterfaceError)
+            raise _classify(exc, call, lost) from None
+
+    def _refresh_epoch(self, conn: Any = None) -> str:
+        """Read the tenant's coordinator epoch, on ``conn`` while it is being
+        bound, and keep it. Only a registry that holds no number asks the
+        store to write one for a tenant without: a row that goes missing later
+        is refused. Either call may be sent again after a lost answer, so
+        both are typed as reads. The caller holds the registry's lock."""
+        template = _CALL_START_EPOCH if self._epoch is None else _CALL_CURRENT_EPOCH
+        call = _Call(_Kind.READ, None, self._sql(template), (self._config.tenant,))
+        ((epoch,),) = self._run(call) if conn is None else self._send(conn, call)
+        return self._note_epoch(epoch)
+
+    def _note_epoch(self, epoch: int) -> str:
+        """Keep ``epoch`` and return it in decimal. The number only rises, so
+        a lower one means the store went back to an earlier state, and
+        everything this process learned from the later one is in doubt."""
+        if self._epoch is not None and epoch < self._epoch:
+            raise PostgresBindingError(
+                f"the store's coordinator epoch is {epoch}, below the {self._epoch} this registry read before: "
+                "the store went back to an earlier state. If it is the one to serve from, run "
+                "agent-coherence-coordinator --advance-epoch --reason '<reason>' in the workspace, or "
+                + self._sql("SELECT {sch}.advance_epoch('<tenant>', '<reason>')")
+                + " on the store with the tenant from the workspace's pin, then try again"
+            )
+        self._epoch = epoch
+        return str(epoch)
 
     def _read(self, template: str, *params: object) -> list[tuple[Any, ...]]:
         about = params[0] if params else None
@@ -340,18 +395,25 @@ class _ConnectionMixin:
 
     @property
     def coordinator_epoch(self) -> str:
-        """The store's incarnation id, read at bind: the same for every
-        registry bound to the same store, different after a re-provision."""
-        return self._incarnation or ""
+        """The tenant's coordinator epoch as this registry last read it, in
+        decimal, or empty before a bind. Two of them compare as integers, not
+        as text. It is read at every bind, before a session's cut is taken,
+        by ``current_epoch``, with a row by
+        ``get_artifact_generation_and_epoch`` and at this registry's own
+        advance; another registry's advance shows at the next of those. Reading it here sends
+        nothing: ``begin_session`` reads it once its cut is pinned, where a
+        failed read would report an opened session as an error, and so does an
+        ``isinstance`` check on Python 3.11."""
+        return "" if self._epoch is None else str(self._epoch)
 
     @property
     def store_incarnation(self) -> str:
         """The bound store's incarnation id as 32 lowercase hex digits, or
         empty before a bind. Only this binding has it: a workspace that
         served from this store records it, and refuses to start against a
-        store that answers another one. It is read here, not through
-        ``coordinator_epoch``, so what the registry contract's epoch reports
-        can change without changing which store a workspace recorded."""
+        store that answers another one. It names the store, where
+        ``coordinator_epoch`` counts within a tenant of it: two tenants may
+        hold one number, and an advance changes the number, not the store."""
         return self._incarnation or ""
 
     def retention_meta(self) -> tuple[bool, RetentionPolicy | None]:
@@ -374,16 +436,7 @@ class _ConnectionMixin:
     def get_artifact_and_generation(self, artifact_id: UUID) -> tuple[Artifact, int] | None:
         """The artifact and its owner generation from one row read, or None."""
         row = self._artifact_row(artifact_id)
-        if row is None:
-            return None
-        artifact = Artifact(
-            id=UUID(hex=_key(artifact_id)),
-            name=row.name,
-            version=row.version,
-            content_hash=row.content_hash or None,
-            size_tokens=row.size_tokens,
-        )
-        return artifact, row.owner_generation
+        return None if row is None else row.as_pair(artifact_id)
 
     def get_owner_generation(self, artifact_id: UUID) -> int:
         """The artifact's owner generation; KeyError when it does not exist."""

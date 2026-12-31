@@ -38,22 +38,42 @@ from uuid import UUID, uuid4
 import pytest
 
 from ccs.coordinator.backend_contract import MEMBER_CLASSIFICATION
-from ccs.coordinator.postgres import _vocab, provisioning
+from ccs.coordinator.postgres import _epoch, _vocab, provisioning
 from ccs.coordinator.postgres import registry as pg_registry
+from ccs.coordinator.postgres._wire import AdvanceStillBehind
 from ccs.coordinator.postgres.registry import PostgresArtifactRegistry, PostgresRegistryConfig
 from ccs.coordinator.registry import ArtifactRegistry
-from ccs.coordinator.registry_protocol import ForeignWriteDetection, LivenessSweepStore, RegistryBase, SqliteExtended
+from ccs.coordinator.registry_protocol import (
+    CoordinatorEpochStore,
+    ForeignWriteDetection,
+    HeldCommitRequest,
+    HeldCommitStore,
+    LivenessSweepStore,
+    RegistryBase,
+    SqliteExtended,
+    WriteAcquireStore,
+    WriteGrant,
+    WriteRequest,
+)
 from ccs.coordinator.sqlite_registry import SqliteArtifactRegistry
 from ccs.core.basis import EffectBasisMember
 from ccs.core.exceptions import (
     CasIndeterminate,
     CasRetryable,
+    CasUnissuable,
+    CoherenceError,
+    CommitNotAllowed,
+    EpochRefused,
     ForgetRefused,
+    GiverFenced,
+    OtherHolder,
     RegistryLockTimeout,
     RetentionNotDeclared,
+    StaleReadGeneration,
     WatchdogAbandoned,
 )
 from ccs.core.states import MESIState, TransientState
+from ccs.core.types import EpochClaim, MultiCommitConflict
 from tests.coordinator._liveness_stamps import stamped
 from tests.coordinator._pg_app_role import AppRoleStore, app_role_store, owner_dsn
 from tests.coordinator.test_postgres_provisioning import _from_each_start, _kept_script
@@ -247,11 +267,15 @@ class _DroppingConnection:
 @dataclass
 class _ScriptedConnection:
     """A live connection whose bind statement answers ``row`` or fails with
-    ``sqlstate``."""
+    ``sqlstate``, and whose store holds ``epoch`` as the tenant's number. It
+    keeps the name of every function called on it, in order."""
 
     row: tuple = ()
     sqlstate: str | None = None
+    epoch: int = 100
     closed: bool = False
+    description: object = "one column"
+    called: list[str] = field(default_factory=list)
 
     def cursor(self):
         return self
@@ -262,7 +286,8 @@ class _ScriptedConnection:
     def __exit__(self, *exc: object) -> None:
         return None
 
-    def execute(self, *args: object) -> None:
+    def execute(self, sql: str, *args: object) -> None:
+        self.called += re.findall(rf"{_SCHEMA}\.(\w+)\(", sql)
         if self.sqlstate is not None:
             error = _FakeDriverError("canceling statement due to lock timeout")
             error.sqlstate = self.sqlstate
@@ -270,6 +295,12 @@ class _ScriptedConnection:
 
     def fetchone(self) -> tuple:
         return self.row
+
+    def fetchall(self) -> list[tuple]:
+        return [(None, [], [])] if self.called[-1] == "capture_version_vector" else [(self.epoch,)]
+
+    def close(self) -> None:
+        self.closed = True
 
 
 def _bind_probe() -> PostgresArtifactRegistry:
@@ -304,7 +335,7 @@ def test_a_session_without_the_configured_timeouts_is_refused() -> None:
     bounded = _ScriptedConnection(row=("read committed", 1500, 3500, provisioning.SCHEMA_VERSION, token, True, False, "on", "on"))
     reg = _bind_probe()
     reg._check_session(bounded)  # noqa: SLF001
-    assert reg.coordinator_epoch == UUID(int=5).hex
+    assert reg.store_incarnation == UUID(int=5).hex
 
 
 def _bound_to(token: str) -> PostgresArtifactRegistry:
@@ -381,9 +412,11 @@ def _bind_row(
 @dataclass
 class _RecordingDriver:
     """A driver whose connect records its arguments, then hands out a live
-    connection answering ``row``, or fails when there is none."""
+    connection answering ``row`` and ``epoch``, or fails when there is no
+    row."""
 
     row: tuple | None = None
+    epoch: int = 100
     connects: list[tuple[tuple, dict]] = field(default_factory=list)
     Error = _FakeDriverError
     InterfaceError = _FakeInterfaceError
@@ -393,7 +426,7 @@ class _RecordingDriver:
         self.connects.append((args, kwargs))
         if self.row is None:
             raise _FakeDriverError("could not connect to server")
-        return _ScriptedConnection(row=self.row)
+        return _ScriptedConnection(row=self.row, epoch=self.epoch)
 
 
 def test_the_password_is_its_own_connect_argument_never_part_of_the_dsn() -> None:
@@ -454,14 +487,14 @@ def test_a_store_of_a_later_version_asks_for_a_newer_package() -> None:
 def test_more_privilege_than_the_coordinator_role_is_refused_only_when_required() -> None:
     lenient = _bind_probe()
     lenient._check_session(_ScriptedConnection(row=_bind_row(over_privileged=True)))  # noqa: SLF001
-    assert lenient.coordinator_epoch == UUID(int=5).hex
+    assert lenient.store_incarnation == UUID(int=5).hex
 
     strict = _bind_probe()
     strict._config = _config(require_app_role=True)  # noqa: SLF001
     with pytest.raises(pg_registry.PostgresBindingError, match=_PRIVILEGE_RULE):
         strict._check_session(_ScriptedConnection(row=_bind_row(over_privileged=True)))  # noqa: SLF001
     strict._check_session(_ScriptedConnection(row=_bind_row()))  # noqa: SLF001
-    assert strict.coordinator_epoch == UUID(int=5).hex
+    assert strict.store_incarnation == UUID(int=5).hex
 
 
 def test_a_call_after_close_is_refused_without_dialling() -> None:
@@ -488,6 +521,224 @@ def test_every_bind_reads_the_servers_durability_settings(caplog) -> None:
         reg._check_session(_ScriptedConnection(row=("read committed", 1500, 3500, provisioning.SCHEMA_VERSION, token, True, False, "off", "on")))  # noqa: SLF001
     assert reg._bind_durability == ("off", "on")  # noqa: SLF001
     assert ["fsync off" in record.getMessage() for record in caplog.records] == [True]
+
+
+def _bound_registry(driver: _RecordingDriver) -> PostgresArtifactRegistry:
+    """A registry bound through ``driver``, as its constructor binds one."""
+    reg = _bind_probe()
+    reg._pg, reg._lock, reg._captured = driver, threading.RLock(), {}  # noqa: SLF001 - a store-less registry
+    reg._conn = reg._connect()  # noqa: SLF001
+    return reg
+
+
+def test_the_first_bind_starts_the_epoch_and_a_reconnect_only_reads_it() -> None:
+    """Only a registry that holds no number may ask the store to write one:
+    after that the number is read, so a row that went missing is refused
+    rather than written again."""
+    driver = _RecordingDriver(row=_bind_row(), epoch=100)
+    reg = _bound_registry(driver)
+    assert (reg._conn.called, reg.coordinator_epoch) == (["schema_version", "start_epoch"], "100")  # noqa: SLF001
+
+    reg._conn.closed, driver.epoch = True, 101  # noqa: SLF001 - the server dropped it, and an advance ran meanwhile
+    assert reg.current_epoch() == "101"
+    assert reg._conn.called == ["schema_version", "current_epoch", "current_epoch"]  # noqa: SLF001
+
+
+def test_a_store_that_answers_a_lower_epoch_is_refused_until_it_is_advanced() -> None:
+    """A lower number means the store went back to an earlier state. The
+    registry refuses every call on it, keeps the number it read, and serves
+    again once an advance has put the store above that number."""
+    driver = _RecordingDriver(row=_bind_row(), epoch=100)
+    reg = _bound_registry(driver)
+    reg._conn.closed, driver.epoch = True, 99  # noqa: SLF001
+    for _ in range(2):
+        with pytest.raises(pg_registry.PostgresBindingError, match="went back to an earlier state") as refused:
+            reg.current_epoch()
+        told = str(refused.value)
+        assert "99" in told and "100" in told and f"SELECT {_SCHEMA}.advance_epoch(" in told
+        assert (reg.coordinator_epoch, reg._conn.closed) == ("100", True)  # noqa: SLF001
+
+    driver.epoch = 500
+    assert (reg.current_epoch(), reg.coordinator_epoch) == ("500", "500")
+
+
+def test_a_lower_epoch_on_a_live_connection_is_refused_too() -> None:
+    driver = _RecordingDriver(row=_bind_row(), epoch=100)
+    reg = _bound_registry(driver)
+    reg._conn.epoch = 99  # noqa: SLF001
+    with pytest.raises(pg_registry.PostgresBindingError, match="went back to an earlier state"):
+        reg.current_epoch()
+    assert reg.coordinator_epoch == "100"
+
+
+def test_an_advance_that_stays_below_the_number_read_before_says_it_was_made() -> None:
+    """The store went back, and one advance did not reach the number this
+    registry read before. The store has kept the advance, so the caller is
+    told so, and can tell this error from one where nothing was written."""
+    reg = _bound_registry(_RecordingDriver(row=_bind_row(), epoch=100))
+    reg._conn.epoch = 99  # noqa: SLF001
+    with pytest.raises(AdvanceStillBehind) as refused:
+        reg.advance_epoch("restored from a dump")
+    assert str(refused.value).startswith("the advance to 99 was made and recorded, but ")
+    assert "below the 100 this registry read before" in str(refused.value)
+    assert reg.coordinator_epoch == "100"
+
+    with pytest.raises(pg_registry.PostgresBindingError) as read:
+        reg.current_epoch()
+    assert "the advance" not in str(read.value) and not isinstance(read.value, AdvanceStillBehind)
+
+
+def test_a_tenant_without_an_epoch_is_a_typed_refusal() -> None:
+    reg = _bound_registry(_RecordingDriver(row=_bind_row()))
+    reg._conn.sqlstate = provisioning.MISSING_EPOCH_SQLSTATE  # noqa: SLF001
+    for call in (
+        reg.current_epoch,
+        lambda: reg.advance_epoch("a drill"),
+        lambda: reg.get_artifact_generation_and_epoch(uuid4()),
+    ):
+        with pytest.raises(pg_registry.PostgresBindingError, match="no coordinator epoch") as refused:
+            call()
+        assert refused.value.sqlstate == provisioning.MISSING_EPOCH_SQLSTATE
+
+
+@pytest.mark.parametrize("lost", [False, True], ids=["timed-out", "lost"])
+def test_a_bind_that_cannot_read_the_epoch_closes_its_connection_and_is_retryable(monkeypatch, lost: bool) -> None:
+    """Asking the store to start the number again is safe, so an answer lost
+    or timed out there is retryable, as the bind check's own is."""
+    opened: list[_ScriptedConnection] = []
+
+    class _FailsOnTheEpoch(_ScriptedConnection):
+        def execute(self, sql: str, *args: object) -> None:
+            opened.append(self)
+            if "start_epoch" in sql and lost:
+                self.closed = True
+                raise _FakeDriverError("the connection is closed")
+            self.sqlstate = "55P03" if "start_epoch" in sql else None
+            super().execute(sql, *args)
+
+    monkeypatch.setitem(globals(), "_ScriptedConnection", _FailsOnTheEpoch)
+    with pytest.raises(CasRetryable):
+        _bound_registry(_RecordingDriver(row=_bind_row()))
+    assert opened and all(conn.closed for conn in opened)
+
+
+def test_reading_the_epoch_property_takes_no_lock_and_sends_nothing() -> None:
+    """``begin_session`` reads it once its cut is pinned, where a failed read
+    would report an opened session as an error."""
+    reg = _bound_registry(_RecordingDriver(row=_bind_row()))
+    tracker = _TrackingRLock()
+    reg._lock, reg._conn = tracker, _FailingConnection()  # noqa: SLF001
+    assert reg.coordinator_epoch == "100"
+    assert tracker.events == []
+
+
+def _answers_a_row(reg: PostgresArtifactRegistry, epoch: int) -> _ScriptedConnection:
+    """The registry's connection, which from now on answers any statement but a
+    call for the number with one artifact's row and ``epoch``."""
+    conn = reg._conn  # noqa: SLF001
+    conn.called.clear()
+    conn.fetchall = lambda: [("a.md", 3, "0" * 64, 7, 2, epoch)]
+    return conn
+
+
+def test_a_row_and_its_epoch_are_one_statement() -> None:
+    reg = _bound_registry(_RecordingDriver(row=_bind_row()))
+    conn, sent = _answers_a_row(reg, 101), []
+    execute = conn.execute
+    conn.execute = lambda sql, *args: (sent.append(sql), execute(sql, *args))
+    artifact_id = uuid4()
+    row, generation, epoch = reg.get_artifact_generation_and_epoch(artifact_id)
+    assert (row.id, row.name, row.version, generation, epoch) == (artifact_id, "a.md", 3, 2, "101")
+    assert reg.coordinator_epoch == "101"
+    assert len(sent) == 1 and "artifacts" in sent[0] and conn.called == ["current_epoch"]
+
+
+def test_a_row_that_is_not_there_brings_no_epoch() -> None:
+    reg = _bound_registry(_RecordingDriver(row=_bind_row()))
+    _answers_a_row(reg, 101).fetchall = list
+    assert reg.get_artifact_generation_and_epoch(uuid4()) is None
+    assert reg.coordinator_epoch == "100"
+
+
+def test_a_row_with_a_lower_epoch_is_refused() -> None:
+    reg = _bound_registry(_RecordingDriver(row=_bind_row()))
+    _answers_a_row(reg, 99)
+    with pytest.raises(pg_registry.PostgresBindingError, match="went back to an earlier state"):
+        reg.get_artifact_generation_and_epoch(uuid4())
+    assert reg.coordinator_epoch == "100"
+
+
+def test_an_epoch_is_kept_before_another_thread_reads_the_next_one() -> None:
+    """Two requests are served at once and an advance lands between their
+    reads. Were the first number kept only after the second, a healthy store
+    would look as if it had gone back."""
+    reg = _bound_registry(_RecordingDriver(row=_bind_row()))
+    conn, later, note = _answers_a_row(reg, 100), [], reg._note_epoch  # noqa: SLF001
+    other = threading.Thread(target=lambda: later.append(reg.current_epoch()))
+
+    def noted_while_another_reads(epoch: object) -> object:
+        if not other.ident:
+            conn.fetchall = lambda: [(101,)]
+            other.start()
+            other.join(0.3)  # long enough for a read that nothing holds back
+        return note(epoch)
+
+    reg._note_epoch = noted_while_another_reads  # noqa: SLF001
+    assert reg.get_artifact_generation_and_epoch(uuid4())[2] == "100"
+    other.join(10)
+    assert (later, reg.coordinator_epoch) == (["101"], "101")
+
+
+def test_a_capture_reads_the_epoch_before_it_takes_the_cut() -> None:
+    """In the other order an advance between the two would mark a cut taken
+    before it with the number that came after it."""
+    driver = _RecordingDriver(row=_bind_row())
+    reg = _bound_registry(driver)
+    reg._conn.epoch = 101  # noqa: SLF001
+    assert reg.capture_version_vector([], "token") == {}
+    assert reg._conn.called[-2:] == ["current_epoch", "capture_version_vector"]  # noqa: SLF001
+    assert reg.coordinator_epoch == "101"
+
+
+def test_an_advance_answers_the_new_epoch_and_keeps_it() -> None:
+    reg = _bound_registry(_RecordingDriver(row=_bind_row()))
+    reg._conn.epoch = 101  # noqa: SLF001
+    assert (reg.advance_epoch("the host is gone"), reg.coordinator_epoch) == ("101", "101")
+    assert reg._conn.called[-1] == "advance_epoch"  # noqa: SLF001
+
+
+@pytest.mark.parametrize(
+    "reason", [None, 7, b"r", "", " \t\n", "a\x00b", "a\ud800", "r" * (_vocab.EPOCH_REASON_MAX_CHARS + 1)]
+)
+def test_an_advance_without_a_usable_reason_is_refused_before_the_lock_or_the_store(reason: object) -> None:
+    reg = _unbound()
+    tracker = _TrackingRLock()
+    reg._lock, reg._conn = tracker, _FailingConnection()  # noqa: SLF001
+    with pytest.raises(ValueError, match="reason"):
+        reg.advance_epoch(reason)
+    assert tracker.events == []
+
+
+def test_an_advance_whose_answer_was_lost_is_reported_as_unknown_and_not_sent_again() -> None:
+    reg = _bound_registry(_RecordingDriver(row=_bind_row()))
+    reg._conn = lost = _DroppingConnection()  # noqa: SLF001
+    with pytest.raises(CasIndeterminate):
+        reg.advance_epoch("the host is gone")
+    assert lost.closed and reg.coordinator_epoch == "100"
+
+
+def test_the_query_for_the_locks_holders_keeps_a_quoted_tenant_one_value() -> None:
+    query = _epoch.epoch_lock_holders_query("ccs", "o'neil")
+    assert "= hashtextextended('ccs:epoch:' || 'o''neil', 0);" in query
+
+
+def test_only_the_binding_offers_the_epoch_capability(tmp_path: Path) -> None:
+    """The shipped registries keep a random label that never moves, so a
+    caller finds nothing to advance on them."""
+    assert isinstance(_unbound(), CoordinatorEpochStore)
+    with SqliteArtifactRegistry(tmp_path / "epoch.db") as sqlite_registry:
+        for shipped in (sqlite_registry, ArtifactRegistry()):
+            assert not isinstance(shipped, CoordinatorEpochStore), type(shipped).__name__
 
 
 def test_an_unbound_registry_satisfies_the_protocol_check() -> None:
@@ -583,8 +834,8 @@ def test_session_members_refuse_an_unusable_token_before_sending(token: object) 
 
 def test_every_select_is_scoped_to_the_tenant() -> None:
     """Every read a binding module sends names the binding's tenant, except
-    the bind check, which reads the sentinel's reserved tenant, and the store's
-    clock, which reads nothing the store keeps; every function call passes the
+    the bind check, which reads the sentinel's reserved tenant, the store's
+    clock and names, which come from no table; every function call passes the
     tenant as its first argument."""
     constants = [(module.__name__, name, value) for module in _binding_modules() for name, value in vars(module).items()]
     statements = {f"{module}.{name}": (name, value) for module, name, value in constants if name.startswith("_SQL_")}
@@ -596,6 +847,9 @@ def test_every_select_is_scoped_to_the_tenant() -> None:
             continue
         if name == "_SQL_STORE_CLOCK":
             assert sql == f"SELECT {_vocab._STORE_CLOCK_SQL}"  # noqa: SLF001 - the vocabulary's own fragment
+            continue
+        if name == "_SQL_DESCRIBE_STORE":
+            assert " FROM " not in sql.replace(_vocab._STORE_CLOCK_SQL, "")  # noqa: SLF001 - as above
             continue
         assert re.search(r"\btenant_id = %s", sql), where
     for where, sql in calls.items():
@@ -665,6 +919,9 @@ def test_the_mutation_scan_sees_a_direct_write(source: str) -> None:
     sorted(
         set(MEMBER_CLASSIFICATION) - {"coordinator_epoch", "retention_meta"} - POSTGRES_STORELESS_MEMBERS
         | {name for name in dir(LivenessSweepStore) if not name.startswith("_")}
+        | {name for name in dir(CoordinatorEpochStore) if not name.startswith("_")}
+        | {name for name in dir(WriteAcquireStore) if not name.startswith("_")}
+        | {name for name in dir(HeldCommitStore) if not name.startswith("_")}
     ),
 )
 def test_hosted_members_take_the_registry_lock(member: str) -> None:
@@ -677,8 +934,8 @@ def test_hosted_members_take_the_registry_lock(member: str) -> None:
 
 
 def test_transition_flags_follow_the_shipped_trigger_sets() -> None:
-    """The store never keeps its own copy of the trigger sets: the flags are
-    computed from the shipped ones, for every trigger they name."""
+    """The flags the binding sends are computed from the shipped trigger sets,
+    for every trigger they name."""
     from ccs.coordinator.registry_protocol import (  # noqa: PLC0415
         CLAIM_CAPTURE_TRIGGERS,
         EPOCH_BUMP_TRIGGERS,
@@ -692,6 +949,343 @@ def test_transition_flags_follow_the_shipped_trigger_sets() -> None:
         assert flags.reclaims is (trigger in SWEEP_RECLAIM_TRIGGERS), trigger
         assert flags.captures_claim is (trigger in CLAIM_CAPTURE_TRIGGERS), trigger
         assert flags.promotes_commit is (trigger == "commit"), trigger
+
+
+# --- the write grant ---------------------------------------------------------------
+
+
+def _asking(row: tuple, monkeypatch: pytest.MonkeyPatch) -> tuple[PostgresArtifactRegistry, list[tuple]]:
+    """A registry whose store answers ``row`` to every change it is asked for,
+    and those changes."""
+    reg, sent = _unbound(), []
+    monkeypatch.setattr(reg, "_mutate", lambda *call: (sent.append(call), [row])[1], raising=False)
+    return reg, sent
+
+
+def _write_row(outcome: str, **fields: object) -> tuple:
+    """One row of the store's answer to a write, the fields it does not name
+    left out as the store leaves them."""
+    names = ("current_version", "holder", "successor", "version_at_transfer", "ended_agents", "ended_states")
+    return (outcome, *(fields.pop(name, None) for name in names), *fields)
+
+
+@pytest.mark.parametrize("if_unheld", [False, True])
+def test_a_write_is_one_call_whose_row_is_the_grant(monkeypatch: pytest.MonkeyPatch, if_unheld: bool) -> None:
+    artifact, agent, identity, reader, writer = (uuid4() for _ in range(5))
+    row = _write_row(
+        "win", current_version=3, ended_agents=[reader.hex, writer.hex], ended_states=["SHARED", "MODIFIED"]
+    )
+    reg, sent = _asking(row, monkeypatch)
+    monkeypatch.setattr(time, "time", lambda: 1234.5)
+
+    granted = reg.acquire_write(
+        WriteRequest(artifact_id=artifact, agent_id=agent, identity=identity, if_unheld=if_unheld)
+    )
+
+    assert granted == WriteGrant(version=3, ended=((reader, MESIState.SHARED), (writer, MESIState.MODIFIED)))
+    ((statement, about, params),) = sent
+    assert "{sch}.acquire_write(" in statement and about == artifact
+    assert params == (artifact.hex, agent.hex, identity.hex, if_unheld, 1234.5)
+    assert statement.count("%s") == 1 + len(params)
+
+
+@pytest.mark.parametrize("tick", ["1", True, 1.0, None])
+def test_a_write_with_a_tick_that_is_no_int_asks_the_store_nothing(
+    monkeypatch: pytest.MonkeyPatch, tick: object
+) -> None:
+    """The store does not keep the tick, but the signals carry it."""
+    reg, sent = _asking(_write_row("win", current_version=1, ended_agents=[], ended_states=[]), monkeypatch)
+    asked = WriteRequest(artifact_id=uuid4(), agent_id=uuid4(), identity=uuid4(), issued_at_tick=tick)
+    with pytest.raises(ValueError, match="^issued_at_tick must be an int"):
+        reg.acquire_write(asked)
+    assert sent == []
+
+
+def test_a_refused_write_names_what_refused_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    artifact, other = uuid4(), uuid4()
+    asked = WriteRequest(artifact_id=artifact, agent_id=uuid4(), identity=uuid4())
+
+    given, _ = _asking(_write_row("handed_off", current_version=2, successor=other.hex, version_at_transfer=2), monkeypatch)
+    with pytest.raises(GiverFenced) as fenced:
+        given.acquire_write(asked)
+    assert (fenced.value.artifact_id, fenced.value.successor, fenced.value.version_at_transfer) == (artifact, other, 2)
+
+    held, _ = _asking(_write_row("other_holder", current_version=2, holder=other.hex), monkeypatch)
+    with pytest.raises(OtherHolder) as refused:
+        held.acquire_write(asked)
+    assert (refused.value.artifact_id, refused.value.holder_agent_id) == (artifact, other)
+
+
+def test_an_answer_this_registry_does_not_know_is_neither_a_grant_nor_a_refusal(monkeypatch: pytest.MonkeyPatch) -> None:
+    reg, _ = _asking(_write_row("perhaps"), monkeypatch)
+    with pytest.raises(pg_registry.PostgresBindingError, match="perhaps") as raised:
+        reg.acquire_write(WriteRequest(artifact_id=uuid4(), agent_id=uuid4(), identity=uuid4()))
+    assert not isinstance(raised.value, CoherenceError)
+
+
+def test_a_write_whose_answer_was_lost_is_reported_as_unknown() -> None:
+    """The grant may stand, with every other copy ended."""
+    reg = _bound_registry(_RecordingDriver(row=_bind_row()))
+    reg._conn = _DroppingConnection()  # noqa: SLF001
+    with pytest.raises(CasIndeterminate):
+        reg.acquire_write(WriteRequest(artifact_id=uuid4(), agent_id=uuid4(), identity=uuid4()))
+
+
+def test_the_stores_write_moves_agents_with_the_flags_the_binding_would_send() -> None:
+    """The function holds what a write's trigger means, since it moves every
+    agent itself. Each move is one call of the store's own transition."""
+    from tests.coordinator.test_postgres_provisioning import _function_ddl  # noqa: PLC0415
+
+    ddl = _function_ddl(provisioning.render_provisioning_sql(_SCHEMA, provisioning._PROVISIONING_ROLE), "acquire_write")
+    flags = pg_registry._TransitionFlags.for_trigger("write")
+    moves = re.findall(r"set_agent_state\(p_tenant_id, p_artifact_id, \w+, '(\w+)', 'write', 0, (\w+), (\w+), (\w+)\)", ddl)
+    meant = tuple(str(flag).lower() for flag in (flags.bumps_epoch, flags.reclaims, flags.captures_claim))
+    assert moves == [("INVALID", *meant), ("EXCLUSIVE", *meant)] and flags.promotes_commit is False
+    assert ddl.index("UPDATE anchor ") < ddl.index("SELECT a.version") < ddl.index("set_agent_transient(")
+
+
+# --- the commit under it -------------------------------------------------------------
+
+
+def _commit_row(outcome: str, **fields: object) -> tuple:
+    """One row of the store's answer to a commit under a write grant."""
+    names = ("captured_generation", "owner_gen", "successor", "version_at_transfer", "held_state",
+             "reclaim_trigger", "reclaim_tick", "ended_agents", "ended_states", "store_epoch")
+    return (outcome, *(fields.pop(name, None) for name in names), *fields)
+
+
+def _held_commit(artifact: UUID, agent: UUID, **fields: Any) -> HeldCommitRequest:
+    asked = {"identity": agent, "expected_version": 3, "content_hash": "h4", **fields}
+    return HeldCommitRequest(artifact_id=artifact, agent_id=agent, **asked)
+
+
+def test_a_commit_under_a_grant_is_one_call_whose_row_names_what_it_ended(monkeypatch: pytest.MonkeyPatch) -> None:
+    artifact, agent, identity, reader = (uuid4() for _ in range(4))
+    row = _commit_row("win", captured_generation=1, owner_gen=1, ended_agents=[reader.hex], ended_states=["SHARED"])
+    reg, sent = _asking(row, monkeypatch)
+
+    assert reg.commit_held(_held_commit(artifact, agent, identity=identity, size_tokens=9)) == (
+        (reader, MESIState.SHARED),
+    )
+    reg.commit_held(_held_commit(artifact, agent))
+
+    (statement, about, params), (_, _, second) = sent
+    assert "{sch}.commit_held(" in statement and about == artifact
+    *asked, token, named, needed = params
+    assert asked == [artifact.hex, agent.hex, identity.hex, 3, "h4", 9]
+    assert (named, needed) == (None, False)
+    assert statement.count("%s") == 1 + len(params)
+    assert UUID(hex=token).hex == token and second[-3] != token
+
+
+@pytest.mark.parametrize("value", ["3", True])
+@pytest.mark.parametrize("field", ["expected_version", "size_tokens", "issued_at_tick"])
+def test_a_commit_under_a_grant_refuses_a_number_that_is_none_before_it_is_sent(
+    monkeypatch: pytest.MonkeyPatch, field: str, value: object
+) -> None:
+    reg, sent = _asking(_commit_row("win", ended_agents=[], ended_states=[]), monkeypatch)
+    with pytest.raises(ValueError, match=f"^{field} must be an int"):
+        reg.commit_held(_held_commit(uuid4(), uuid4(), **{field: value}))
+    assert sent == []
+
+
+def test_a_refused_commit_under_a_grant_names_what_refused_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    artifact, agent, successor = uuid4(), uuid4(), uuid4()
+
+    def refused(outcome: str, **fields: object) -> Exception:
+        reg, _ = _asking(_commit_row(outcome, **fields), monkeypatch)
+        with pytest.raises(CoherenceError) as raised:
+            reg.commit_held(_held_commit(artifact, agent))
+        return raised.value
+
+    fenced = refused("handed_off", owner_gen=1, successor=successor.hex, version_at_transfer=3)
+    assert isinstance(fenced, GiverFenced)
+    assert (fenced.artifact_id, fenced.successor, fenced.version_at_transfer) == (artifact, successor, 3)
+
+    behind = refused("stale_read_generation", captured_generation=1, owner_gen=2, held_state="EXCLUSIVE")
+    assert isinstance(behind, StaleReadGeneration)
+    assert (behind.captured_generation, behind.owner_generation) == (1, 2)
+
+    moved = refused("version_mismatch", captured_generation=1, owner_gen=1, held_state="EXCLUSIVE")
+    assert isinstance(moved, CasRetryable) and (moved.artifact_id, moved.cause) == (artifact, "commit_version_moved")
+
+
+@pytest.mark.parametrize(
+    ("row", "told"),
+    [
+        ({"owner_gen": 2}, "state=None"),
+        ({"captured_generation": 1, "owner_gen": 2, "held_state": "INVALID"}, "state=MESIState.INVALID"),
+        (
+            {"captured_generation": 1, "owner_gen": 2, "held_state": "SHARED",
+             "reclaim_trigger": "reclaim_heartbeat", "reclaim_tick": 77},
+            "state=MESIState.SHARED reclaimed_by=reclaim_heartbeat at_tick=77",
+        ),
+    ],
+    ids=["no-row", "ended", "reclaimed-then-read"],
+)
+def test_a_commit_without_the_grant_is_told_the_state_and_the_reclaim(
+    monkeypatch: pytest.MonkeyPatch, row: dict[str, object], told: str
+) -> None:
+    artifact, agent = uuid4(), uuid4()
+    reg, _ = _asking(_commit_row("not_held", **row), monkeypatch)
+    with pytest.raises(CommitNotAllowed) as refused:
+        reg.commit_held(_held_commit(artifact, agent))
+    assert str(refused.value) == f"commit_not_allowed agent={agent} artifact={artifact} {told}"
+    pair = (1, 2) if "captured_generation" in row else (None, None)
+    assert (refused.value.captured_generation, refused.value.owner_generation) == pair
+
+
+def _swap_row(outcome: str, **fields: object) -> tuple:
+    """One row of the store's answer to a compare-and-swap commit."""
+    names = ("current_version", "captured_generation", "owner_gen", "invalidated", "artifact_name",
+             "artifact_size_tokens", "store_epoch")
+    return (outcome, *(fields.pop(name, None) for name in names), *fields)
+
+
+def _batch_row(artifact: UUID, outcome: str, epoch: int | None) -> tuple:
+    return (artifact.hex, outcome, 1, None, 0, None, epoch)
+
+
+# Each commit, the row its store answers with, and the call that asks for it.
+_COMMIT_CALLS: dict[str, tuple[Callable[..., tuple], Callable[..., Any]]] = {
+    "commit_cas": (
+        lambda _artifact, outcome, epoch: _swap_row(outcome, current_version=1, owner_gen=0, store_epoch=epoch),
+        lambda reg, artifact, agent, **claim: reg.commit_cas(
+            artifact, agent, expected_version=1, content_hash="h2", **claim
+        ),
+    ),
+    "commit_cas_if_basis": (
+        lambda _artifact, outcome, epoch: (
+            *_swap_row(outcome, current_version=1, owner_gen=0, store_epoch=epoch), None, None
+        ),
+        lambda reg, artifact, agent, **claim: reg.commit_cas_if_basis(
+            {artifact: 1}, artifact, agent, expected_version=1, content_hash="h2", **claim
+        ),
+    ),
+    "commit_all": (
+        _batch_row, lambda reg, artifact, agent, **claim: reg.commit_all(agent, {artifact: _entry(1)}, **claim)
+    ),
+    "commit_held": (
+        lambda _artifact, outcome, epoch: _commit_row(outcome, store_epoch=epoch),
+        lambda reg, artifact, agent, **claim: reg.commit_held(_held_commit(artifact, agent), **claim),
+    ),
+}
+_EACH_COMMIT_CALL = pytest.mark.parametrize(("row", "commit"), _COMMIT_CALLS.values(), ids=_COMMIT_CALLS)
+
+
+def _sent_epoch(
+    monkeypatch: pytest.MonkeyPatch, row: Callable[..., tuple], commit: Callable[..., Any], **claim: object
+) -> tuple[object, object]:
+    """What ``commit`` sends for the number and for whether one is required,
+    read off a store that then refuses it."""
+    artifact = uuid4()
+    reg, sent = _asking(row(artifact, "cas_unissuable", 7), monkeypatch)
+    with pytest.raises(CasUnissuable):
+        commit(reg, artifact, uuid4(), **claim)
+    ((statement, _, params),) = sent
+    assert statement.count("%s") == 1 + len(params)
+    return params[-2:]
+
+
+@_EACH_COMMIT_CALL
+@pytest.mark.parametrize(
+    ("claim", "sent"),
+    [
+        ({}, (None, False)),
+        ({"epoch_claim": None}, (None, False)),
+        ({"epoch_claim": EpochClaim()}, (None, False)),
+        ({"epoch_claim": EpochClaim("5")}, ("5", False)),
+        ({"epoch_claim": EpochClaim(None, True)}, (None, True)),
+        # Neither True nor False is no word, so one is required.
+        ({"epoch_claim": EpochClaim("5", None)}, ("5", True)),
+        # What is a number is the store's to say, so these go as they are.
+        ({"epoch_claim": EpochClaim("", True)}, ("", True)),
+        ({"epoch_claim": EpochClaim(" 5", True)}, (" 5", True)),
+    ],
+    ids=["no-claim", "none", "empty", "named", "needed", "neither-word", "blank", "padded"],
+)
+def test_each_commit_sends_the_epoch_it_names_and_whether_one_is_required(
+    monkeypatch: pytest.MonkeyPatch, row: Callable[..., tuple], commit: Callable[..., Any],
+    claim: dict[str, object], sent: tuple[object, object],
+) -> None:
+    assert _sent_epoch(monkeypatch, row, commit, **claim) == sent
+
+
+@_EACH_COMMIT_CALL
+@pytest.mark.parametrize("token", ["5\x00", "\ud800", "\u0665", "5\u00a0", 5], ids=ascii)
+def test_a_text_the_driver_cannot_send_reaches_the_store_as_no_number(
+    monkeypatch: pytest.MonkeyPatch, row: Callable[..., tuple], commit: Callable[..., Any], token: object
+) -> None:
+    """So the store refuses it in its own order, after its other checks."""
+    named, needed = _sent_epoch(monkeypatch, row, commit, epoch_claim=EpochClaim(token, True))
+    assert needed is True and isinstance(named, str) and named.isascii() and not any(map(str.isdigit, named))
+
+
+def _refusal(commit: Callable[..., Any], reg: PostgresArtifactRegistry, artifact: UUID, agent: UUID) -> Any:
+    """What the commit was refused with, raised or answered."""
+    try:
+        answer = commit(reg, artifact, agent, epoch_claim=EpochClaim("5", True))
+    except EpochRefused as refused:
+        return refused
+    return answer.per_artifact[artifact] if isinstance(answer, MultiCommitConflict) else answer
+
+
+@_EACH_COMMIT_CALL
+@pytest.mark.parametrize("reason", ["epoch_stale", "epoch_required"])
+def test_each_commit_refused_over_the_epoch_carries_both_numbers_and_is_told_to_the_observers(
+    monkeypatch: pytest.MonkeyPatch, row: Callable[..., tuple], commit: Callable[..., Any], reason: str
+) -> None:
+    artifact, agent = uuid4(), uuid4()
+    reg, _ = _asking(row(artifact, reason, 7), monkeypatch)
+    reg.conflict_callbacks = []
+    fired = _recorded(reg)
+    refused = _refusal(commit, reg, artifact, agent)
+    assert (refused.reason, refused.named_epoch, refused.store_epoch) == (reason, "5", "7")
+    assert fired == [(artifact, agent, reason)]
+
+
+@_EACH_COMMIT_CALL
+def test_a_number_the_store_never_gave_out_raises_and_no_observer_hears_of_it(
+    monkeypatch: pytest.MonkeyPatch, row: Callable[..., tuple], commit: Callable[..., Any]
+) -> None:
+    artifact = uuid4()
+    reg, _ = _asking(row(artifact, "cas_unissuable", 7), monkeypatch)
+    reg.conflict_callbacks = []
+    fired = _recorded(reg)
+    with pytest.raises(CasUnissuable) as refused:
+        commit(reg, artifact, uuid4(), epoch_claim=EpochClaim("8", True))
+    assert refused.value.comparand == "epoch_token" and refused.value.artifact_id in (artifact, (artifact,))
+    assert fired == []
+
+
+def test_a_commit_answer_this_registry_does_not_know_is_neither_landed_nor_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reg, _ = _asking(_commit_row("perhaps"), monkeypatch)
+    with pytest.raises(pg_registry.PostgresBindingError, match="perhaps") as raised:
+        reg.commit_held(_held_commit(uuid4(), uuid4()))
+    assert not isinstance(raised.value, CoherenceError)
+
+
+def test_a_commit_under_a_grant_whose_answer_was_lost_is_reported_as_unknown() -> None:
+    reg = _bound_registry(_RecordingDriver(row=_bind_row()))
+    reg._conn = _DroppingConnection()  # noqa: SLF001
+    with pytest.raises(CasIndeterminate):
+        reg.commit_held(_held_commit(uuid4(), uuid4()))
+
+
+def test_the_stores_commit_moves_agents_with_the_flags_the_binding_would_send() -> None:
+    """The promotion's own check is not asked for: the function has made it
+    under the same anchor, before it wrote the version."""
+    from tests.coordinator.test_postgres_provisioning import _function_ddl  # noqa: PLC0415
+
+    ddl = _function_ddl(provisioning.render_provisioning_sql(_SCHEMA, provisioning._PROVISIONING_ROLE), "commit_held")
+    flags = pg_registry._TransitionFlags.for_trigger("commit")
+    moves = re.findall(r"set_agent_state\(p_tenant_id, p_artifact_id, \w+, '(\w+)', 'commit', 0, (\w+), (\w+), (\w+)\)", ddl)
+    meant = tuple(str(flag).lower() for flag in (flags.bumps_epoch, flags.reclaims, flags.captures_claim))
+    assert moves == [("INVALID", *meant), ("MODIFIED", *meant)]
+    steps = ("UPDATE anchor ", "SELECT a.name", "'not_held'", "PERFORM persist_artifact(", "'INVALID', 'commit'", "'MODIFIED', 'commit'")
+    assert sorted(steps, key=ddl.index) == list(steps)
 
 
 class _FailingConnection:
@@ -867,7 +1461,7 @@ def test_reconnect_refuses_a_different_store_incarnation(store) -> None:
     from ccs.coordinator.postgres.registry import PostgresBindingError  # noqa: PLC0415
 
     reg = store.registry()
-    first = reg.coordinator_epoch
+    first = reg.store_incarnation
     assert UUID(first).hex == first
     with store.owner() as conn:
         conn.execute("SELECT pg_terminate_backend(%s)", (_backend_pid(reg),))
@@ -877,7 +1471,7 @@ def test_reconnect_refuses_a_different_store_incarnation(store) -> None:
         reg.get_state_map(uuid4())
     with pytest.raises(PostgresBindingError, match="incarnation"):
         reg.get_state_map(uuid4())
-    assert reg.coordinator_epoch == first
+    assert reg.store_incarnation == first
 
 
 def _signature_of(schema: str, function: str) -> str:
@@ -1430,7 +2024,7 @@ def test_commit_cas_refuses_a_missing_expected_version_before_sending(store) -> 
         assert _rows(cur, artifact) == before
         with pytest.raises(psycopg.DatabaseError) as raised:
             cur.execute(
-                f"SELECT * FROM {_SCHEMA}.commit_cas(%s, %s, 'w', NULL, 'h', 'k')", (_TENANT, artifact.hex)
+                f"SELECT * FROM {_SCHEMA}.commit_cas(%s, %s, 'w', NULL, 'h', 'k', NULL, NULL, false)", (_TENANT, artifact.hex)
             )
         assert raised.value.sqlstate == provisioning.NULL_COMPARAND_SQLSTATE
         assert _rows(cur, artifact) == before
@@ -1975,7 +2569,7 @@ def test_commit_all_refuses_a_missing_comparand_and_an_empty_batch(store) -> Non
         with pytest.raises(psycopg.DatabaseError) as raised:
             cur.execute(
                 f"SELECT * FROM {_SCHEMA}.commit_all(%s, 'w', ARRAY[%s], ARRAY[NULL]::bigint[], ARRAY['h'], "
-                "ARRAY[NULL]::bigint[], ARRAY['k'])",
+                "ARRAY[NULL]::bigint[], ARRAY['k'], ARRAY[false], NULL, false)",
                 (_TENANT, x.hex),
             )
         assert raised.value.sqlstate == provisioning.NULL_COMPARAND_SQLSTATE
@@ -2639,13 +3233,14 @@ def test_a_persist_records_its_token_at_the_version_it_wrote(store) -> None:
         assert sorted(tokens.values()) == [2, 2]
         assert tokens[_token(cur, artifact)] == 2
         cur.execute(
-            f"SELECT outcome FROM {_SCHEMA}.commit_cas(%s, %s, %s, 2, 'h', NULL)", (_TENANT, artifact.hex, holder.hex)
+            f"SELECT outcome FROM {_SCHEMA}.commit_cas(%s, %s, %s, 2, 'h', NULL, NULL, NULL, false)",
+            (_TENANT, artifact.hex, holder.hex),
         )
         assert cur.fetchone() == ("win",)
         assert len(_won_tokens(cur, artifact)) == 2
         reused = next(iter(tokens))
         cur.execute(
-            f"SELECT outcome FROM {_SCHEMA}.commit_cas(%s, %s, %s, 3, 'h', %s)",
+            f"SELECT outcome FROM {_SCHEMA}.commit_cas(%s, %s, %s, 3, 'h', %s, NULL, NULL, false)",
             (_TENANT, artifact.hex, holder.hex, reused),
         )
         assert cur.fetchone() == ("win",)
@@ -2658,7 +3253,7 @@ def _tenant_rows(cur, tenant: str) -> tuple:
     tables = (
         "artifacts", "agent_states", "anchor", "session_pins", "session_meta", "commit_tokens", "removed_names",
         "retired_artifact_ids", "caller_principals", "heartbeats", "pending_notices", "foreign_write_counters",
-        "foreign_write_observations", "foreign_write_uncoverable", "conflict_counters",
+        "foreign_write_observations", "foreign_write_uncoverable", "conflict_counters", "transfer_records",
     )
     for table in tables:
         cur.execute(f"SELECT * FROM {_SCHEMA}.{table} WHERE tenant_id = %s", (tenant,))
@@ -2746,6 +3341,64 @@ def test_writes_in_one_tenant_leave_another_tenants_rows_alone(store) -> None:
         assert reg.get_artifact(x).version == 5
 
 
+def _busy_elsewhere(store, giver: UUID) -> UUID:
+    """An artifact both tenants hold, free in this one. In the other, ``giver``
+    handed it on, the handoff is live, and an agent this tenant does not know
+    holds the write grant."""
+    from ccs.coordinator.registry_protocol import TransferRequest  # noqa: PLC0415
+
+    artifact = uuid4()
+    with store.owner() as conn, conn.cursor() as cur:
+        for tenant in (_TENANT, _OTHER_TENANT):
+            _seed(cur, artifact, tenant=tenant)
+        _seed_state(cur, artifact, giver, {"state": "SHARED", "read_generation": 0}, tenant=_OTHER_TENANT)
+    other = store.registry(_OTHER_TENANT)
+    handed = TransferRequest(giver=giver, successor=uuid4(), holders={artifact: giver}, successor_known=True)
+    assert [outcome.transferred for outcome in other.transfer_grants(handed, tick=2, now_unix=1000.0)] == [True]
+    other.set_agent_state(artifact, uuid4(), MESIState.EXCLUSIVE, trigger="write", tick=3)
+    assert other.get_transfer_record(artifact)[1] is True
+    return artifact
+
+
+@pytest.mark.real_substrate
+def test_a_write_grant_neither_sees_nor_ends_what_another_tenant_holds(store) -> None:
+    """Another tenant's writer does not refuse it, its handoff does not fence
+    the giver here, and its copies are neither ended nor named."""
+    writer = uuid4()
+    artifact = _busy_elsewhere(store, writer)
+    with store.owner() as conn, conn.cursor() as cur:
+        before = _tenant_rows(cur, _OTHER_TENANT)
+
+    reg = store.registry()
+    asked = WriteRequest(artifact_id=artifact, agent_id=writer, identity=writer, if_unheld=True)
+    assert reg.acquire_write(asked) == WriteGrant(version=1, ended=())
+
+    assert (reg.get_state_map(artifact), reg.get_transient_map(artifact)) == ({writer: MESIState.EXCLUSIVE}, {})
+    assert reg.get_transfer_record(artifact) is None
+    with store.owner() as conn, conn.cursor() as cur:
+        assert _tenant_rows(cur, _OTHER_TENANT) == before
+
+
+@pytest.mark.real_substrate
+def test_a_commit_under_a_grant_neither_sees_nor_ends_what_another_tenant_holds(store) -> None:
+    """The committer is the giver of the other tenant's live handoff, and that
+    tenant's writer holds the same artifact there."""
+    writer, reader = uuid4(), uuid4()
+    artifact = _busy_elsewhere(store, writer)
+    with store.owner() as conn, conn.cursor() as cur:
+        before = _tenant_rows(cur, _OTHER_TENANT)
+
+    reg = store.registry()
+    reg.set_agent_state(artifact, writer, MESIState.EXCLUSIVE, trigger="write")
+    reg.set_agent_state(artifact, reader, MESIState.SHARED, trigger="fetch")
+    assert reg.commit_held(_held_commit(artifact, writer, expected_version=1)) == ((reader, MESIState.SHARED),)
+
+    assert (reg.get_artifact(artifact).version, reg.get_artifact(artifact).content_hash) == (2, "h4")
+    assert reg.get_state_map(artifact) == {writer: MESIState.MODIFIED, reader: MESIState.INVALID}
+    with store.owner() as conn, conn.cursor() as cur:
+        assert _tenant_rows(cur, _OTHER_TENANT) == before
+
+
 @pytest.mark.real_substrate
 def test_a_batch_naming_an_artifact_twice_is_refused_and_writes_nothing(store) -> None:
     """The binding cannot send a repeated member, but a direct caller can; the
@@ -2759,7 +3412,7 @@ def test_a_batch_naming_an_artifact_twice_is_refused_and_writes_nothing(store) -
         with pytest.raises(psycopg.DatabaseError) as raised:
             cur.execute(
                 f"SELECT * FROM {_SCHEMA}.commit_all(%s, 'w', ARRAY[%s, %s], ARRAY[1, 1]::bigint[], "
-                "ARRAY['h', 'h'], ARRAY[NULL, NULL]::bigint[], ARRAY['k1', 'k2'])",
+                "ARRAY['h', 'h'], ARRAY[NULL, NULL]::bigint[], ARRAY['k1', 'k2'], ARRAY[false, false], NULL, false)",
                 (_TENANT, artifact.hex, artifact.hex),
             )
         assert raised.value.sqlstate == provisioning.DUPLICATE_MEMBER_SQLSTATE
@@ -3443,7 +4096,7 @@ def test_a_remove_waits_out_a_commit_holding_the_anchor(store) -> None:
     results: list[object] = []
     with _open_transaction(store) as writer:
         won = writer.execute(
-            f"SELECT outcome, current_version FROM {_SCHEMA}.commit_cas(%s, %s, %s, 1, 'h', 'k')",
+            f"SELECT outcome, current_version FROM {_SCHEMA}.commit_cas(%s, %s, %s, 1, 'h', 'k', NULL, NULL, false)",
             (_TENANT, artifact.hex, agent.hex),
         ).fetchone()
         assert won == ("win", 2)
@@ -3529,7 +4182,7 @@ def _read_without_content(
 # both have ended.
 _PEERS_BEFORE_A_FIRST_CONTENT = {
     "claim": ("set_agent_state(%s, %s, 'peer', 'EXCLUSIVE', 'write', 2, false, false, false, false, true)", None),
-    "commit": ("commit_cas(%s, %s, 'peer', 1, 'h-peer', 'k')", "h-peer"),
+    "commit": ("commit_cas(%s, %s, 'peer', 1, 'h-peer', 'k', NULL, NULL, false)", "h-peer"),
     "remove": ("remove_artifact(%s, %s)", None),
 }
 
@@ -3652,7 +4305,7 @@ def test_a_null_registration_argument_is_refused_before_any_write(store, arm: st
 _ANCHOR_WRITERS = {
     "commit": (
         MESIState.SHARED,
-        "SELECT outcome FROM {sch}.commit_cas(%s, %s, %s, 1, 'h', 'k')",
+        "SELECT outcome FROM {sch}.commit_cas(%s, %s, %s, 1, 'h', 'k', NULL, NULL, false)",
         lambda reg, artifact, agent: _commit(reg, artifact, agent, 1),
     ),
     "grant": (

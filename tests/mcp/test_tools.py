@@ -40,9 +40,11 @@ from ccs.core.exceptions import (
     WORKSPACE_LINK_KIND,
     CallerPrincipalRefused,
     CasRetriesExhausted,
+    CasUnissuable,
     CasVersionConflict,
     CoherenceDirRefused,
     CoherenceError,
+    CommitEpochRefused,
     CommitLanding,
     EffectInputInvalid,
     EffectRecordUnsupported,
@@ -527,10 +529,12 @@ _TOOL_NAMES = (
     "swg_effect_begin", "swg_effect_settle",
 )
 #: FROZEN: the refusal types the shared table answers that a swg_write never
-#: meets: a compare-and-set's own three, a start's refusal of ``.coherence``
+#: meets: a compare-and-set's own four, a start's refusal of ``.coherence``
 #: (no tool call carries it), and a second thread on the volume, which the
 #: server's lock rules out.
-_NOT_FROM_A_WRITE = (CasVersionConflict, CasRetriesExhausted, ViewWedged, CoherenceDirRefused, InternalConcurrencyError)
+_NOT_FROM_A_WRITE = (
+    CasVersionConflict, CasRetriesExhausted, CasUnissuable, ViewWedged, CoherenceDirRefused, InternalConcurrencyError,
+)
 #: The tools whose refusals map through the shared table alone.
 _SHARED_TABLE_TOOLS = ("swg_reacquire",)
 #: Constructor arguments for the refusal types that take more than a message.
@@ -541,6 +545,7 @@ _REFUSAL_ARGS: dict[type, tuple[object, ...]] = {
     OtherHolder: ("data/x.md", "5d0f3c9a8b7e4d21a6c3b2e1f0d9c8b7"),
     LinkOutOfManaged: ("data/l/x.md", "data/l", "other/x.md"),
     CasRetriesExhausted: ("data/x.md", 8, 3),
+    CasUnissuable: ("data/x.md", "epoch_token"),
     CoherenceDirRefused: ("coherence_link", "/ws/.coherence", "detail"),
     RedirectRefused: ("http://elsewhere/", 307),
     WorkspacePathRefused: (WORKSPACE_LINK_KIND,),
@@ -590,10 +595,12 @@ def _instances(kind: type) -> list[BaseException]:
 
 def _refusals(kinds: Iterable[type]) -> list[BaseException]:
     """Every refusal of ``kinds``, each compare-and-set refusal by the reason
-    it carries, each caller-principal refusal settled or not, and a plain
+    it carries, as each write refused over its epoch, each caller-principal
+    refusal settled or not, and a plain
     ``CoherenceError``, which no row recognises."""
     found = [exc for kind in kinds for exc in _instances(kind)]
     found += [CasVersionConflict("data/x.md", 1, 2, reason=reason) for reason in deny._CAS_TERMINALS]
+    found += [CommitEpochRefused(reason) for reason in deny._WRITE_EPOCH_TERMINALS]
     found += [
         CallerPrincipalRefused(reason, "detail", settled=settled)
         for reason in sorted(CALLER_PRINCIPAL_REASONS)

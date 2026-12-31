@@ -18,7 +18,7 @@ hands the classifier what it found (or that it found nothing).
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import KW_ONLY, dataclass
+from dataclasses import KW_ONLY, InitVar, dataclass
 from types import MappingProxyType
 from typing import Any
 from uuid import UUID
@@ -28,7 +28,10 @@ from .exceptions import (
     BASIS_MEMBER_CONTENT_DIFFERS,
     BASIS_MEMBER_REPLACED,
     BASIS_MEMBER_UNMANAGED,
+    CAS_UNISSUABLE_REASON,
     COMMIT_UNCONFIRMED_REASON,
+    EPOCH_REQUIRED_REASON,
+    EPOCH_STALE_REASON,
     GIVER_FENCED_REASON,
     HOLD_CONTENT_CLAIM_ABSENT,
     HOLD_INPUT_VANISHED,
@@ -38,6 +41,7 @@ from .exceptions import (
     OCC_IS_SHARED_OR_INVALID_ONLY_REASON,
     OTHER_HOLDER_REASON,
     STALE_READ_GENERATION_REASON,
+    _epoch_fields,
 )
 from .substrate import SHA256_HEX_RE
 
@@ -73,6 +77,9 @@ BASIS_TARGET_REFUSAL_REASONS: frozenset[str] = frozenset(
         OCC_CALLER_TRANSIENT_REASON,
         GIVER_FENCED_REASON,
         OCC_IS_SHARED_OR_INVALID_ONLY_REASON,
+        EPOCH_STALE_REASON,
+        EPOCH_REQUIRED_REASON,
+        CAS_UNISSUABLE_REASON,
     }
 )
 
@@ -157,6 +164,11 @@ class BasisMember:
     the hash the coordinator records; one that names none is not. The fields are
     the serialized form; another process rebuilds the member with
     ``BasisMember(**fields)``.
+
+    ``read_epoch`` is the coordinator epoch the read was answered with, kept by
+    the volume that made it. It is not a field: it takes no part in the
+    serialized form, in equality or in the ``repr``, so a member rebuilt from
+    its fields has none, while ``dataclasses.replace`` and a copy keep it.
     """
 
     path: str
@@ -165,8 +177,10 @@ class BasisMember:
     name_kind: str = NAME_KIND_FILE
     _: KW_ONLY
     content_hash: str | None = None
+    read_epoch: InitVar[str | None] = None
 
-    def __post_init__(self) -> None:
+    def __post_init__(self, read_epoch: str | None) -> None:
+        object.__setattr__(self, "read_epoch", read_epoch)
         _check_path(self.path)
         _check_version(self.version)
         if self.registration is not None:
@@ -414,13 +428,25 @@ class CommittedTarget:
     version: int
 
 
+def epochs_from_wire(epochs: object) -> tuple[str | None, str | None]:
+    """The two numbers of an ``epochs`` key, the named one and the store's. They
+    explain the refusal and decide nothing, so a value that is not text is left
+    out and never fails the answer that carries it."""
+    if not isinstance(epochs, Mapping):
+        return None, None
+    named, store = (value if isinstance(value, str) else None for value in (epochs.get("named"), epochs.get("store")))
+    return named, store
+
+
 @dataclass(frozen=True)
 class TargetRefusal:
     """Why the target's own compare-and-swap was refused while the basis held.
 
     ``reason`` is one of :data:`BASIS_TARGET_REFUSAL_REASONS`. The generation
     pair is carried both or neither; ``successor`` and ``version_at_transfer``
-    ride only a fenced giver's refusal.
+    ride only a fenced giver's refusal, and ``named_epoch`` and
+    ``store_epoch``, as one ``epochs`` key, only a refusal over the coordinator
+    epoch.
     """
 
     path: str
@@ -430,6 +456,8 @@ class TargetRefusal:
     owner_generation: int | None = None
     successor: str | None = None
     version_at_transfer: int | None = None
+    named_epoch: str | None = None
+    store_epoch: str | None = None
 
     def __post_init__(self) -> None:
         if self.reason not in BASIS_TARGET_REFUSAL_REASONS:
@@ -450,11 +478,14 @@ class TargetRefusal:
             "version_at_transfer": self.version_at_transfer,
         }
         body.update({key: value for key, value in optional.items() if value is not None})
-        return body
+        return {**body, **_epoch_fields(self)}
 
     @classmethod
     def from_wire(cls, fields: Mapping[str, Any]) -> TargetRefusal:
+        named_epoch, store_epoch = epochs_from_wire(fields.get("epochs"))
         return cls(
+            named_epoch=named_epoch,
+            store_epoch=store_epoch,
             path=fields["path"],
             reason=fields["reason"],
             current_version=_int_or_none(fields["current_version"], what="current_version"),

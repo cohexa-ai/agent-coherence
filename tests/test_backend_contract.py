@@ -335,8 +335,10 @@ def test_r9_names_two_constructions_that_are_not_the_atomic_step() -> None:
     [
         ("abort_guard", "each call made inside it is a transaction of its own"),
         ("get_state_map", "a grant that would make a second writer is refused by a unique index"),
-        ("get_state_map", "both writers can be admitted, and the store then keeps the later grant"),
-        ("get_transfer_record", "neither it nor its successor can commit until that grant or the handoff ends"),
+        ("get_state_map", "of two coordinators asked for a free file one is refused, naming the other's writer"),
+        ("get_state_map", "A fetch still reads it and grants in a later call"),
+        ("get_transfer_record", "a giver whose handoff landed through another coordinator is refused"),
+        ("get_transfer_record", "A compare-and-swap commit still reads the record first and lands in a later call"),
         ("close", "the Postgres registry opens no new connection for it"),
     ],
 )
@@ -388,11 +390,44 @@ def test_only_a_whole_record_counts_as_a_liveness_declaration(value: object, is_
 
 
 def test_r12_epoch_backend_is_monotonic_int_local_stays_uuid() -> None:
-    """R12: backend epoch is a monotonic-increasing integer; the shipped local
-    epoch stays an opaque uuid4 string; the migration is deferred."""
+    """R12: a backend's epoch is an integer that only rises; the shipped local
+    epoch stays an opaque uuid4 string."""
     assert "monotonic" in R12_EPOCH.backend_contract.lower()
     assert "uuid4" in R12_EPOCH.shipped_local.lower()
-    assert "deferred" in R12_EPOCH.migration_scope.lower()
+
+
+def test_r12_names_every_event_that_advances_the_epoch_and_what_does_not() -> None:
+    """The one event a shipped registry carries out is the explicit advance,
+    and the text says so for each of the others."""
+    assert [event for event, _ in R12_EPOCH.advancing_events] == [
+        "an explicit advance",
+        "a second coordinator taking over a tenant",
+        "another server taking over the store",
+    ]
+    explicit, *others = (what for _, what in R12_EPOCH.advancing_events)
+    assert "advance_epoch" in explicit and "PostgresArtifactRegistry" in explicit
+    assert all("No shipped registry does this" in what for what in others)
+    assert "read again" in R12_EPOCH.advance_cost
+    assert "PostgresArtifactRegistry compares it in the step that commits" in R12_EPOCH.advance_cost
+    assert "names none, and an advance does not stop it" in R12_EPOCH.advance_cost
+    for not_one in ("restart", "reconnect", "first bind"):
+        assert not_one in R12_EPOCH.backend_contract, not_one
+
+
+def test_r12_states_the_rule_after_a_restore_beside_its_limits() -> None:
+    assert "advance every tenant's epoch once" in R12_EPOCH.restore_rule
+    assert "clock was set back" in R12_EPOCH.restore_rule
+    assert "runs behind the clock of the server that gave them out" in R12_EPOCH.restore_rule
+    assert "one a second" in R12_EPOCH.restore_rule
+
+
+def test_r12_a_token_the_store_never_issued_is_neither_stale_nor_absent() -> None:
+    """Moving a workspace from SQLite leaves its clients holding a uuid4
+    label, and upgrading a Postgres store leaves them its id. No comparison
+    with a number can call either older."""
+    for unissued in ("uuid4 label", "the store's own id", "a number above the store's own"):
+        assert unissued in R12_EPOCH.unissued_token, unissued
+    assert "neither stale nor absent" in R12_EPOCH.unissued_token
 
 
 def test_r13_content_posture_is_hash_only_with_declared_retention() -> None:

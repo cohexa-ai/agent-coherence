@@ -158,7 +158,10 @@ One more check, **Real Postgres**, runs on every pull request but is not
 required. It starts a Postgres server pinned by image digest and runs the
 `real_substrate` tests in `tests/adapters/test_coherent_row.py`,
 `tests/conformance/test_cross_process_coordinator.py`,
+`tests/conformance/test_pg_epoch.py`,
+`tests/conformance/test_pg_epoch_compare.py`,
 `tests/conformance/test_pg_fan_in.py`,
+`tests/conformance/test_pg_generation_bump_race.py`,
 `tests/conformance/test_pg_three_leg_negative_controls.py`,
 `tests/conformance/test_pg_tier1.py`,
 `tests/conformance/test_tier_honesty.py`,
@@ -185,14 +188,14 @@ and fail unless each is version 17, the server's own:
 docker run -d --name ccs-pg-local -p 127.0.0.1:55432:5432 -e POSTGRES_HOST_AUTH_METHOD=trust postgres:17.12-trixie
 until docker exec ccs-pg-local pg_isready -h 127.0.0.1 -U postgres; do sleep 1; done
 python3 -m venv /tmp/ccs-pg-venv && /tmp/ccs-pg-venv/bin/pip install -e ".[dev,coherent-row]"
-CCS_TEST_PG_DSN=postgresql://postgres@127.0.0.1:55432/postgres /tmp/ccs-pg-venv/bin/pytest -m real_substrate -n 0 --junitxml=/tmp/real-postgres.xml tests/adapters/test_coherent_row.py tests/conformance/test_cross_process_coordinator.py tests/conformance/test_pg_fan_in.py tests/conformance/test_pg_three_leg_negative_controls.py tests/conformance/test_pg_tier1.py tests/conformance/test_tier_honesty.py tests/coordinator/test_postgres_liveness.py tests/coordinator/test_postgres_provisioning.py tests/coordinator/test_postgres_registry.py tests/coordinator/test_registry_parity.py tests/test_registry_selection.py tests/two_host/test_one_machine.py
+CCS_TEST_PG_DSN=postgresql://postgres@127.0.0.1:55432/postgres /tmp/ccs-pg-venv/bin/pytest -m real_substrate -n 0 --junitxml=/tmp/real-postgres.xml tests/adapters/test_coherent_row.py tests/conformance/test_cross_process_coordinator.py tests/conformance/test_pg_epoch.py tests/conformance/test_pg_epoch_compare.py tests/conformance/test_pg_fan_in.py tests/conformance/test_pg_generation_bump_race.py tests/conformance/test_pg_three_leg_negative_controls.py tests/conformance/test_pg_tier1.py tests/conformance/test_tier_honesty.py tests/coordinator/test_postgres_liveness.py tests/coordinator/test_postgres_provisioning.py tests/coordinator/test_postgres_registry.py tests/coordinator/test_registry_parity.py tests/test_registry_selection.py tests/two_host/test_one_machine.py
 python3 tools/real_postgres_guard.py --junit-xml /tmp/real-postgres.xml
 docker rm -f ccs-pg-local
 ```
 
-`make conformance-pg` runs only the races between separate processes, in about
-20 seconds. It needs the same server still running, that environment activated
-and `CCS_TEST_PG_DSN` exported.
+`make conformance-pg` runs only the races between separate processes and the
+coordinator epoch's tests, in about a minute. It needs the same server still
+running, that environment activated and `CCS_TEST_PG_DSN` exported.
 
 `make pg-commit-budget` measures how often one file can be committed on that
 server, in about five minutes, and needs `pgbench` on `PATH` too. It prints the

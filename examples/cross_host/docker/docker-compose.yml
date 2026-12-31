@@ -1,24 +1,59 @@
-# Remote coordinator demo (both scenarios): two containers (separate network
-# namespaces) on a private-range bridge, one centralized coordinator.
+# Remote coordinator demo (both scenarios): a coordinator and a client in two
+# containers (separate network namespaces) on a private-range bridge, and the
+# coordinator's store in a third, which has no network.
+#   store                    — a Postgres that only the coordinator reaches, through
+#                              a Unix socket in the storesocket volume.
 #   coordinator (172.28.0.2) — mints its certificates, binds beyond loopback and
-#                              serves https; the shared .coherence volume carries
-#                              the bearer secret + port to the client, the ca
-#                              volume the CA certificate.
+#                              serves https; the volume of its workspace carries the
+#                              bearer secret + port to the client, the ca volume the
+#                              CA certificate.
 #   client                   — connects to 172.28.0.2 (never spawns), runs the demo.
 # Run:  docker compose up --build --abort-on-container-exit --exit-code-from client
 services:
+  store:
+    build:
+      context: ../../..
+      dockerfile: examples/cross_host/docker/Dockerfile
+      target: store
+    network_mode: none
+    volumes:
+      - storesocket:/var/run/postgresql
+      - storedata:/var/lib/postgresql/data
+    environment:
+      POSTGRES_DB: coherence
+      POSTGRES_USER: postgres
+      # No password: nothing but the socket's volume leads here.
+      POSTGRES_HOST_AUTH_METHOD: trust
+    healthcheck:
+      # Over TCP, since the server the image starts to provision has the socket alone.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "ccs_app", "-d", "coherence"]
+      interval: 1s
+      timeout: 5s
+      retries: 60
+
   coordinator:
     build:
       context: ../../..
       dockerfile: examples/cross_host/docker/Dockerfile
+      target: demo
+    depends_on:
+      store:
+        condition: service_healthy
     networks:
       cohnet:
         ipv4_address: 172.28.0.2
+    # The state names the host it was made on, and a container's own name changes.
+    hostname: coordinator
     volumes:
-      - coordstate:/coord/.coherence
+      - coordstate:/coord
       - ca:/ca
+      - storesocket:/var/run/postgresql
     environment:
       CCS_REMOTE_COORDINATOR: "1"
+      # Beyond loopback a coordinator needs a store that compares the epoch a
+      # commit names, and SQLite does not.
+      CCS_REGISTRY_URL: postgresql://ccs_app@/coherence?host=/var/run/postgresql
+      CCS_REGISTRY_SCHEMA: ccs
     command:
       - bash
       - /app/examples/cross_host/docker/coordinator_entry.sh
@@ -28,12 +63,13 @@ services:
     build:
       context: ../../..
       dockerfile: examples/cross_host/docker/Dockerfile
+      target: demo
     depends_on:
       - coordinator
     networks:
       - cohnet
     volumes:
-      - coordstate:/coord/.coherence:ro
+      - coordstate:/coord:ro
       - ca:/ca:ro
     environment:
       # Also set in the image (Dockerfile ENV); declared here so the remote
@@ -58,3 +94,5 @@ networks:
 volumes:
   coordstate:
   ca:
+  storesocket:
+  storedata:

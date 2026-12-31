@@ -26,6 +26,10 @@ from ccs.coordinator.registry_protocol import (
     TRANSFER_ENDED_STATUSES,
 )
 from ccs.core.exceptions import (
+    CAS_UNISSUABLE_REASON,
+    EPOCH_REQUIRED_REASON,
+    EPOCH_STALE_REASON,
+    GIVER_FENCED_REASON,
     OTHER_HOLDER_REASON,
     STALE_READ_GENERATION_REASON,
     VERSION_MISMATCH_REASON,
@@ -74,13 +78,17 @@ def _render_role(name: str) -> str:
     return f'"{name}"'
 
 
-# The arbitration function's typed outcomes. Three alias the shipped reason
-# constants, so the words the SQL returns and the words a Python caller maps
-# them to are one symbol each.
+# The functions' typed outcomes. Those a caller is refused with alias the
+# shipped reason constants, so the words the SQL returns and the words a Python
+# caller maps them to are one symbol each.
 OUTCOME_WIN = "win"
 OUTCOME_VERSION_MISMATCH = VERSION_MISMATCH_REASON
 OUTCOME_OTHER_HOLDER = OTHER_HOLDER_REASON
 OUTCOME_STALE_READ_GENERATION = STALE_READ_GENERATION_REASON
+OUTCOME_HANDED_OFF = GIVER_FENCED_REASON
+OUTCOME_EPOCH_REQUIRED = EPOCH_REQUIRED_REASON
+OUTCOME_CAS_UNISSUABLE = CAS_UNISSUABLE_REASON
+OUTCOME_EPOCH_STALE = EPOCH_STALE_REASON
 OUTCOME_CORRUPTION = "corruption"
 OUTCOME_NOT_HELD = "not_held"
 OUTCOME_BASIS_MOVED = "basis_moved"
@@ -104,8 +112,14 @@ _OUTCOME_FIELDS = {
 # it, nor change a parameter's name or default, or the result: such a change
 # needs a step of the upgrade that drops the function first (_upgrade_steps).
 ARBITRATION_FUNCTION = "commit_cas"
+PERSIST_FUNCTION = "persist_artifact"
 GRANT_TRANSITION_FUNCTION = "set_agent_state"
 SCHEMA_VERSION_FUNCTION = "schema_version"
+
+# The function whose grants tell an upgrade which role the coordinators use. No
+# step may drop it: one that did would take the grants of every role but the one
+# the script runs for.
+GRANT_WITNESS_FUNCTION = "register_artifact"
 
 # The function that decides a commit, rendered from the arbitration template.
 # No role but the schema's owner may call it: every commit reaches it through
@@ -118,7 +132,7 @@ DECIDE_FUNCTION = "decide_commit_cas"
 # data. Under a version no release carries yet, applying the upgrade script
 # again installs a new function or a changed body, never a changed header or
 # table.
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 5
 
 # The private SQLSTATEs of the functions' own refusals. Class CC is not one
 # Postgres uses, so no server error can be mistaken for one of these.
@@ -130,6 +144,9 @@ OUTSIDE_REQUEST_SQLSTATE = "CC005"
 REGISTRATION_REFUSED_SQLSTATE = "CC006"
 FORGET_REFUSED_SQLSTATE = "CC007"
 EFFECT_INPUT_SQLSTATE = "CC008"
+# A read or an advance of the coordinator epoch in a tenant that has none, or a
+# commit that names or needs one there.
+MISSING_EPOCH_SQLSTATE = "CC010"
 # The upgrade script's own refusal: a caller that does not own the schema, a
 # store it does not move, a role the store's functions are not granted to, or a
 # new object that grants more than provisioning does. No function the binding
@@ -147,15 +164,18 @@ FOREIGN_WRITE_COLUMNS = {outcome: f"{outcome}_count" for outcome in FOREIGN_WRIT
 SENTINEL_TENANT_ID = "__ccs_store__"
 STORE_INCARNATION_ARTIFACT_ID = "__ccs_store_incarnation__"
 
+# The longest reason an advance of the coordinator epoch keeps.
+EPOCH_REASON_MAX_CHARS = 500
+
 _ONE_WRITER_INDEX = "agent_states_one_me_holder"
 
 # The argument types that name each function in REVOKE and GRANT.
-_ARBITRATION_ARG_TYPES = "text, text, text, bigint, text, text, bigint"
+_ARBITRATION_ARG_TYPES = "text, text, text, bigint, text, text, bigint, text, boolean"
 _TRANSITION_ARG_TYPES = "text, text, text, text, text, bigint, boolean, boolean, boolean, boolean, boolean"
 _SET_TRANSIENT_ARG_TYPES = "text, text, text, text, bigint"
 _PERSIST_ARG_TYPES = "text, text, text, text, bigint, text, bigint, text, text"
-_COMMIT_ALL_ARG_TYPES = "text, text, text[], bigint[], text[], bigint[], text[]"
-_BASIS_ARG_TYPES = "text, text, text, bigint, text, text, bigint, text[], bigint[]"
+_COMMIT_ALL_ARG_TYPES = "text, text, text[], bigint[], text[], bigint[], text[], boolean[], text, boolean"
+_BASIS_ARG_TYPES = "text, text, text, bigint, text, text, bigint, text[], bigint[], text, boolean"
 _CAPTURE_ARG_TYPES = "text, text, text[], text, bigint"
 _SESSION_READ_ARG_TYPES = "text, text"
 _SESSION_LIST_ARG_TYPES = "text"
@@ -192,6 +212,11 @@ _EFFECT_READ_ARG_TYPES = "text, text"
 _EFFECT_BASIS_ARG_TYPES = "text, text[], text[]"
 _EFFECT_BEGIN_ARG_TYPES = "text, text, text, text, text, text, text, double precision, text[], text[], jsonb"
 _EFFECT_SETTLE_ARG_TYPES = "text, text, text, double precision, text, text"
+_START_EPOCH_ARG_TYPES = "text"
+_CURRENT_EPOCH_ARG_TYPES = "text"
+_ADVANCE_EPOCH_ARG_TYPES = "text, text"
+_ACQUIRE_WRITE_ARG_TYPES = "text, text, text, text, boolean, double precision"
+_COMMIT_HELD_ARG_TYPES = "text, text, text, text, bigint, text, bigint, text, text, boolean"
 _SCHEMA_VERSION_SIG = "{sch}." + SCHEMA_VERSION_FUNCTION + "()"
 
 
@@ -222,11 +247,57 @@ _NOTICE_LOCK_SQL = (
     "PERFORM pg_advisory_xact_lock(hashtextextended('preemption notice:' || p_tenant_id || ':' || p_agent, 0));"
 )
 
+# The transaction-scoped lock on one tenant's coordinator epoch, keyed by
+# schema and tenant. An advance takes it alone. A commit that names a number, or
+# needs one, shares it with the others and takes it after its last anchor, so no
+# call that holds it waits for an anchor and none closes a cycle. An advance
+# queues for it like any other, which a row lock would not let it do: commits
+# that kept sharing the row held an advance off until they stopped.
+_EPOCH_LOCK_KEY_SQL = "hashtextextended('{sch}:epoch:' || p_tenant_id, 0)"
+
+# The last check of a commit, in each function that decides one: the number the
+# commit names against the tenant's. It sets the outcome, or leaves it NULL. The
+# lock and the read are two statements, so the read sees what an advance that
+# held the lock committed. A number is one the store can have given out only when
+# it is a positive decimal without a leading zero and is not above the store's;
+# the CASE casts no other text, and in parentheses its THEN does not end the
+# condition.
+# Whether one is needed is the coordinator's rule; when that is not said, it is.
+_EPOCH_CHECK_SQL = """\
+IF p_epoch_token IS NOT NULL OR p_epoch_required IS NOT FALSE THEN
+    PERFORM pg_advisory_xact_lock_shared({lock_key});
+    SELECT e.epoch INTO store_epoch FROM coordinator_epochs e WHERE e.tenant_id = p_tenant_id;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'ccs: the tenant has no coordinator epoch'
+            USING ERRCODE = '{missing_epoch}';
+    END IF;
+    IF p_epoch_token IS NULL THEN
+        outcome := '{epoch_required}';
+    ELSIF (CASE WHEN p_epoch_token ~ '^[1-9][0-9]{{0,18}}$'
+                THEN p_epoch_token::numeric > store_epoch ELSE true END) THEN
+        outcome := '{cas_unissuable}';
+    ELSIF p_epoch_token::numeric < store_epoch THEN
+        outcome := '{epoch_stale}';
+    END IF;
+END IF;"""
+
 
 def _indented(sql: str, indent: int) -> str:
     """``sql`` for a placeholder ``indent`` spaces in."""
     first, *rest = sql.splitlines()
     return "\n".join([first, *(" " * indent + line for line in rest)])
+
+
+def _epoch_check(sch: str, indent: int) -> str:
+    """The epoch check for a placeholder ``indent`` spaces in."""
+    sql = _EPOCH_CHECK_SQL.format(
+        lock_key=_EPOCH_LOCK_KEY_SQL.format(sch=sch),
+        missing_epoch=MISSING_EPOCH_SQLSTATE,
+        epoch_required=OUTCOME_EPOCH_REQUIRED,
+        cas_unissuable=OUTCOME_CAS_UNISSUABLE,
+        epoch_stale=OUTCOME_EPOCH_STALE,
+    )
+    return _indented(sql, indent)
 
 
 def _store_seconds(instant: str) -> str:
@@ -272,13 +343,18 @@ _FUNCTION_FIELDS = {
     # the decision, so its refusals are counted as commit_cas's are.
     "arbitration_fn_name": ARBITRATION_FUNCTION,
     "decide_fn": DECIDE_FUNCTION,
+    "persist_fn": PERSIST_FUNCTION,
     "corruption": OUTCOME_CORRUPTION,
     "basis_moved": OUTCOME_BASIS_MOVED,
     "version_mismatch": OUTCOME_VERSION_MISMATCH,
     "other_holder": OUTCOME_OTHER_HOLDER,
+    "handed_off": OUTCOME_HANDED_OFF,
     "win": OUTCOME_WIN,
     "not_held": OUTCOME_NOT_HELD,
     "stale_read_generation": OUTCOME_STALE_READ_GENERATION,
+    "epoch_required": OUTCOME_EPOCH_REQUIRED,
+    "cas_unissuable": OUTCOME_CAS_UNISSUABLE,
+    "epoch_stale": OUTCOME_EPOCH_STALE,
     "missing": OUTCOME_MISSING,
     "negative": OUTCOME_NEGATIVE,
     "moved": OUTCOME_MOVED,
@@ -292,6 +368,7 @@ _FUNCTION_FIELDS = {
     "forget_refused": FORGET_REFUSED_SQLSTATE,
     "effect_input_invalid": EFFECT_INPUT_SQLSTATE,
     "missing_artifact": MISSING_ARTIFACT_SQLSTATE,
+    "missing_epoch": MISSING_EPOCH_SQLSTATE,
     "handoff": HANDOFF_TRIGGER,
     "ended_statuses": _sql_quoted(sorted(TRANSFER_ENDED_STATUSES)),
     "holder_states": _HOLDER_STATES_SQL,

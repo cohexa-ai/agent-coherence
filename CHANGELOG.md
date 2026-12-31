@@ -7,7 +7,7 @@ Alpha — APIs may change before `v1.0`.
 ## [Unreleased]
 
 **Upgrade note for a store in Postgres:** the store moves from schema version 2
-to 3. Nothing upgrades it for you, and a start on an older store is refused
+to 5. Nothing upgrades it for you, and a start on an older store is refused
 (`BackendBindRefused`, cause `store_refused`). Upgrade the package for every
 workspace on the store, drain each one with `agent-coherence-coordinator
 --prepare-for-migration`, check that no coordinator is still connected, take a
@@ -31,7 +31,13 @@ start with `--tls-cert` and `--tls-key`; then give every client the new port, th
 secret, the CA file and `CCS_REMOTE_TLS=1`. A coordinator behind a TLS front on its
 own machine can stay on loopback instead; a front on another machine has to move
 there, or go. A client that already used https needs a CA's certificate in
-`CCS_REMOTE_CA_FILE`, not the server's own.
+`CCS_REMOTE_CA_FILE`, not the server's own. Such a coordinator also needs its state
+in Postgres now: one that kept it in SQLite starts on a store you provision, which is
+empty. The versions, write grants, handoffs, checkpoints and effect records stay behind
+in `state.db`, and the files on disk are not touched. Postgres needs a workspace disk
+that folds no file names, so a coordinator on a macOS disk cannot serve beyond loopback
+in this release. On loopback, behind a TLS front on the same machine too, SQLite serves
+as before.
 The guide's
 [Move a remote coordinator to https](docs/guide.md#move-a-remote-coordinator-to-https)
 gives each command.
@@ -65,8 +71,49 @@ gives each command.
   id. It refuses, changing nothing, a caller that does not own the schema, a
   login the store was not provisioned for and a store that lacks a table of its
   version. It replaces every function, so it also repairs a store that lacks
-  one, other than `schema_version` or `commit_cas`. A second run changes
+  one, other than `schema_version` or `register_artifact`. A second run changes
   nothing.
+- **On Postgres, `coordinator_epoch` is a number that only rises,** one for each
+  tenant, kept in the store. It was the store's id. It starts at the store's clock
+  in seconds, a restart leaves it as it is, and
+  `PostgresArtifactRegistry.advance_epoch(reason)`, or the store function of that
+  name, raises it and records the reason, the login and the time. An advance ends
+  no grant and no session. After restoring a store from a dump, advance it once.
+  The members are the `CoordinatorEpochStore` capability of
+  `ccs.coordinator.registry_protocol`, which a backend of your own may offer and need
+  not. The guide's [The coordinator epoch](docs/guide.md#the-coordinator-epoch)
+  section has the command and the limits.
+- **A volume over https names, in each commit, the `coordinator_epoch` its read was
+  answered with** (remote coordinator mode, experimental). It sends
+  `want_coordinator_epoch` with a read or a write grant, and returns the answer's
+  number as `epoch_token`. A read the coordinator denied keeps its number when the
+  bytes it gave are the content on record. Requests over plain HTTP are unchanged.
+- **On Postgres, a commit that names an old `coordinator_epoch` is refused,** in the
+  store's own step, so no commit lands under a number that was already advanced. A
+  coordinator on a non-loopback address also refuses a commit that names none, so
+  upgrade its clients before it. A client on the coordinator's own machine names none
+  and is not stopped by an advance. The reasons are `epoch_stale`, `epoch_required`
+  and, for a number the store has no record of giving out, `cas_unissuable`. They
+  reach a caller through the errors a lost compare-and-swap raises already, and as
+  `EpochRefused`, `CasUnissuable` and, from a volume's `write()`,
+  `CommitEpochRefused`, a `CommitPreempted`, all in `ccs.core.exceptions`. Over HTTP
+  the answer adds both numbers in `epochs`. SQLite compares nothing. The guide's
+  [The number a commit names](docs/guide.md#the-number-a-commit-names) has the calls,
+  the HTTP keys and the limits.
+- **`agent-coherence-coordinator --advance-epoch --reason TEXT`** advances the
+  `coordinator_epoch` of a workspace on Postgres, so that every remote client reads
+  again before it writes. It refuses a store that is not the one the workspace is
+  pinned to, starts and stops nothing, and exits `0` when it advanced, `2` when it did
+  not and `3` when it cannot tell.
+- **`CoherentVolume.atomic_publish` creates files together.** Name a file at version 0
+  and the batch lands only if the file is not on your disk and the coordinator has no
+  content on record for it. A refused batch says which file and why, in the `reason` of
+  `CasVersionConflict`. Over HTTP, `/session/begin` takes `must_be_new` and answers
+  `new_files`, and a write of `/session/commit_all` takes `must_be_new`.
+- **A workspace restore over HTTP names a number too.** `/workspace/restore/status`
+  answers the store's `coordinator_epoch`, and `/workspace/restore/register` takes it
+  as `epoch_token`: a restore that began before an advance is refused before it claims
+  the checkpoint.
 - **`CoordinatorService.enforce_liveness` runs one sweep by the clock the
   registry's times are on:** the two passes there were, on a registry that
   keeps its callers' ticks, or the store's own sweep. It takes the three
@@ -101,6 +148,12 @@ gives each command.
   optional: a factory written for an earlier release runs as before. The guide's
   [Backend conformance kit](docs/guide.md#backend-conformance-kit) section
   describes them.
+- **The conformance kit checks a backend that compares the coordinator epoch.** For a
+  registry that declares `compares_coordinator_epoch = True`,
+  `assert_epoch_stale_rejected_inside_step` commits in one process while another
+  advances the number, `assert_absent_epoch_rejected_on_routed_write` commits without
+  one, and `assert_unissuable_comparand_is_rejected` names numbers the store never
+  gave out. No other registry has to run them.
 
 ### Changed
 
@@ -112,6 +165,11 @@ gives each command.
   `CCS_REMOTE_TLS=1`, with `CCS_REMOTE_CA_FILE` for a private CA, replaces
   `CCS_REMOTE_INSECURE`. Each side's refusal names its own when they are still set;
   beside https, each gives one warning per process.
+- **A coordinator beyond loopback needs a store in Postgres.** On the default SQLite
+  store its start is refused before a store is opened, with exit `2`, or
+  `BackendBindRefused`, cause `config`, from Python: such a coordinator needs a
+  `coordinator_epoch` with every commit, and SQLite does not compare it. On loopback
+  either store serves.
 - **`CCS_REMOTE_CA_FILE` may hold only certificate-authority certificates**, and a
   server that presents one of them is refused before the bearer is sent. A client
   whose file holds the server's own certificate needs the CA's there instead.
@@ -136,6 +194,29 @@ gives each command.
   reason, are the store's clock**, where they were the coordinator host's. So is
   `tick` in the sweep's log line, which has none when the store's clock could
   not be read. On SQLite nothing changes.
+- **On Postgres, taking a file for writing is one call to the store.** The
+  coordinator sent several: reads of the file, its handoff and its holders, two
+  for each other agent's copy, and the grant itself. The store now does all of
+  it in one transaction, so a call that fails partway no longer leaves the
+  readers' copies ended with no writer. The order of the refusals and what each
+  one says are unchanged, and on SQLite nothing changes. A registry of your own
+  may offer the same as the `WriteAcquireStore` capability of
+  `ccs.coordinator.registry_protocol`, by naming `acquire_write` in its class
+  attribute `one_step_operations`, and need not. One that names it and does not
+  have it, or whose attribute cannot be read, has every request to take a file
+  for writing refused with `StoreStepUnavailable` (new in `ccs.core.exceptions`).
+- **On Postgres, a commit under a write grant is one call to the store.** This is
+  the commit a file edit makes. The coordinator sent several: the new version,
+  then two for each reader's copy, then the writer's own state. The store now does
+  all of it in one transaction, so a commit that fails partway records nothing,
+  and none ends a copy or a write grant taken after its version landed. The order
+  of the refusals and what each one says are unchanged. One is new: when the file
+  moved to another version after the coordinator read it and the writer still
+  holds the grant, the commit is refused with `CasRetryable`, cause
+  `commit_version_moved`, and nothing is recorded. The writer's next commit needs
+  no new read. On SQLite nothing changes. A registry of your own may offer the
+  same as the `HeldCommitStore` capability, by naming `commit_held` in
+  `one_step_operations`, and need not.
 - **The backend contract names two constructions that look like the one atomic
   step and are not:** one `UPDATE` guarded by the version, and a merge. They are
   in `R9_ATOMIC_BOUNDARY.anti_patterns`. It also says that a Tier 1 backend
@@ -191,8 +272,8 @@ gives each command.
   replaced by a read, and none is recorded once an edit of the file was admitted.
   From that read on, a change made outside the coordinator is reported, and in
   strict mode refused. `PostgresArtifactRegistry.record_first_content` returned
-  `False` in every case; it now answers whether it recorded the hash. The store
-  function behind it comes with schema version 3, so the upgrade above adds it.
+  `False` in every case; it now answers whether it recorded the hash. The upgrade
+  above adds the store function behind it.
 - **On Postgres, ending an identity no longer leaves a read behind.** A read
   granted to an identity while the coordinator was forgetting it could stay
   listed for good. The store now remembers an ended identity for at least 300
