@@ -24,7 +24,7 @@ import pytest
 
 from ccs.coordinator.postgres.provisioning import render_upgrade_sql
 from ccs.coordinator.postgres.registry import PostgresArtifactRegistry, PostgresBindingError
-from ccs.coordinator.registry_protocol import BasisMoved, CheckpointMember, HeldCommitRequest
+from ccs.coordinator.registry_protocol import BasisMoved, CheckpointMember
 from ccs.coordinator.service import CoordinatorService
 from ccs.core.exceptions import CasRetryable, CasUnissuable, EpochRefused
 from ccs.core.states import MESIState
@@ -43,8 +43,7 @@ from tests.coordinator.test_postgres_provisioning import _kept_script
 
 pytestmark = pytest.mark.real_substrate
 
-_CALLS = ("commit_cas", "commit_cas_if_basis", "commit_all", "commit_held")
-_EACH_CALL = pytest.mark.parametrize("call", _CALLS)
+_EACH_CALL = pytest.mark.parametrize("call", races.COMMIT_CALLS)
 
 
 @pytest.fixture
@@ -62,22 +61,14 @@ class _Refused:
     stores: str | None = None
 
 
-@dataclass(frozen=True)
-class _Commit:
-    """A commit of one file, off version 1 unless said otherwise. Answers the
-    version it landed, or the refusal."""
-
-    call: str
-    artifact: UUID
-    agent: UUID
-    claim: EpochClaim | None = None
-    version: int = 1
+class _Commit(races.CommitCall):
+    """Answers the version it landed, or the refusal."""
 
     def __call__(self, ctx: Any, registry: PostgresArtifactRegistry) -> int | _Refused:
         if ctx is not None:
             ctx.delay()
         try:
-            return _told(self._sent_to(registry), self.artifact)
+            return _told(self.send(registry))
         except EpochRefused as refused:
             return _Refused(refused.reason, refused.named_epoch, refused.store_epoch)
         except CasUnissuable as refused:
@@ -85,30 +76,13 @@ class _Commit:
         except CasRetryable as refused:
             return _Refused(refused.cause)
 
-    def _sent_to(self, registry: PostgresArtifactRegistry) -> Any:
-        target = {"artifact_id": self.artifact, "agent_id": self.agent}
-        given = {"expected_version": self.version, "content_hash": "new"}
-        if self.call == "commit_held":
-            registry.commit_held(HeldCommitRequest(**target, identity=self.agent, **given), epoch_claim=self.claim)
-            return self.version + 1
-        if self.call == "commit_all":
-            return registry.commit_all(self.agent, {self.artifact: CommitAllEntry(**given)}, epoch_claim=self.claim)
-        if self.call == "commit_cas_if_basis":
-            basis = {self.artifact: self.version}
-            return registry.commit_cas_if_basis(basis, **target, **given, epoch_claim=self.claim)
-        return registry.commit_cas(**target, **given, epoch_claim=self.claim)
 
-
-def _told(answer: Any, artifact: UUID) -> int | _Refused:
-    if isinstance(answer, MultiCommitResult):
-        return answer.versions[artifact]
-    if isinstance(answer, MultiCommitConflict):
-        answer = answer.per_artifact[artifact]
+def _told(answer: Any) -> int | _Refused:
     if isinstance(answer, ConflictDetail):
         return _Refused(answer.reason, answer.named_epoch, answer.store_epoch)
     if isinstance(answer, (BasisMoved, CasCorruption)):
         return _Refused(type(answer).__name__)
-    return answer if isinstance(answer, int) else answer[0].version
+    return answer
 
 
 @dataclass(frozen=True)
@@ -171,7 +145,7 @@ def test_the_store_itself_takes_a_missing_word_as_required(store: races.RaceStor
     with store.registry():
         pass
     with store.owner() as conn:
-        for call in _CALLS:
+        for call in races.COMMIT_CALLS:
             ((outcome,),) = conn.execute(*_as_sql(store, _Commit(call, artifact, agent), "NULL, NULL")).fetchall()
             assert outcome == "epoch_required", call
     assert store.rows(artifact).version == 1
@@ -197,7 +171,7 @@ def test_a_number_is_compared_as_a_number(store: races.RaceStore) -> None:
     with store.owner() as conn:
         conn.execute(f"UPDATE {store.roles.schema}.coordinator_epochs SET epoch = 10")
     with store.registry() as registry:
-        for call in _CALLS:
+        for call in races.COMMIT_CALLS:
             assert _Commit(call, artifact, agent, EpochClaim("9"))(None, registry) == _Refused("epoch_stale", "9", "10")
 
 
@@ -434,7 +408,7 @@ class _MustBeNew:
     def __call__(self, ctx: Any, registry: PostgresArtifactRegistry) -> int | _Refused:
         ctx.delay()
         entry = CommitAllEntry(1, "the batch's", must_be_new=True)
-        return _told(registry.commit_all(self.agent, {self.artifact: entry}), self.artifact)
+        return _told(races.version_or_refusal(registry.commit_all(self.agent, {self.artifact: entry}), self.artifact))
 
 
 @dataclass(frozen=True)

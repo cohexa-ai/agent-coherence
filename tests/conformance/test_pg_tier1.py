@@ -5,11 +5,10 @@
 
 In a race every contender is a process with its own registry, bound as the
 coordinator's own role, and the server shows all of them waiting before any may
-go on. Three groups differ. The timeout tests, the tests of one write grant or
-one commit, whole or not at all, and the tests that queue one call behind
-another make their calls in this process. The tests that put one coordinator's
-step inside another's run each in a process of its own and order the steps with
-a barrier.
+go on. Three groups differ. The timeout tests and the tests of one write grant
+or one commit, whole or not at all, make their calls in this process. The tests
+that put one coordinator's step inside another's run each in a process of its
+own and order the steps with a barrier.
 
 The scenarios both registries share run in ``tests/coordinator/test_registry_parity.py``;
 there the two writers of a race are threads of one process, each with a
@@ -23,10 +22,8 @@ from __future__ import annotations
 import os
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from functools import partial
-from types import SimpleNamespace
 from typing import Any, NamedTuple
 from uuid import UUID, uuid4
 
@@ -517,22 +514,12 @@ def _a_write_with_a_reader(store: races.RaceStore) -> tuple[UUID, UUID, UUID]:
     return artifact, writer, reader
 
 
-_AT_ONCE = SimpleNamespace(delay=lambda: None)
-
-
 def _in_turn(store: races.RaceStore, lock: races.Hold, calls: Sequence[Callable[..., Any]]) -> list[Any]:
-    """What each call answered. The calls go to coordinators of their own, each
-    sent once the one before it waits, and the first waits for ``lock``."""
-    names = [f"turn{place}_{uuid4().hex[:12]}" for place in range(len(calls))]
-    with ExitStack() as opened, ThreadPoolExecutor(len(calls)) as pool, store.owner(autocommit=False) as holder:
-        registries = [opened.enter_context(store.registry(name)) for name in names]
-        holder.execute(*lock)
-        sent = []
-        for place, (call, registry) in enumerate(zip(calls, registries, strict=True), start=1):
-            sent.append(pool.submit(call, _AT_ONCE, registry))
-            races.require_waiting_behind(store, holder, names[:place], sent[-1])
-        holder.commit()
-        return [answer.result() for answer in sent]
+    """What each call answered. Each is sent once the one before it waits, and
+    the first waits for ``lock``."""
+    with races.held_in_turn(store, lock, calls) as sent:
+        pass
+    return [answer.result().value for answer in sent]
 
 
 # What another coordinator does while a commit is on its way: the step, what it
