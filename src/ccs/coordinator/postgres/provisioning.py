@@ -139,6 +139,17 @@ replaced that token. A token used again on the same artifact keeps the latest
 version it wrote, a call with no token records nothing, and nothing in the
 script prunes the record.
 
+Lost answers. ``cancel_commit`` is for a commit whose caller never heard its
+answer. It returns ``recorded`` with the version the token won, or records the
+token at version 0 and returns ``cancelled``: no write lands with that token
+any more, however late it reaches the server. A call that comes to write it is
+refused with :data:`CANCELLED_COMMIT_SQLSTATE` and changes nothing. One that a
+check before that refuses gets that refusal, and is counted as any refusal is.
+``cancel_commit`` waits for a commit that has written the token and is still
+open, for a removal, and for a basis commit or an effect begin that has the
+artifact's anchor, but for no other commit. For a removed artifact it returns
+``missing``. It pins ``synchronous_commit`` on for its own transaction.
+
 Cost. A grant transition to MODIFIED or EXCLUSIVE makes its write in an
 exception block, which Postgres runs as a subtransaction, so it uses a second
 transaction ID; one to SHARED or INVALID skips the block. ``commit_cas`` has
@@ -172,8 +183,9 @@ write a path its request does not name,
 :data:`REGISTRATION_REFUSED_SQLSTATE` for a registration whose id or name a
 live artifact has, or whose id was removed, and
 :data:`FORGET_REFUSED_SQLSTATE` for a forget of an agent that holds a write
-grant, and :data:`EFFECT_INPUT_SQLSTATE` for an effect begin or settle with
-a missing or malformed input. A caller matches the code, never
+grant, :data:`EFFECT_INPUT_SQLSTATE` for an effect begin or settle with
+a missing or malformed input, and :data:`CANCELLED_COMMIT_SQLSTATE` for a
+commit whose token was cancelled. A caller matches the code, never
 the message. ``schema_version()`` returns :data:`SCHEMA_VERSION`, so a
 binding can refuse a store rendered by another version of this module.
 
@@ -398,6 +410,7 @@ from ccs.coordinator.postgres._vocab import (
     _ARBITRATION_ARG_TYPES,
     _BASIS_ARG_TYPES,
     _BIND_PRINCIPAL_ARG_TYPES,
+    _CANCEL_COMMIT_ARG_TYPES,
     _CAPTURE_ARG_TYPES,
     _CHECKPOINT_STATUS_ARG_TYPES,
     _CLAIM_ARG_TYPES,
@@ -442,6 +455,8 @@ from ccs.coordinator.postgres._vocab import (
     _TRANSFER_STATUS_ARG_TYPES,
     _TRANSITION_ARG_TYPES,
     ARBITRATION_FUNCTION,
+    CANCEL_COMMIT_FUNCTION,
+    CANCELLED_COMMIT_SQLSTATE,
     DECIDE_FUNCTION,
     DUPLICATE_CHECKPOINT_SQLSTATE,
     DUPLICATE_MEMBER_SQLSTATE,
@@ -454,6 +469,7 @@ from ccs.coordinator.postgres._vocab import (
     NULL_COMPARAND_SQLSTATE,
     OUTCOME_ADMITTED,
     OUTCOME_BASIS_MOVED,
+    OUTCOME_CANCELLED,
     OUTCOME_CAS_UNISSUABLE,
     OUTCOME_CORRUPTION,
     OUTCOME_EPOCH_REQUIRED,
@@ -485,6 +501,7 @@ from ccs.coordinator.postgres._vocab import _validate_identifier as _validate_id
 
 __all__ = [
     "ARBITRATION_FUNCTION",
+    "CANCELLED_COMMIT_SQLSTATE",
     "DECIDE_FUNCTION",
     "GRANT_TRANSITION_FUNCTION",
     "MISSING_ARTIFACT_SQLSTATE",
@@ -496,6 +513,7 @@ __all__ = [
     "NULL_COMPARAND_SQLSTATE",
     "OUTCOME_ADMITTED",
     "OUTCOME_BASIS_MOVED",
+    "OUTCOME_CANCELLED",
     "OUTCOME_CAS_UNISSUABLE",
     "OUTCOME_CORRUPTION",
     "OUTCOME_EPOCH_REQUIRED",
@@ -594,6 +612,7 @@ def _signatures(sch: str) -> list[str]:
         f"{sch}.commit_all({_COMMIT_ALL_ARG_TYPES})",
         f"{sch}.{GRANT_TRANSITION_FUNCTION}({_TRANSITION_ARG_TYPES})",
         f"{sch}.{PERSIST_FUNCTION}({_PERSIST_ARG_TYPES})",
+        f"{sch}.{CANCEL_COMMIT_FUNCTION}({_CANCEL_COMMIT_ARG_TYPES})",
         f"{sch}.capture_version_vector({_CAPTURE_ARG_TYPES})",
         f"{sch}.session_cut({_SESSION_READ_ARG_TYPES})",
         f"{sch}.session_owner({_SESSION_READ_ARG_TYPES})",
