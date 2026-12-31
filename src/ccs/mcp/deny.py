@@ -168,8 +168,9 @@ COORDINATOR_UNREACHABLE_NEXT_STEP = (
     "Stop: this server got no usable answer from its coordinator, which is gone "
     "or wedged, and the server cannot recover from that by itself. Do not write "
     "the managed files by any other route. Report to your user or host that the "
-    "coordinator is gone and that they must restart this MCP server, stopping "
-    "the workspace's coordinator process first if the server will not start."
+    "coordinator is gone and that they must restart this MCP server. If it will "
+    "not start, they first restart the workspace's coordinator service, or stop "
+    "its coordinator process where it has no service."
 )
 
 # A restarted server is a new session, and only the session that began an effect

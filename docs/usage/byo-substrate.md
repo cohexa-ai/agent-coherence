@@ -131,9 +131,10 @@ row.commit("ws-42", expected_token=token, new_bytes=revised)
 ```
 
 Each agent builds its own `SubstrateCoordinatorSession` over the same workspace
-root. When no coordinator is running there, the session writes its `managed`
-globs into the workspace's `.coherence/tracked.yaml` and `strict_mode.yaml` and
-then starts one, which loads those files as it starts. A session that attaches
+root. When no coordinator is running there and none
+[runs as a service](../guide.md#running-the-coordinator-as-a-service), the session
+writes its `managed` globs into the workspace's `.coherence/tracked.yaml` and
+`strict_mode.yaml` and then starts one, which loads those files as it starts. A session that attaches
 to a running coordinator writes no globs, so its `managed` adds nothing. A key
 that matches none of the coordinator's globs gets no deny before the write: a
 stale commit of it is refused only at write time, by the row's compare-and-set,

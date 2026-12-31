@@ -47,13 +47,11 @@ from ccs.core.basis import EffectBasisMember
 from ccs.core.effect_wire import BeginOutcome
 from ccs.core.exceptions import (
     HOLD_INPUT_VANISHED,
-    BackendBindRefused,
     CasVersionConflict,
     CoherenceDirRefused,
     CoherenceError,
     EffectInputInvalid,
     HandoffPathsInvalid,
-    PolicyFileRefused,
     RefuseModeUnsupported,
     WorkspacePathRefused,
 )
@@ -1497,13 +1495,17 @@ _REFUSE_MODE_FIX = (
 
 
 def _serve_or_exit(server: FastMCP) -> None:
-    """Serve over stdio. Four refusals the lifespan's attach raises before
-    anything is served end on one stderr line and exit 2, as a refused
+    """Serve over stdio. A refusal the lifespan's attach raises before
+    anything is served ends on one stderr line and exit 2, as a refused
     ``.coherence`` does: a refuse-mode start the coordinator cannot honour,
     a policy file the start cannot load, lock or write (#499), whose text
     names the workspace and the file, a coordinator refused for the
-    registry backend this environment selects, and a coordinator start that
-    refuses ``.coherence``, its reconciler file included."""
+    registry backend this environment selects, a coordinator start that
+    refuses ``.coherence``, its reconciler file included, no coordinator to
+    attach to, as while one that runs as a service is down, and one that does
+    not enforce the server's globs. Only the attach raises a
+    ``CoherenceError`` this far: every tool answers with one instead. A store
+    the start cannot open raises as itself, with a traceback."""
     try:
         server.run(transport="stdio")
     except* RefuseModeUnsupported as refused:
@@ -1511,13 +1513,7 @@ def _serve_or_exit(server: FastMCP) -> None:
         reason = escape_nonprintable(str(refused.exceptions[0]))
         err(f"{SERVER_NAME}: refusing to start with SWG_ON_HELD=refuse: {reason} {_REFUSE_MODE_FIX}")
         raise SystemExit(2) from None
-    except* PolicyFileRefused as refused:
-        # The workspace path in this text can hold any character, and a host
-        # runs the server unattended: escaped, it cannot drive a terminal or
-        # split a log line.
-        err(f"{SERVER_NAME}: {escape_nonprintable(str(refused.exceptions[0]))}")
-        raise SystemExit(2) from None
-    except* (BackendBindRefused, CoherenceDirRefused) as refused:
+    except* CoherenceError as refused:
         # The refusal can name a path in the workspace, and a host runs the
         # server unattended: escaped, it cannot drive a terminal or split a
         # log line.
