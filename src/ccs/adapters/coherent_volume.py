@@ -687,7 +687,12 @@ def _effect_unconfirmed_message(route: str) -> str:
         )
     return (
         "the effect settle could not be confirmed: the coordinator may have recorded the "
-        "outcome, so whether it did is unknown. Read the key's record before settling "
+        "outcome, so whether it did is unknown. Do not run the effect under this key any "
+        "more, whatever its record shows later: this settle may still land. Only once the "
+        "effect's latest key is settled rejected may you begin its next retry key: its first "
+        "key plus /2 for the first retry, then /3 in its place. One case differs: when the "
+        "begin of that rejected key answered durable=False, begin the effect's first key "
+        "instead, on a store that keeps its records. Read the key's record before settling "
         "again: a key already settled refuses a second settle."
     )
 
@@ -4896,7 +4901,20 @@ class CoherentVolume:
         cannot still happen: no thread, task or process acting as this
         volume, and no call already sent, may still fire it), and
         ``evidence_digest`` the lowercase SHA-256 hex digest of what showed
-        it.
+        it. A lookup that finds nothing shows it only when it shows every
+        write the target has applied, which a search or a list that can lag
+        behind does not. A call the target has only accepted or queued
+        settles the key neither way: it can still happen, and it can still
+        fail. When you cannot tell, leave the key ``unknown`` and report it.
+
+        Once you have asked to settle a key, never run its effect under that
+        key, whatever this call returns or raises and whatever a later read
+        of the record shows. Only once the effect's latest key is settled
+        ``rejected`` may you begin its next retry key: the first key plus
+        ``/2`` for the first retry, then ``/3`` in its place. One case
+        differs: when the begin of that rejected key answered ``durable``
+        ``False``, begin the effect's first key instead, on a store that
+        keeps its records.
 
         While the coordinator names no reconciler, only the session that
         began the key settles it, whichever of its attempts asks; while it
@@ -4907,8 +4925,8 @@ class CoherentVolume:
         :class:`~ccs.core.types.EffectSettleRefused`, never retried here.
         Raises as :meth:`effect_begin` does; a
         :class:`~ccs.core.exceptions.CommitUnconfirmed` here means the
-        outcome may be recorded: read the key's record
-        (:meth:`get_effect_record`) before settling again.
+        outcome may be recorded: do not run the effect, and read the key's
+        record (:meth:`get_effect_record`) before settling again.
         """
         with self._single_op_guard():
             self._require_effect_endpoint("settle an effect")

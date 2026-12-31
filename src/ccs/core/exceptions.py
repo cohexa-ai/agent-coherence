@@ -693,7 +693,10 @@ digest: the first attempt may already have fired. The refusal carries the
 record, so the caller sees the stored digest. Reconcile the effect with its
 provider and settle the key, ``rejected`` only when the effect did not happen
 and cannot still happen: a worker still running, or a call already sent, may
-yet fire it. Never retry under a new key to get past it."""
+yet fire it, and a search or a list that can lag behind may miss it. A call the
+provider has only accepted or queued can still happen or fail. When you cannot
+tell, leave the key ``unknown`` and report it. Never retry under a new key to
+get past it."""
 
 EFFECT_ALREADY_CONFIRMED_REASON = "effect_already_confirmed"
 """A begin with the recorded payload digest on a key settled ``confirmed``:
@@ -701,12 +704,19 @@ the effect happened. The refusal carries the record."""
 
 EFFECT_KEY_REJECTED_REASON = "effect_key_rejected"
 """A begin with the recorded payload digest on a key settled ``rejected``: the
-effect did not happen, and the key stays spent. A new attempt takes a new key."""
+effect did not happen, and the key stays spent. To retry, the caller begins the
+effect's next retry key, and only once its latest key is settled ``rejected``:
+the first key plus ``/2`` for the first retry, then ``/3`` in its place. When
+the begin of that latest key answered ``durable`` ``False``, the caller starts
+again from the first key instead, on a store that keeps its records. From there,
+each begin refused for this reason moves it on to the next retry key. The
+library does not check this. Never shorten a key to make a retry key fit."""
 
 EFFECT_PAYLOAD_MISMATCH_REASON = "effect_payload_mismatch"
 """A begin with a different payload digest on a key settled ``confirmed`` or
-``rejected``: the key names another effect. The refusal carries the record with
-the stored digest. An ``unknown`` record answers
+``rejected``: the key names another effect, or the same one with other payload
+bytes, which alone do not make it another effect. The refusal carries the
+record with the stored digest. An ``unknown`` record answers
 :data:`EFFECT_OUTCOME_UNKNOWN_REASON` instead, whatever the digest."""
 
 EFFECT_BASIS_STALE_REASON = "effect_basis_stale"

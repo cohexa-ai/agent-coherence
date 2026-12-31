@@ -1285,6 +1285,12 @@ _WHOLE_SENTENCES = (
         "swg_effect_settle",
         "The caller whose swg_effect_begin was admitted holds the key and settles it.",
     ),
+    (
+        "swg_effect_settle",
+        "A lookup that finds nothing is no proof unless it shows every write the target has applied, which a "
+        "search or a list that can lag behind does not, and an effect the target has only accepted or queued may "
+        "still happen or fail: do not settle the key until you can tell, and report it if you cannot.",
+    ),
 )
 
 

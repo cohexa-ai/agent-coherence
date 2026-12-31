@@ -817,7 +817,11 @@ class TransferVerbOutcome:
 #   happened, so no begin on the key is admitted again.
 # - ``confirmed`` -- settled: the caller reports that the effect happened.
 # - ``rejected`` -- settled: the caller reports that it did not happen. The key
-#   stays spent; a new attempt takes a new key.
+#   stays spent. To retry, the caller begins the effect's next retry key, and
+#   only once its latest key is settled ``rejected``: the first key plus ``/2``
+#   for the first retry, then ``/3`` in its place. When the begin of that
+#   latest key answered ``durable`` ``False``, the caller starts again from the
+#   first key instead, on a store that keeps its records.
 EFFECT_STATE_NOT_ATTEMPTED = "not_attempted"
 EFFECT_STATE_UNKNOWN = "unknown"
 EFFECT_STATE_CONFIRMED = "confirmed"

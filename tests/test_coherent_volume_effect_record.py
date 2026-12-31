@@ -87,7 +87,12 @@ _BEGIN_UNCONFIRMED = (
 )
 _SETTLE_UNCONFIRMED = (
     "the effect settle could not be confirmed: the coordinator may have recorded the "
-    "outcome, so whether it did is unknown. Read the key's record before settling "
+    "outcome, so whether it did is unknown. Do not run the effect under this key any "
+    "more, whatever its record shows later: this settle may still land. Only once the "
+    "effect's latest key is settled rejected may you begin its next retry key: its first "
+    "key plus /2 for the first retry, then /3 in its place. One case differs: when the "
+    "begin of that rejected key answered durable=False, begin the effect's first key "
+    "instead, on a store that keeps its records. Read the key's record before settling "
     "again: a key already settled refuses a second settle."
 )
 _RECORD_UNREAD = (

@@ -537,7 +537,10 @@ _EFFECT_SETTLE_DESC = (
     "effect_input_invalid (recover=fix_input); effect_record_unsupported "
     "(recover=stop_and_report); commit_unconfirmed, the answer was lost, so do not fire: "
     "follow its next_step over the begin's own, since a begin of the key that is then admitted "
-    "means its record was lost (recover=begin_again)." + _SCOPE_CLAUSE
+    "means its record was lost (recover=begin_again). A lookup that finds nothing is no proof unless "
+    "it shows every write the target has applied, which a search or a list that can lag behind does "
+    "not, and an effect the target has only accepted or queued may still happen or fail: do not "
+    "settle the key until you can tell, and report it if you cannot." + _SCOPE_CLAUSE
 )
 
 _REACQUIRE_NOTE = "write FROM these exact bytes — the server enforces version lineage, not content derivation"
@@ -1193,8 +1196,9 @@ def _begun_text(durable: bool) -> str:
         "restart (durable=false): do not fire the effect. A store that admits the key "
         "may have lost an earlier attempt under it, so look for the effect at its "
         "target first, whatever key it went under: settle it confirmed with "
-        "swg_effect_settle if it is there, rejected only if the target shows it did "
-        "not happen and cannot still happen, and when you cannot tell, leave the key "
+        "swg_effect_settle if it is there and was applied, rejected only if the target shows it did "
+        "not happen and cannot still happen (a search or a list that can lag behind does not "
+        "show that), and when you cannot tell, leave the key "
         "unknown, report it to your user or host, and do not begin the effect again, on a fixed "
         "store either, until they say that it did not happen and cannot still happen. After a rejected settle, stop: "
         "tell your user or host that the effect was not fired and that this coordinator's "

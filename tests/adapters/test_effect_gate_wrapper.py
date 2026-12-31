@@ -2691,6 +2691,17 @@ def _frame_of(lazy: object) -> object:
     raise AssertionError(f"{lazy!r} has no frame")
 
 
+# FROZEN: what a target has to show before either settle, and what to do when it
+# does not. An order to settle that limited only one outcome would leave the
+# other to a caller who cannot tell.
+_SETTLE_ONLY_AS = (
+    "confirmed only if it was applied, rejected only if the target shows it did "
+    "not happen and cannot still happen (a search or a list that can lag behind "
+    "is no proof); when you cannot tell, leave the key unknown, do not run the "
+    "effect under any key, and report the key"
+)
+
+
 def _closed_text(kind: str) -> str:
     """The refusal of a lazy object the gate closed, frozen here so that no
     change to the source's wording passes unseen."""
@@ -2700,8 +2711,7 @@ def _closed_text(kind: str) -> str:
         "effect= may have done work before it returned or while gate() closed "
         "it, and work it handed to a task, a thread or an executor may still be "
         "running, so the key's record stays unknown: settle it by what the "
-        "effect's target shows once that work can have finished, rejected only "
-        "if the target shows it did not happen and cannot still happen"
+        f"effect's target shows once that work can have finished, {_SETTLE_ONLY_AS}"
     )
 
 
@@ -2717,10 +2727,9 @@ def _may_still_run_text(kind: str) -> str:
         "the thread or await the task that runs it, leave the handler that caught "
         "this error, drop every reference to it, to what it awaited and to this "
         "error, then several times over call gc.collect() and let a running event "
-        "loop end what it took over), then settle it by what the effect's target "
-        "shows, rejected only if the target shows it did not happen and cannot "
-        "still happen, while the volume that began the key is open or through the "
-        "named reconciler"
+        "loop end what it took over), then, while the volume that began the key "
+        "is open or through the named reconciler, settle it by what the effect's "
+        f"target shows, {_SETTLE_ONLY_AS}"
     )
 
 
@@ -7467,8 +7476,9 @@ def test_a_begin_admitted_under_a_hold_still_holds() -> None:
 _LOOK_AT_THE_TARGET_FIRST = (
     "may have lost an earlier attempt under it, so look for the effect at its "
     "target, whatever key it went under, before any settle: settle confirmed "
-    "if it is there, rejected only if the target shows it did not happen and "
-    "cannot still happen, and when you cannot tell, leave the key unknown, do "
+    "if it is there and was applied, rejected only if the target shows it did "
+    "not happen and cannot still happen (a search or a list that can lag behind "
+    "is no proof), and when you cannot tell, leave the key unknown, do "
     "not run the effect, with a key or without one, on this store or another, "
     "and report the key; the named reconciler settles it when one is named, "
     "this volume otherwise"
@@ -7477,9 +7487,12 @@ _HELD_AT_V5 = "effect held: p moved to v6 since it was read at v5; effect not fi
 _HELD_MEMBER_ADMITTED = (
     "this call did not run the effect; a store that admits a held member, such "
     f"as one restored from an older copy, {_LOOK_AT_THE_TARGET_FIRST}; only "
-    "after a rejected settle, reacquire, re-decide and use a new key"
+    "after a rejected settle, reacquire, re-decide and use the effect's "
 )
-_NON_DURABLE_TAIL = " on a durable store: every admission here is non-durable"
+_NEXT_RETRY_KEY = "next retry key: its first key plus /2 for the first retry, then /3 in its place"
+# A durable store holds no record of this key, so a retry key begun there and
+# another worker's first key would both be admitted.
+_FIRST_KEY_ELSEWHERE = "first key on a durable store: every admission here is non-durable"
 
 
 @pytest.mark.parametrize(
@@ -7491,10 +7504,10 @@ _NON_DURABLE_TAIL = " on a durable store: every admission here is non-durable"
             "effect not run: p (this call did not run the effect, because the record "
             "would not survive a coordinator restart; a store that admits the key "
             f"{_LOOK_AT_THE_TARGET_FIRST}; only after a rejected settle, re-decide "
-            f"under a new key{_NON_DURABLE_TAIL})",
+            f"and use the effect's {_FIRST_KEY_ELSEWHERE})",
         ),
-        (True, True, f"{_HELD_AT_V5}{_HELD_MEMBER_ADMITTED})"),
-        (False, True, f"{_HELD_AT_V5}{_HELD_MEMBER_ADMITTED}{_NON_DURABLE_TAIL})"),
+        (True, True, f"{_HELD_AT_V5}{_HELD_MEMBER_ADMITTED}{_NEXT_RETRY_KEY})"),
+        (False, True, f"{_HELD_AT_V5}{_HELD_MEMBER_ADMITTED}{_FIRST_KEY_ELSEWHERE})"),
     ],
     ids=["not-durable", "under-a-hold", "under-a-hold-not-durable"],
 )
@@ -7503,9 +7516,10 @@ def test_an_admission_the_effect_did_not_run_under_sends_the_caller_to_the_targe
 ) -> None:
     """This call did not run the effect, but the store that admitted the key
     may have lost an earlier attempt that fired, so each message sends the
-    caller to the effect's target before any settle, and to a new key only
-    after a rejected one: on a durable store when this one admitted it
-    without a durable record. Pinned whole, so no settle can be added."""
+    caller to the effect's target before any settle, and to another key only
+    after a rejected one: the next retry key, or the first key on a durable
+    store when this one admitted it without a durable record. Pinned whole,
+    so no settle can be added."""
     admitted = EffectBeginAdmitted(_stub_record(_KEY), durable=durable)
     stub = _KeyedStub([(b"c", 5, 7), (b"c", 6 if held else 5, 7)], begin=admitted)
 
@@ -7526,11 +7540,49 @@ def test_an_outcome_unknown_refusal_names_who_settles_the_key() -> None:
         gate(_KeyedStub([(b"c", 5, 7), (b"c", 5, 7)], begin=refused), "p", decide=lambda d: "send", effect=lambda x: x, **_KEYS)
 
     assert str(raised.value) == (
-        "effect not run: p (an earlier attempt may have run the effect: do not run "
-        "it under this key or a new one while the record is unknown; the named "
-        "reconciler settles it when one is named, the session that began it "
-        "otherwise, and settles it rejected only when the effect did not happen "
-        "and cannot still happen)"
+        "effect not run: p (an earlier attempt may have run the effect or may be "
+        "running it now: do not run it under this key or a new one while the "
+        "record is unknown; the named reconciler settles it when one is named, "
+        "the session that began it otherwise: confirmed only if it was applied, "
+        "rejected only if it did not happen and cannot still happen (a search or "
+        "a list that can lag behind is no proof); when you cannot tell, leave the "
+        "key unknown and report it; only after a rejected settle, to try the "
+        "effect again on this store, re-decide and use the effect's "
+        f"{_NEXT_RETRY_KEY})"
+    )
+
+
+def test_a_refusal_on_a_rejected_key_names_the_next_retry_key() -> None:
+    """The refusal arrives where the next try starts. A caller sent only to
+    the record finds ``rejected`` there and no key to go on with, so two
+    workers could each make up one."""
+    refused = EffectBeginRefused(EFFECT_KEY_REJECTED_REASON, _stub_record(_KEY), ())
+
+    with pytest.raises(EffectNotRun) as raised:
+        gate(_KeyedStub([(b"c", 5, 7), (b"c", 5, 7)], begin=refused), "p", decide=lambda d: "send", effect=lambda x: x, **_KEYS)
+
+    assert str(raised.value) == (
+        "effect not run: p (the key is settled rejected and stays spent: to try the "
+        f"effect again on this store, re-decide and use the effect's {_NEXT_RETRY_KEY})"
+    )
+
+
+def test_a_refusal_on_another_payload_says_which_key_the_same_effect_takes() -> None:
+    """Payload bytes built anew for one effect differ from the recorded ones.
+    A caller sent only to the record would take them for another effect, or
+    make up a key for the retry."""
+    refused = EffectBeginRefused(EFFECT_PAYLOAD_MISMATCH_REASON, _stub_record(_KEY), ())
+
+    with pytest.raises(EffectNotRun) as raised:
+        gate(_KeyedStub([(b"c", 5, 7), (b"c", 5, 7)], begin=refused), "p", decide=lambda d: "send", effect=lambda x: x, **_KEYS)
+
+    assert str(raised.value) == (
+        "effect not run: p (the key is settled with another payload: read it with "
+        "get_effect_record(); other payload bytes alone do not make it another "
+        "effect, and only another effect takes a key of its own; for this same "
+        "effect, confirmed means that it is done, and after rejected, to try it "
+        f"again on this store, re-decide and use the effect's {_NEXT_RETRY_KEY}; when "
+        "you cannot tell which it is, do not run the effect, and report the key)"
     )
 
 
