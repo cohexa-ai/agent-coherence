@@ -11,10 +11,11 @@ import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
-from uuid import UUID, uuid4
+from uuid import UUID
 
 from ccs.coordinator.postgres._arbitration import _EPOCH_COMPARAND, _epoch_params, _stale_read_generation
 from ccs.coordinator.postgres._counters import _CounterMixin
+from ccs.coordinator.postgres._lost_commit import _Commit, _Landed, _LostCommitMixin
 from ccs.coordinator.postgres._vocab import (
     OUTCOME_CAS_UNISSUABLE,
     OUTCOME_EPOCH_REQUIRED,
@@ -116,7 +117,15 @@ class _HeldCommitAnswer:
         ).refusal()
 
 
-class _WriteMixin(_CounterMixin):
+def _won_held_row(landed: _Landed) -> tuple[Any, ...]:
+    """The row the store answers a commit under a write grant with, for one that
+    landed unheard. Its agent held the one write grant there is, so each copy it
+    ended was a shared one."""
+    states = [MESIState.SHARED.name] * len(landed.ended)
+    return (OUTCOME_WIN, None, None, None, None, None, None, None, landed.ended, states, None)
+
+
+class _WriteMixin(_LostCommitMixin, _CounterMixin):
     """The members of ``WriteAcquireStore`` and ``HeldCommitStore``."""
 
     def acquire_write(self, request: WriteRequest) -> WriteGrant:
@@ -147,22 +156,22 @@ class _WriteMixin(_CounterMixin):
         names is compared last: an old or a missing one raises
         ``EpochRefused``, which is counted and fires the conflict callbacks as
         a refused compare-and-swap does, and one the store cannot have given
-        out ``CasUnissuable``. When the answer is lost it raises
-        :class:`~ccs.core.exceptions.CasIndeterminate`: the whole commit
-        landed, or none of it."""
+        out ``CasUnissuable``. When the answer is lost the store is asked
+        first. :class:`~ccs.core.exceptions.CasIndeterminate` says that it did
+        not tell: the whole commit landed, or none of it."""
         _require_int("issued_at_tick", request.issued_at_tick)
         size = None if request.size_tokens is None else _require_int("size_tokens", request.size_tokens)
-        params = (
-            _key(request.artifact_id),
-            _key(request.agent_id),
-            _key(request.identity),
-            _require_int("expected_version", request.expected_version),
-            request.content_hash,
-            size,
-            uuid4().hex,
-            *_epoch_params(epoch_claim),
+        expected = _require_int("expected_version", request.expected_version)
+        target, agent = _key(request.artifact_id), _key(request.agent_id)
+        asked = (target, agent, _key(request.identity), expected, request.content_hash, size)
+        epoch = _epoch_params(epoch_claim)
+        (row,) = self._commit(
+            _Commit(
+                _CALL_COMMIT_HELD, request.artifact_id, agent, {target: expected},
+                lambda tokens: (*asked, *tokens, *epoch),
+                _won_held_row,
+            )
         )
-        (row,) = self._mutate(_CALL_COMMIT_HELD, request.artifact_id, params)
         answer = _HeldCommitAnswer(*row)
         refusal = answer.refusal(request, epoch_claim)
         if isinstance(refusal, EpochRefused):

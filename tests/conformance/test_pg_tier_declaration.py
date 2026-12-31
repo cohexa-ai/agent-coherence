@@ -187,7 +187,10 @@ _DECLARED = {
         ),
         (
             "a link that stops answering",
-            "The settings are checked, and no test cuts a live link. tcp_user_timeout works on Linux only.",
+            (
+                "The settings are checked. Tests close a live link, and none leaves one open and silent. "
+                "tcp_user_timeout works on Linux only."
+            ),
         ),
     ),
 }
@@ -234,6 +237,7 @@ _RACES = "tests/conformance/test_pg_tier1.py"
 _FAN_IN = "tests/conformance/test_pg_fan_in.py"
 _LEGS = "tests/conformance/test_pg_three_leg_negative_controls.py"
 _BUMP = "tests/conformance/test_pg_generation_bump_race.py"
+_LOST = "tests/conformance/test_pg_lost_commit.py"
 _REGISTRY = "tests/coordinator/test_postgres_registry.py"
 _SHARED = "tests/coordinator/test_registry_parity.py"
 
@@ -269,6 +273,11 @@ _PROVED_ON_A_SERVER = {
     "a-cancelled-commit-moves-nothing": (
         f"{_RACES}::test_a_commit_cancelled_while_it_waits_for_the_anchor_moves_nothing",
         f"{_RACES}::test_a_commit_cancelled_after_it_wrote_the_anchor_takes_that_write_back",
+    ),
+    "the-store-is-asked-about-a-commit-whose-answer-was-lost": (
+        f"{_LOST}::test_a_commit_that_landed_is_a_win_when_its_answer_is_lost",
+        f"{_LOST}::test_lost_race_after_unknown_is_typed_loss",
+        f"{_LOST}::test_a_commit_that_arrives_after_the_answer_lands_nothing",
     ),
     "the-stores-clock-decides-who-is-alive": (
         f"{_SHARED}::test_no_callers_clock_decides_who_is_alive_on_postgres",

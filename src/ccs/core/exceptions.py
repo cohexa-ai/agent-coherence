@@ -1967,7 +1967,8 @@ class CasRetryable(CoherenceError):
     found the artifact at another version than the one its coordinator read,
     in a store that takes such a commit in one call. Its agent still holds the
     grant, so nothing need be read again: its next commit of the artifact is
-    decided on the version there is.
+    decided on the version there is. The cause ``commit_cancelled`` is a commit
+    that lost its connection, and that the store will not take any more.
 
     It speaks for the call that raised it only. A caller that composes several
     registry calls must not read it as "the whole operation landed nothing":
@@ -2023,7 +2024,8 @@ class CasIndeterminate(CommitUnconfirmed):
     own: re-read what the call would have changed first. For a commit that is
     the artifact's commit token; for a grant or transient change, the agent's
     row; for a session capture, the session's pins; for an advance of the
-    coordinator epoch, the epoch.
+    coordinator epoch, the epoch. The Postgres registry asks its store about a
+    version-checked commit first, and raises this when it did not tell.
 
     An unconfirmed commit, so it carries :data:`COMMIT_UNCONFIRMED_REASON`.
     ``artifact_id`` and ``cause`` are as on :class:`CasRetryable`; the message

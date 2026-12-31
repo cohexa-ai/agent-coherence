@@ -56,6 +56,11 @@ backend also passes what opens the store there. Two more scenarios for such a
 registry run in one process: a commit that names no number where one is
 required, and one that names a number the store never gave out.
 
+**One scenario asks the store.**
+:func:`~ccs.testing.backend_conformance.kit.assert_arbitration_path_has_zero_retries`
+is for a backend whose store can count the commits it was asked to decide. The
+backend passes what reads that number.
+
 Reasons are matched as ``reason == CONSTANT`` against the wire-stable constants
 in :mod:`ccs.core.exceptions` and the ``ConflictDetail`` literal set, never as
 a substring of a message. In a concurrency scenario the only hard assertion is

@@ -153,7 +153,7 @@ _READABLE = (
     "foreign_write_observations", "foreign_write_uncoverable", "heartbeats", "pending_notices", "transfer_records",
     "workspace_checkpoint_members", "workspace_checkpoints",
 )
-_PRIVATE_CODES = {"CC001", "CC002", "CC003", "CC004", "CC005", "CC006", "CC007", "CC008", "CC010"}
+_PRIVATE_CODES = {"CC001", "CC002", "CC003", "CC004", "CC005", "CC006", "CC007", "CC008", "CC010", "CC011"}
 _TENANT_A = "tenant_a"
 _TENANT_B = "tenant_b"
 # A session key as the binding sends it: a SHA-256 digest, never a token.
@@ -255,6 +255,7 @@ def _signatures(schema: str) -> tuple[str, ...]:
         f"{schema}.commit_all(text, text, text[], bigint[], text[], bigint[], text[], boolean[], text, boolean)",
         f"{schema}.set_agent_state(text, text, text, text, text, bigint, boolean, boolean, boolean, boolean, boolean)",
         f"{schema}.persist_artifact(text, text, text, text, bigint, text, bigint, text, text)",
+        f"{schema}.cancel_commit(text, text, text)",
         f"{schema}.capture_version_vector(text, text, text[], text, bigint)",
         f"{schema}.session_cut(text, text)",
         f"{schema}.session_owner(text, text)",
@@ -331,6 +332,7 @@ def _unqualified_references(statements: list[str], schema: str) -> list[str]:
         "commit_cas_if_basis",
         "commit_all",
         "persist_artifact",
+        "cancel_commit",
         "capture_version_vector",
         "session_cut",
         "session_owner",
@@ -569,6 +571,7 @@ def test_rendered_refusals_carry_private_codes_and_the_version() -> None:
         provisioning.FORGET_REFUSED_SQLSTATE,
         provisioning.EFFECT_INPUT_SQLSTATE,
         provisioning.MISSING_EPOCH_SQLSTATE,
+        provisioning.CANCELLED_COMMIT_SQLSTATE,
     }
     assert all(code.startswith("CC") for code in codes)
     body = re.search(r"CREATE FUNCTION \w+\.schema_version\(\).*?\$ccs\$ SELECT (\d+) \$ccs\$;", script, re.DOTALL)
@@ -603,6 +606,7 @@ def test_rendered_functions_lead_with_tenant_id() -> None:
         "commit_cas_if_basis",
         "commit_all",
         "persist_artifact",
+        "cancel_commit",
         "capture_version_vector",
         "session_cut",
         "session_owner",
@@ -1349,7 +1353,7 @@ def _assert_tenant_leads_the_catalog(cur) -> None:
         (name, "p_tenant_id", "text")
         for name in (
             "acquire_write", "adjust_checkpoint_pin_refcount", "advance_epoch", "bind_caller_principal",
-            "capture_version_vector",
+            "cancel_commit", "capture_version_vector",
             "claim_checkpoint_registration", "clear_agent_transient", "clear_detection_edges", "commit_all",
             "commit_cas", "commit_cas_if_basis", "commit_held", "create_checkpoint", "current_epoch", "decide_commit_cas", "effect_basis_view", "effect_begin_apply",
             "effect_read", "effect_settle_apply", "evict_stale_notices",
@@ -1424,7 +1428,7 @@ def _assert_functions_hardened(cur, schema: str) -> None:
     rows = cur.fetchall()
     assert [row[0] for row in rows] == [
         "acquire_write", "adjust_checkpoint_pin_refcount", "advance_epoch", "bind_caller_principal",
-        "capture_version_vector",
+        "cancel_commit", "capture_version_vector",
         "claim_checkpoint_registration", "clear_agent_transient", "clear_detection_edges", "commit_all", "commit_cas",
         "commit_cas_if_basis", "commit_held", "create_checkpoint", "current_epoch", "decide_commit_cas", "effect_basis_view", "effect_begin_apply",
             "effect_read", "effect_settle_apply", "evict_stale_notices",
@@ -1958,6 +1962,9 @@ def _assert_sentinel_out_of_the_functions_reach(cur) -> None:
         assert raised.value.sqlstate == provisioning.MISSING_ARTIFACT_SQLSTATE
     # Clearing changes nothing where there is no anchor, so it returns quietly.
     cur.execute(f"SELECT {_IT_SCHEMA}.clear_agent_transient(%s, %s, 'intruder')", (tenant, artifact))
+    # A cancel finds no artifact there and writes no token.
+    cur.execute(f"SELECT outcome, won_version FROM {_IT_SCHEMA}.cancel_commit(%s, %s, 'k')", (tenant, artifact))
+    assert cur.fetchone() == ("missing", None)
     # A basis commit decides a missing anchor is a vanished id, at the sentinel's
     # own version too, and writes nothing; with no basis it is commit_cas.
     cur.execute(
@@ -2858,7 +2865,7 @@ _CREATED = {
     1: ("coordinator_epochs", "acquire_write"),
     2: ("coordinator_epochs", "acquire_write"),
     3: ("coordinator_epochs", "acquire_write"),
-    4: (None, "commit_all"),
+    4: (None, "cancel_commit"),
 }
 _WIDENED = {
     "select-on-tables": ("SELECT ON TABLES", _IT_OTHER),

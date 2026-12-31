@@ -79,6 +79,10 @@ sweep by the caller's clock, each wrong at one end only, and a third judges
 only transient states by it. One records a reclaim at the caller's time, one
 answers for the store's clock with the caller's, and one never sweeps.
 
+The scenario that counts the commits a store decides has a stub for each call
+that commits: one sends a refused commit a second time, one a commit that won.
+The scenario MUST FAIL each, and pass the stub that sends each commit once.
+
 The compare-outside-the-transaction stub (:class:`_CompareOutsideTxnRegistry`)
 gives the basis window scenario its teeth. It is a real SQLite registry whose
 commit under a basis runs the same named compare step and the same
@@ -124,7 +128,7 @@ from ccs.coordinator.registry_protocol import (
 from ccs.coordinator.sqlite_registry import SqliteArtifactRegistry
 from ccs.core.exceptions import STALE_READ_GENERATION_REASON, CasRetryable, ForgetRefused, StaleReadGeneration
 from ccs.core.states import MESIState
-from ccs.core.types import CasCorruption, ConflictDetail, MultiCommitConflict
+from ccs.core.types import CasCorruption, CommitAllEntry, ConflictDetail, MultiCommitConflict
 from ccs.testing.backend_conformance import kit
 from ccs.testing.backend_conformance.kit import RegistryFactory
 
@@ -699,6 +703,79 @@ def test_a_run_too_slow_to_judge_is_reported_as_one_and_not_as_a_wrong_clock(tmp
     monkeypatch.setattr(kit, "_LONGEST_RUN_SEC", -1)
     with pytest.raises(AssertionError, match="cannot tell"):
         _OneFileStore(_FileKeepsTheTime, tmp_path / "store.db").check()
+
+
+class _CountingStore:
+    """A store that counts the commits it decides, behind a registry that sends
+    each commit once."""
+
+    def __init__(self) -> None:
+        self._store = ArtifactRegistry()
+        self.decided = 0
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._store, name)
+
+    def commit_cas(self, artifact_id: UUID, agent_id: UUID, **given: object) -> object:
+        return self.send(partial(self._store.commit_cas, artifact_id, agent_id, **given))
+
+    def commit_cas_if_basis(self, basis: dict[UUID, int], artifact_id: UUID, agent_id: UUID, **given: object) -> object:
+        return self.send(partial(self._store.commit_cas_if_basis, basis, artifact_id, agent_id, **given))
+
+    def commit_all(self, agent_id: UUID, entries: dict[UUID, CommitAllEntry]) -> object:
+        return self.send(partial(self._store.commit_all, agent_id, entries))
+
+    def send(self, commit: partial) -> object:
+        self.decided += 1
+        return commit()
+
+
+@dataclass
+class _SendsSomeAgain(_CountingStore):
+    """Sends a commit made through ``call`` a second time when it won, or when
+    it was refused."""
+
+    call: str
+    when_refused: bool
+
+    def __post_init__(self) -> None:
+        super().__init__()
+
+    def send(self, commit: partial) -> object:
+        answer = super().send(commit)
+        refused = isinstance(answer, (ConflictDetail, MultiCommitConflict, BasisMoved))
+        if commit.func.__name__ == self.call and refused is self.when_refused:
+            super().send(commit)
+        return answer
+
+
+class _CountsLate(_CountingStore):
+    """Counts a commit after its basis was found unmoved."""
+
+    def send(self, commit: partial) -> object:
+        answer = commit()
+        self.decided += not isinstance(answer, BasisMoved)
+        return answer
+
+
+def _check_commits_are_decided_once(registry: _CountingStore) -> None:
+    kit.assert_arbitration_path_has_zero_retries(lambda: registry, lambda: registry.decided)
+
+
+def test_a_registry_that_sends_each_commit_once_passes() -> None:
+    _check_commits_are_decided_once(_CountingStore())
+
+
+@pytest.mark.parametrize("when_refused", [True, False], ids=["refused", "won"])
+@pytest.mark.parametrize("call", ["commit_cas", "commit_cas_if_basis", "commit_all"])
+def test_a_registry_that_sends_a_commit_again_by_itself_fails_the_kit(call: str, when_refused: bool) -> None:
+    with pytest.raises(AssertionError, match=f"the store decided 2 commits for one {call} "):
+        _check_commits_are_decided_once(_SendsSomeAgain(call, when_refused))
+
+
+def test_a_count_that_leaves_a_commit_out_is_not_taken_for_a_commit_sent_again() -> None:
+    with pytest.raises(AssertionError, match=r"commits_decided\(\) did not count one commit_cas_if_basis "):
+        _check_commits_are_decided_once(_CountsLate())
 
 
 def test_torn_pair_stub_fails_pair_atomicity_scenario() -> None:

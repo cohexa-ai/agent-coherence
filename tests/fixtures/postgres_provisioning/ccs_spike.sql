@@ -111,7 +111,12 @@ CREATE INDEX session_meta_by_handle ON ccs_spike.session_meta (tenant_id, reap_h
 -- latest token, so a caller that never heard its commit's answer finds out
 -- here whether it landed, even after later commits replaced that token. A
 -- token used again on the same artifact keeps the latest version it wrote.
--- Nothing here prunes these rows.
+-- won_version is 0 for a token that cancel_commit cancelled: no write landed
+-- with it, and none can. Every reader of this table has to tell the two apart.
+-- Nothing here prunes these rows; a removal of the artifact takes them with it.
+-- Whatever prunes them one day has to keep a token for as long as its commit
+-- may be asked about, and a cancelled one for as long as its commit may still
+-- reach the server.
 CREATE TABLE ccs_spike.commit_tokens (
     tenant_id    text NOT NULL,
     artifact_id  text NOT NULL,
@@ -534,7 +539,12 @@ BEGIN
         RETURNING a.name, a.size_tokens INTO artifact_name, artifact_size_tokens;
     INSERT INTO commit_tokens AS t (tenant_id, artifact_id, commit_token, won_version)
         SELECT p_tenant_id, p_artifact_id, p_commit_token, v_version + 1 WHERE p_commit_token IS NOT NULL
-        ON CONFLICT (tenant_id, artifact_id, commit_token) DO UPDATE SET won_version = excluded.won_version;
+        ON CONFLICT (tenant_id, artifact_id, commit_token) DO UPDATE SET won_version = excluded.won_version
+            WHERE t.won_version <> 0;
+    IF NOT FOUND AND p_commit_token IS NOT NULL THEN
+        RAISE EXCEPTION 'ccs: the commit was cancelled'
+            USING ERRCODE = 'CC011';
+    END IF;
     WITH moved AS (
         UPDATE agent_states s
             SET state = 'INVALID',
@@ -846,7 +856,12 @@ BEGIN
             RETURNING a.name, a.size_tokens INTO artifact_name, artifact_size_tokens;
         INSERT INTO commit_tokens AS t (tenant_id, artifact_id, commit_token, won_version)
             SELECT p_tenant_id, member, p_commit_tokens[v_i], v_version + 1 WHERE p_commit_tokens[v_i] IS NOT NULL
-            ON CONFLICT (tenant_id, artifact_id, commit_token) DO UPDATE SET won_version = excluded.won_version;
+            ON CONFLICT (tenant_id, artifact_id, commit_token) DO UPDATE SET won_version = excluded.won_version
+                WHERE t.won_version <> 0;
+        IF NOT FOUND AND p_commit_tokens[v_i] IS NOT NULL THEN
+            RAISE EXCEPTION 'ccs: the commit was cancelled'
+                USING ERRCODE = 'CC011';
+        END IF;
         WITH moved AS (
             UPDATE agent_states s
                 SET state = 'INVALID',
@@ -1077,8 +1092,60 @@ BEGIN
         WHERE a.tenant_id = p_tenant_id AND a.artifact_id = p_artifact_id;
     INSERT INTO commit_tokens AS t (tenant_id, artifact_id, commit_token, won_version)
         SELECT p_tenant_id, p_artifact_id, p_commit_token, p_version WHERE p_commit_token IS NOT NULL
-        ON CONFLICT (tenant_id, artifact_id, commit_token) DO UPDATE SET won_version = excluded.won_version;
+        ON CONFLICT (tenant_id, artifact_id, commit_token) DO UPDATE SET won_version = excluded.won_version
+            WHERE t.won_version <> 0;
+    IF NOT FOUND AND p_commit_token IS NOT NULL THEN
+        RAISE EXCEPTION 'ccs: the commit was cancelled'
+            USING ERRCODE = 'CC011';
+    END IF;
     outcome := 'win';
+END;
+$ccs$;
+
+-- Cancel a commit whose answer was lost: say the version its token won
+-- (recorded), or make sure that it never lands (cancelled). Its caller cannot
+-- read that off the store. The commit may still wait for a lock, or not have
+-- been read by the server at all, and neither shows, so a token that is not
+-- there proves nothing. This writes the token itself, as cancelled, unless it is
+-- there: a commit that comes to write it afterwards is refused and changes
+-- nothing. One that wrote it and is still open is waited for. Asking again gives
+-- the same answer. The anchor row is locked against a removal, so that no row is
+-- left behind for a removed artifact, of which nothing can be said (missing).
+-- That waits too for a commit under a basis that names the artifact and for an
+-- effect begin on it, which lock the anchor for themselves, and for no other
+-- commit. It commits with synchronous_commit on, whatever the session asks for: a
+-- cancel lost in a crash would let the commit land after all, and a win it reports
+-- is on disk by then.
+CREATE FUNCTION ccs_spike.cancel_commit(
+    p_tenant_id text,
+    p_artifact_id text,
+    p_commit_token text,
+    OUT outcome text,
+    OUT won_version bigint
+)
+RETURNS record
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = ccs_spike, pg_temp
+AS $ccs$
+BEGIN
+    PERFORM set_config('synchronous_commit', 'on', true);
+    IF p_commit_token IS NULL THEN
+        RAISE EXCEPTION 'ccs: no commit token to cancel'
+            USING ERRCODE = 'CC002';
+    END IF;
+    PERFORM 1 FROM anchor n
+        WHERE n.tenant_id = p_tenant_id AND n.artifact_id = p_artifact_id
+        FOR KEY SHARE;
+    IF NOT FOUND THEN
+        outcome := 'missing'; RETURN;
+    END IF;
+    INSERT INTO commit_tokens AS t (tenant_id, artifact_id, commit_token, won_version)
+        VALUES (p_tenant_id, p_artifact_id, p_commit_token, 0)
+        ON CONFLICT (tenant_id, artifact_id, commit_token) DO UPDATE SET won_version = t.won_version
+        RETURNING nullif(t.won_version, 0) INTO won_version;
+    outcome := CASE WHEN won_version IS NULL THEN 'cancelled' ELSE 'recorded' END;
 END;
 $ccs$;
 
@@ -2852,6 +2919,7 @@ REVOKE ALL ON FUNCTION ccs_spike.commit_cas_if_basis(text, text, text, bigint, t
 REVOKE ALL ON FUNCTION ccs_spike.commit_all(text, text, text[], bigint[], text[], bigint[], text[], boolean[], text, boolean) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.set_agent_state(text, text, text, text, text, bigint, boolean, boolean, boolean, boolean, boolean) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.persist_artifact(text, text, text, text, bigint, text, bigint, text, text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION ccs_spike.cancel_commit(text, text, text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.capture_version_vector(text, text, text[], text, bigint) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.session_cut(text, text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION ccs_spike.session_owner(text, text) FROM PUBLIC;
@@ -2916,6 +2984,7 @@ GRANT EXECUTE ON FUNCTION ccs_spike.commit_cas_if_basis(text, text, text, bigint
 GRANT EXECUTE ON FUNCTION ccs_spike.commit_all(text, text, text[], bigint[], text[], bigint[], text[], boolean[], text, boolean) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.set_agent_state(text, text, text, text, text, bigint, boolean, boolean, boolean, boolean, boolean) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.persist_artifact(text, text, text, text, bigint, text, bigint, text, text) TO CURRENT_USER;
+GRANT EXECUTE ON FUNCTION ccs_spike.cancel_commit(text, text, text) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.capture_version_vector(text, text, text[], text, bigint) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.session_cut(text, text) TO CURRENT_USER;
 GRANT EXECUTE ON FUNCTION ccs_spike.session_owner(text, text) TO CURRENT_USER;

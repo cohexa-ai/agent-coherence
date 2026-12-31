@@ -5373,11 +5373,38 @@ From Python, `PostgresArtifactRegistry.advance_epoch(reason)` does it and
   `ccs.coordinator.postgres.registry.PostgresArtifactRegistry.tier_record`
   states how the store decides a commit, which server settings a commit's
   survival of a crash rests on and, under `exemptions`, what was not tested.
+- **The store is asked about a commit whose answer was lost.** When the
+  connection to Postgres ends after the coordinator sent a commit, the coordinator
+  connects again and has the store cancel it. A commit that had landed is a win, as
+  if the answer had come. One that had not can never land any more, so the
+  coordinator sends it again, and the client gets the store's answer to that.
+  - This takes up to 2 seconds and the one step that is open when they end: at
+    most 3.5 seconds for a statement, or for a connect 2 seconds for each address
+    of the server. The coordinator's other calls to the store wait meanwhile. The
+    2 seconds cannot be changed.
+  - The outcome is still answered as unknown when the store did not tell in that
+    time, when the time was over before the commit could be sent again, when the
+    file was removed meanwhile, when the coordinator refuses the store it reached,
+    and when it had given up on the request.
+    [When the coordinator answers with a failure](#when-the-coordinator-answers-with-a-failure)
+    says what each call raises then and how to go on. A commit that had not landed
+    when you looked may still do so.
+  - A plain `write()` hears it differently when its `post-edit` ran past the
+    coordinator's 4 seconds: the answer says `"degraded": true`, not that the
+    outcome is unknown. A strict volume raises `CoherenceError`, a degrade one only
+    warns. The write grant is still held and the edit may not be recorded, so write
+    the file again.
+  - The first commit after the connection ended while it was idle is answered as
+    unknown too. The coordinator's call before the commit finds that out, so the
+    commit is not sent and nothing landed.
+  - A link that goes silent without closing is noticed after 5.5 seconds at the
+    earliest, on Linux, and after up to about 25 on another system or when the
+    server already had the request. The coordinator's other calls to the store
+    wait until then, and by then it has given up on the request.
 - **A lost store answer on a grant can leave a file held.** When the answer to
-  a store call is lost, the call may or may not have landed. The commit routes
-  answer that as outcome unknown, which every library client raises as
-  `CommitUnconfirmed`; each commit is one call, so its version, the end of every
-  other session's copy and the writer's own state landed together or not at all.
+  any other store call is lost, the call may or may not have landed. A commit is
+  one call, so its version, the end of every other session's copy and the
+  writer's own state landed together or not at all.
   A `pre-edit` answers it as a refusal, which a
   `CoherentVolume` raises as `StaleView`; its grant is one call, so it landed
   whole or not at all. In a Claude Code session that refusal
@@ -5519,7 +5546,7 @@ python -m examples.coherent_object.main --baseline # see the silent stale act th
 
 The demos run offline against a local coordinator with an in-memory substrate stand-in so the coordinator-mediated value (invalidation-before-act) is visible with zero setup. For production, point the same binding at a real Postgres / S3 and provision the least-privilege role/policy above. The tier-honesty conformance suite exercises both bindings against **real** substrates behind the `real_substrate` pytest marker (credentialed; `CCS_TEST_PG_DSN`, `CCS_REAL_S3_BUCKET`) — Moto/LocalStack are excluded because they serialize and would false-green a concurrency test.
 
-CI runs the Postgres half on every pull request: the **Real Postgres** job runs `tests/adapters/test_coherent_row.py`, `tests/conformance/test_cross_process_coordinator.py`, `tests/conformance/test_pg_epoch.py`, `tests/conformance/test_pg_epoch_compare.py`, `tests/conformance/test_pg_fan_in.py`, `tests/conformance/test_pg_generation_bump_race.py`, `tests/conformance/test_pg_three_leg_negative_controls.py`, `tests/conformance/test_pg_tier1.py`, `tests/conformance/test_tier_honesty.py`, `tests/coordinator/test_postgres_liveness.py`, `tests/coordinator/test_postgres_provisioning.py`, `tests/coordinator/test_postgres_registry.py`, `tests/coordinator/test_registry_parity.py` and `tests/test_registry_selection.py` against a Postgres 17 server pinned by image digest, with only `CCS_TEST_PG_DSN` set. Since a real-substrate test skips itself without its variable, a guard (`tools/real_postgres_guard.py`) fails the job unless every test it lists as must-pass passed (five `CoherentRow` tests, among them an outside `UPDATE` that refuses the agent's compare-and-set and names the version that overtook it, the native compare-and-set conformance run, the checks of the provisioning script and of the registry binding that calls it, the selection tests (a coordinator started with its state in Postgres, its workspace pin and its start refusals, among them a pinned start on another store, one on a store upgraded from an earlier schema version and one on a store restored from a dump, through wrappers that run the server's own `pg_dump`, `pg_restore` and `psql`), five cross-process coordinator cases run with the coordinator's state in Postgres, the tests of the coordinator epoch, and the races between separate processes on one artifact of the coordinator's store) and only three skipped, each for its own reason: the limited-role trigger test (no `CCS_TEST_PG_LIMITED_DSN`), the real S3 arm (no `CCS_REAL_S3_BUCKET`) and the password-file login test against a server that asks for SCRAM passwords (no `CCS_TEST_PG_SCRAM_DSN`). The job is not a required check. The [walkthrough](usage/byo-substrate.md#7-prove-it-against-a-real-substrate) lists the tests and what the outside-write test does not prove.
+CI runs the Postgres half on every pull request: the **Real Postgres** job runs `tests/adapters/test_coherent_row.py`, `tests/conformance/test_cross_process_coordinator.py`, `tests/conformance/test_pg_epoch.py`, `tests/conformance/test_pg_epoch_compare.py`, `tests/conformance/test_pg_fan_in.py`, `tests/conformance/test_pg_generation_bump_race.py`, `tests/conformance/test_pg_lost_commit.py`, `tests/conformance/test_pg_three_leg_negative_controls.py`, `tests/conformance/test_pg_tier1.py`, `tests/conformance/test_tier_honesty.py`, `tests/coordinator/test_postgres_liveness.py`, `tests/coordinator/test_postgres_provisioning.py`, `tests/coordinator/test_postgres_registry.py`, `tests/coordinator/test_registry_parity.py`, `tests/test_registry_selection.py` and `tests/two_host/test_one_machine.py` against a Postgres 17 server pinned by image digest, with only `CCS_TEST_PG_DSN` set. Since a real-substrate test skips itself without its variable, a guard (`tools/real_postgres_guard.py`) fails the job unless every test it lists as must-pass passed (five `CoherentRow` tests, among them an outside `UPDATE` that refuses the agent's compare-and-set and names the version that overtook it, the native compare-and-set conformance run, the checks of the provisioning script and of the registry binding that calls it, the selection tests (a coordinator started with its state in Postgres, its workspace pin and its start refusals, among them a pinned start on another store, one on a store upgraded from an earlier schema version and one on a store restored from a dump, through wrappers that run the server's own `pg_dump`, `pg_restore` and `psql`), five cross-process coordinator cases run with the coordinator's state in Postgres, the tests of the coordinator epoch, the commits whose answer from the store is lost, and the races between separate processes on one artifact of the coordinator's store) and only three skipped, each for its own reason: the limited-role trigger test (no `CCS_TEST_PG_LIMITED_DSN`), the real S3 arm (no `CCS_REAL_S3_BUCKET`) and the password-file login test against a server that asks for SCRAM passwords (no `CCS_TEST_PG_SCRAM_DSN`). The job is not a required check. The [walkthrough](usage/byo-substrate.md#7-prove-it-against-a-real-substrate) lists the tests and what the outside-write test does not prove.
 
 ## Workspace versioning & restore (`WorkspaceVersioner`)
 
@@ -11945,6 +11972,13 @@ scenarios register the same file names.
   is a `StoreClockArm`: `open_registry`, a callable that pickles and opens a
   registry on the same store, and `set_heartbeat_back(agent_id, seconds)`,
   which moves an agent's last heartbeat earlier in the store itself.
+- `assert_arbitration_path_has_zero_retries(factory, commits_decided)` is only
+  for a backend whose store can count the commits it was asked to decide.
+  `commits_decided()` reads that number from the store: every commit that reached
+  it, whatever refused it, and one that failed. One commit that wins, one off an
+  old version and one against another agent's write grant must each add one, through
+  `commit_cas`, `commit_cas_if_basis` and `commit_all`: a registry that sends a
+  refused commit again by itself fails.
 - Three scenarios are only for a registry whose store compares the coordinator
   epoch a commit names, and says so with `compares_coordinator_epoch = True`.
   Such a registry offers `current_epoch()`, `advance_epoch(reason)` and

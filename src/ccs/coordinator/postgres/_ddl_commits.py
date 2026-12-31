@@ -6,7 +6,8 @@
 The core tables every family builds on (artifacts, agent states, the
 one-writer index and the anchor rows), the commit-token record, and the
 functions that commit, persist and move an agent's state under an artifact's
-anchor, with the transient pair that marks a transition in flight. A commit is
+anchor, with the transient pair that marks a transition in flight, and the one
+that cancels a commit whose answer was lost. A commit is
 decided by a function only the owner may call, and the commits that call it
 count each refusal it returns in the conflict-counter family's table.
 """
@@ -19,6 +20,7 @@ from ccs.coordinator.postgres._vocab import (
     _OUTCOME_FIELDS,
     _STATES_SQL,
     _TRANSIENT_STATES_SQL,
+    CANCELLED_COMMIT_SQLSTATE,
     DECIDE_FUNCTION,
     MISSING_ARTIFACT_SQLSTATE,
     NULL_COMPARAND_SQLSTATE,
@@ -101,7 +103,12 @@ _COMMIT_TOKENS_DDL = """\
 -- latest token, so a caller that never heard its commit's answer finds out
 -- here whether it landed, even after later commits replaced that token. A
 -- token used again on the same artifact keeps the latest version it wrote.
--- Nothing here prunes these rows.
+-- won_version is 0 for a token that cancel_commit cancelled: no write landed
+-- with it, and none can. Every reader of this table has to tell the two apart.
+-- Nothing here prunes these rows; a removal of the artifact takes them with it.
+-- Whatever prunes them one day has to keep a token for as long as its commit
+-- may be asked about, and a cancelled one for as long as its commit may still
+-- reach the server.
 CREATE TABLE {sch}.commit_tokens (
     tenant_id    text NOT NULL,
     artifact_id  text NOT NULL,
@@ -138,6 +145,20 @@ EXCEPTION WHEN unique_violation THEN
     {{deny}}"""
 
 
+# Records the token a write landed with, in the same call. A cancelled token is
+# left as it is, and the error takes the whole call back: of the call and the
+# cancel, the primary key makes one wait for the other and see what it did.
+_RECORD_TOKEN_SQL = """\
+INSERT INTO commit_tokens AS t (tenant_id, artifact_id, commit_token, won_version)
+    SELECT p_tenant_id, {artifact}, {commit_token}, {version} WHERE {commit_token} IS NOT NULL
+    ON CONFLICT (tenant_id, artifact_id, commit_token) DO UPDATE SET won_version = excluded.won_version
+        WHERE t.won_version <> 0;
+IF NOT FOUND AND {commit_token} IS NOT NULL THEN
+    RAISE EXCEPTION 'ccs: the commit was cancelled'
+        USING ERRCODE = '{cancelled_commit}';
+END IF;"""
+
+
 # A won commit's writes, shared by commit_cas and each member of commit_all:
 # the version moves, every other agent holding a copy is invalidated (dropping
 # its grant tick if it held the artifact for writing), and the committer ends
@@ -153,9 +174,7 @@ UPDATE artifacts a
         updated_at = now()
     WHERE a.tenant_id = p_tenant_id AND a.artifact_id = {artifact}
     RETURNING a.name, a.size_tokens INTO artifact_name, artifact_size_tokens;
-INSERT INTO commit_tokens AS t (tenant_id, artifact_id, commit_token, won_version)
-    SELECT p_tenant_id, {artifact}, {commit_token}, {version} + 1 WHERE {commit_token} IS NOT NULL
-    ON CONFLICT (tenant_id, artifact_id, commit_token) DO UPDATE SET won_version = excluded.won_version;
+{record_token}
 WITH moved AS (
     UPDATE agent_states s
         SET state = 'INVALID',
@@ -752,10 +771,55 @@ BEGIN
             commit_token = p_commit_token,
             updated_at = now()
         WHERE a.tenant_id = p_tenant_id AND a.artifact_id = p_artifact_id;
-    INSERT INTO commit_tokens AS t (tenant_id, artifact_id, commit_token, won_version)
-        SELECT p_tenant_id, p_artifact_id, p_commit_token, p_version WHERE p_commit_token IS NOT NULL
-        ON CONFLICT (tenant_id, artifact_id, commit_token) DO UPDATE SET won_version = excluded.won_version;
+    {record_token}
     outcome := '{win}';
+END;
+$ccs$;
+
+-- Cancel a commit whose answer was lost: say the version its token won
+-- ({recorded}), or make sure that it never lands ({cancelled}). Its caller cannot
+-- read that off the store. The commit may still wait for a lock, or not have
+-- been read by the server at all, and neither shows, so a token that is not
+-- there proves nothing. This writes the token itself, as cancelled, unless it is
+-- there: a commit that comes to write it afterwards is refused and changes
+-- nothing. One that wrote it and is still open is waited for. Asking again gives
+-- the same answer. The anchor row is locked against a removal, so that no row is
+-- left behind for a removed artifact, of which nothing can be said ({missing}).
+-- That waits too for a commit under a basis that names the artifact and for an
+-- effect begin on it, which lock the anchor for themselves, and for no other
+-- commit. It commits with synchronous_commit on, whatever the session asks for: a
+-- cancel lost in a crash would let the commit land after all, and a win it reports
+-- is on disk by then.
+CREATE FUNCTION {sch}.{cancel_fn}(
+    p_tenant_id text,
+    p_artifact_id text,
+    p_commit_token text,
+    OUT outcome text,
+    OUT won_version bigint
+)
+RETURNS record
+LANGUAGE plpgsql
+VOLATILE
+SECURITY DEFINER
+SET search_path = {sch}, pg_temp
+AS $ccs$
+BEGIN
+    PERFORM set_config('synchronous_commit', 'on', true);
+    IF p_commit_token IS NULL THEN
+        RAISE EXCEPTION 'ccs: no commit token to cancel'
+            USING ERRCODE = '{null_comparand}';
+    END IF;
+    PERFORM 1 FROM anchor n
+        WHERE n.tenant_id = p_tenant_id AND n.artifact_id = p_artifact_id
+        FOR KEY SHARE;
+    IF NOT FOUND THEN
+        outcome := '{missing}'; RETURN;
+    END IF;
+    INSERT INTO commit_tokens AS t (tenant_id, artifact_id, commit_token, won_version)
+        VALUES (p_tenant_id, p_artifact_id, p_commit_token, 0)
+        ON CONFLICT (tenant_id, artifact_id, commit_token) DO UPDATE SET won_version = t.won_version
+        RETURNING nullif(t.won_version, 0) INTO won_version;
+    outcome := CASE WHEN won_version IS NULL THEN '{cancelled}' ELSE '{recorded}' END;
 END;
 $ccs$;"""
 
@@ -821,6 +885,13 @@ def _one_writer_trap(deny: str, indent: int) -> str:
     return "\n".join([first, *(" " * indent + line for line in rest)])
 
 
+def _record_token(artifact: str, commit_token: str, version: str) -> str:
+    """The record of one landed token, given the names of the variables."""
+    return _RECORD_TOKEN_SQL.format(
+        artifact=artifact, commit_token=commit_token, version=version, cancelled_commit=CANCELLED_COMMIT_SQLSTATE
+    )
+
+
 def _win_writes(artifact: str, values: str, indent: int) -> str:
     """The won commit's writes for one artifact variable, given the content
     hash, commit token, size and deciding version variables, in that order."""
@@ -831,6 +902,7 @@ def _win_writes(artifact: str, values: str, indent: int) -> str:
         commit_token=commit_token,
         size_tokens=size_tokens,
         version=version,
+        record_token=_record_token(artifact, commit_token, f"{version} + 1"),
         holder_states=_HOLDER_STATES_SQL,
     )
     return _indented(sql, indent)
@@ -879,7 +951,7 @@ def render_commit_tables(sch: str) -> str:
 
 def render_commit_functions(sch: str) -> str:
     """The commit decision, the commits that call it and count its refusals,
-    the persist and the grant transition."""
+    the grant transition, the persist and the cancel."""
     return _format_functions(
         _COMMIT_FUNCTIONS_DDL,
         sch,
@@ -888,6 +960,7 @@ def render_commit_functions(sch: str) -> str:
         upsert_trapped=_indented(_STATE_UPSERT_SQL, 12),
         upsert=_indented(_STATE_UPSERT_SQL, 8),
         batch_epoch_check=_epoch_check(sch, 8),
+        record_token=_indented(_record_token("p_artifact_id", "p_commit_token", "p_version"), 4),
         member_win_writes=_win_writes(
             "member", "p_content_hashes[v_i], p_commit_tokens[v_i], p_size_tokens[v_i], v_version", 8
         ),

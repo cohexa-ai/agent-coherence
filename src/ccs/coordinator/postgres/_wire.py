@@ -12,6 +12,7 @@ from enum import Enum
 from uuid import UUID
 
 from ccs.coordinator.postgres._vocab import (
+    CANCELLED_COMMIT_SQLSTATE,
     DUPLICATE_CHECKPOINT_SQLSTATE,
     DUPLICATE_MEMBER_SQLSTATE,
     EFFECT_INPUT_SQLSTATE,
@@ -37,6 +38,9 @@ _NO_DATA_FOUND = "P0002"
 # The server rolled the statement back on each of these, so nothing landed.
 _RETRYABLE_SQLSTATES = frozenset({_SERIALIZATION_FAILURE, _DEADLOCK_DETECTED, _QUERY_CANCELED, _LOCK_NOT_AVAILABLE})
 _MISSING_SQLSTATES = frozenset({MISSING_ARTIFACT_SQLSTATE, _NO_DATA_FOUND})
+
+# The cause of a commit that the store was made to refuse for good.
+COMMIT_CANCELLED = "commit_cancelled"
 
 
 class PostgresBindingError(RuntimeError):
@@ -68,7 +72,9 @@ class PostgresRegistryConfig:
     are left out of the repr. The password, when set, reaches the driver as
     its own argument, never joined into the DSN. With ``require_app_role``,
     the bind refuses a login holding more privilege than the provisioning
-    script grants the coordinator role."""
+    script grants the coordinator role. ``lost_commit_timeout_ms`` is how long
+    the store is asked about a commit whose answer was lost, and the step that
+    is open when it ends goes on."""
 
     dsn: str = field(repr=False)
     schema: str
@@ -78,11 +84,12 @@ class PostgresRegistryConfig:
     connect_timeout_s: int = 5
     password: str | None = field(default=None, repr=False)
     require_app_role: bool = False
+    lost_commit_timeout_ms: int = 2000
 
     def __post_init__(self) -> None:
         _validate_schema(self.schema)  # the script's own validator, so the two never disagree
         _require_tenant(self.tenant)
-        for name in ("lock_timeout_ms", "statement_timeout_ms", "connect_timeout_s"):
+        for name in ("lock_timeout_ms", "statement_timeout_ms", "connect_timeout_s", "lost_commit_timeout_ms"):
             if _require_int(name, getattr(self, name)) <= 0:
                 raise ValueError(f"{name} must be positive")
 
@@ -176,6 +183,8 @@ def _classify(exc: BaseException, call: _Call, lost: bool) -> Exception:
         return CasRetryable(call.about, cause) if call.kind is _Kind.READ else CasIndeterminate(call.about, cause)
     if state in _RETRYABLE_SQLSTATES:
         return CasRetryable(call.about, state)
+    if state == CANCELLED_COMMIT_SQLSTATE:
+        return CasRetryable(call.about, COMMIT_CANCELLED)
     if state in _MISSING_SQLSTATES:
         return KeyError(f"artifact {call.about} not in registry")
     if state == NULL_COMPARAND_SQLSTATE:

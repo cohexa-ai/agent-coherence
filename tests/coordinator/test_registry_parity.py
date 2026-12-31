@@ -241,6 +241,7 @@ from ccs.core.types import (
 )
 from ccs.testing.backend_conformance import kit
 from tests import test_effect_records as _effect_records
+from tests.conformance._pg_races import shipped_function, with_instead
 from tests.coordinator import test_commit_landing_service as _commit_landing
 from tests.coordinator._liveness_stamps import stamped
 from tests.coordinator._pg_app_role import AppRoleStore, app_role_store, owner_dsn
@@ -525,6 +526,14 @@ class _SqliteArm:
         return self.tmp_path / "registry-parity.db"
 
 
+def _counted(name: str, schema: str, counter: str) -> str:
+    """The store's function, counting its calls from a client: one of them
+    calls another, and that is not a second commit."""
+    begin = "\nBEGIN\n"
+    count = f"    PERFORM nextval('{counter}') WHERE current_query() LIKE '%.{name}(%';\n"
+    return with_instead(begin + count, begin, shipped_function(name, schema))
+
+
 @dataclass
 class _PostgresArm:
     """Mints binding registries that log in as the coordinator's own role."""
@@ -568,6 +577,26 @@ class _PostgresArm:
             holder.execute(f"SELECT 1 FROM {self.store.schema}.artifacts WHERE artifact_id = %s FOR UPDATE", (target.hex,))
             waits_there = "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE %s = ANY(pg_blocking_pids(pid)))"
             yield lambda: monitor.execute(waits_there, (holder.info.backend_pid,)).fetchone()[0]
+
+    def count_commits(self) -> Callable[[], int]:
+        """Make the store count the commits it is asked to decide, and return
+        what reads the count. A sequence keeps it, so that a commit which failed
+        and was rolled back counts too."""
+        import psycopg  # noqa: PLC0415 - the live arm needs the extra
+
+        schema = self.store.schema
+        counter = f"{schema}.commits_decided"
+        self.store.run(
+            f"CREATE SEQUENCE {counter}", f"GRANT USAGE ON SEQUENCE {counter} TO {self.store.owner_role}",
+            *(_counted(name, schema, counter) for name in ("commit_cas", "commit_cas_if_basis", "commit_all")),
+        )
+
+        def commits_decided() -> int:
+            with psycopg.connect(self.store.owner_dsn) as conn:
+                (count, was_used) = conn.execute(f"SELECT last_value, is_called FROM {counter}").fetchone()
+            return count if was_used else 0
+
+        return commits_decided
 
     def store_clock_arm(self) -> kit.StoreClockArm:
         """What lets another process open this store, and a heartbeat be moved
@@ -800,6 +829,13 @@ def test_no_callers_clock_decides_who_is_alive_on_postgres() -> None:
     backend that has one."""
     with _postgres_arm() as factory:
         kit.assert_liveness_is_backend_sourced(factory, factory.store_clock_arm())
+
+
+@pytest.mark.real_substrate
+def test_a_commit_is_decided_once_whatever_the_answer_on_postgres() -> None:
+    """The other registries keep no such number in their store."""
+    with _postgres_arm() as factory:
+        kit.assert_arbitration_path_has_zero_retries(factory, factory.count_commits())
 
 
 @pytest.mark.real_substrate

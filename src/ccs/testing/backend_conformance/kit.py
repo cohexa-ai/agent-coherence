@@ -87,11 +87,13 @@ identity — that is the mechanism that keeps the split honest (a reviewer canno
 accidentally turn restart-survival into a must-match assertion; the type won't
 let them).
 
-Four scenarios are in neither family, because only some backends can run them.
+Five scenarios are in neither family, because only some backends can run them.
 :func:`assert_liveness_is_backend_sourced` is for a backend whose store keeps the
 time. It judges holders from another process whose clock is an hour out, so it
 takes a :class:`StoreClockArm` beside the factory: how that process opens the
 store, and how a heartbeat is moved back in it.
+:func:`assert_arbitration_path_has_zero_retries` is for a backend whose store can
+count the commits it was asked to decide, and takes what reads that number.
 
 Three more are for a backend that declares ``compares_coordinator_epoch``: its
 store keeps a number that an operator can advance, and compares it with the one
@@ -2825,6 +2827,69 @@ def _assert_stamps_are_the_stores_time(run: _OutsideRun, where: str) -> None:
         assert run.began <= stamp <= run.ended, (
             f"{where}the {name} stamp reads {stamp!r}, not the store's time, {run.began} to {run.ended}"
         )
+
+
+# ===========================================================================
+# A commit is decided once, whatever the store answers.
+# ===========================================================================
+
+
+@dataclass(frozen=True)
+class _CountedCommits:
+    """Commits of one new file through one call, and what counts them."""
+
+    reg: object
+    call: str
+    commits_decided: Callable[[], int]
+    artifact_id: UUID = field(default_factory=uuid4)
+
+    def assert_decided_once(self, version: int, *, wins: bool) -> None:
+        before = self.commits_decided()
+        answer = self._commit_off(version)
+        times = self.commits_decided() - before
+        refused = isinstance(answer, (ConflictDetail, MultiCommitConflict, BasisMoved))
+        assert refused is not wins, f"{self.call} off version {version} answered {answer}"
+        assert times > 0, (
+            f"commits_decided() did not count one {self.call} that answered {answer}: it has to count every "
+            "commit that reaches the store, one refused before its version is compared included"
+        )
+        assert times == 1, (
+            f"the store decided {times} commits for one {self.call} that answered {answer}: whether a commit is "
+            "sent again is its caller's to say"
+        )
+
+    def _commit_off(self, version: int) -> object:
+        committer, given = uuid4(), {"expected_version": version, "content_hash": _hash("new")}
+        if self.call == "commit_all":
+            return self.reg.commit_all(committer, {self.artifact_id: CommitAllEntry(**given)})  # type: ignore[attr-defined]
+        if self.call == "commit_cas_if_basis":
+            basis = {self.artifact_id: version}
+            return self.reg.commit_cas_if_basis(basis, self.artifact_id, committer, **given)  # type: ignore[attr-defined]
+        return self.reg.commit_cas(self.artifact_id, committer, **given)  # type: ignore[attr-defined]
+
+
+def assert_arbitration_path_has_zero_retries(factory: RegistryFactory, commits_decided: Callable[[], int]) -> None:
+    """For a backend whose store can count the commits it was asked to decide:
+    a commit is decided once, whether it wins, is off an old version, or meets
+    another agent's write grant.
+
+    A registry that sends a refused commit again by itself either repeats a
+    question the store has answered, or commits off a version that its caller
+    never read.
+
+    ``commits_decided`` reads that number from the store: every commit that
+    reached it, whatever refused it, and one that failed. A number the registry
+    keeps would count its calls. Nothing else may commit meanwhile. The scenario
+    says nothing about ``commit_held``, or about a commit whose answer never
+    arrived."""
+    reg = factory()
+    for call in ("commit_cas", "commit_cas_if_basis", "commit_all"):
+        commits = _CountedCommits(reg, call, commits_decided)
+        _register(reg, commits.artifact_id, name=f"{commits.artifact_id.hex}.md")
+        commits.assert_decided_once(1, wins=True)
+        commits.assert_decided_once(1, wins=False)
+        reg.set_agent_state(commits.artifact_id, uuid4(), MESIState.EXCLUSIVE, tick=1)  # type: ignore[attr-defined]
+        commits.assert_decided_once(2, wins=False)
 
 
 # ===========================================================================
