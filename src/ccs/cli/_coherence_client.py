@@ -62,6 +62,7 @@ from ccs.adapters.claude_code.regular_file import (
     open_regular,
     read_state_file,
 )
+from ccs.adapters.claude_code.service_mark import runs_as_service
 from ccs.adapters.claude_code.state_dir import dir_link_refusal, state_file_link_refusal
 from ccs.core.disk_spelling import native_spelling, resolve_links
 from ccs.core.exceptions import (
@@ -552,30 +553,43 @@ def _running_coordinator_lines(coherence_dir: Path) -> PidFileLines:
         raise CoordinatorUnavailable(state_file_link_refusal(read.path, coherence_dir))
     if read.status is ReadStatus.NOT_REGULAR:
         raise CoordinatorUnavailable(
-            f"{pid_file} is not a regular file; restart with `agent-coherence-coordinator`"
+            f"{pid_file} is not a regular file; {_how_to_restart(coherence_dir)}"
         )
     lines = lines_of(read)
     if lines.port is None:
-        raise _no_port_refusal(read)
+        raise _no_port_refusal(read, coherence_dir)
     evidence = exit_evidence(pid_file, lines)
     if evidence is not None:
         raise CoordinatorUnavailable(
             f"no coordinator running for this workspace ({pid_file} names pid "
-            f"{lines.pid}, which {evidence}); start one with "
-            "`agent-coherence-coordinator`",
+            f"{lines.pid}, which {evidence}); {_how_to_start(coherence_dir)}",
             never_sent=True,
         )
     return lines
 
 
-def _no_port_refusal(read: RegularFileRead) -> CoordinatorUnavailable:
+def _how_to_start(coherence_dir: Path) -> str:
+    """The step that brings a coordinator up. In a workspace whose coordinator
+    runs as a service, ``agent-coherence-coordinator`` starts none."""
+    if runs_as_service(coherence_dir.parent):
+        return "start its service"
+    return "start one with `agent-coherence-coordinator`"
+
+
+def _how_to_restart(coherence_dir: Path) -> str:
+    if runs_as_service(coherence_dir.parent):
+        return "restart its service"
+    return "restart with `agent-coherence-coordinator`"
+
+
+def _no_port_refusal(read: RegularFileRead, coherence_dir: Path) -> CoordinatorUnavailable:
     """The error for a ``server.pid`` read that gave no port. Only an absent
     file, or one read whole with no port line, shows that no port is known;
     an oversized or unreadable file may still name one, so it keeps the plain
     class. The message is the same either way."""
     message = (
         "no coordinator running for this workspace "
-        f"(no port in {read.path}); start one with `agent-coherence-coordinator`"
+        f"(no port in {read.path}); {_how_to_start(coherence_dir)}"
     )
     if read.status in (ReadStatus.ABSENT, ReadStatus.READ):
         return CoordinatorPortUnknown(message)
@@ -603,11 +617,11 @@ def _read_bearer(coherence_dir: Path, secret_file: Path) -> str:
     if result.status is ReadStatus.ABSENT:
         raise CoordinatorUnavailable(
             "coordinator authentication unavailable "
-            f"(missing {secret_file}); restart with `agent-coherence-coordinator`"
+            f"(missing {secret_file}); {_how_to_restart(coherence_dir)}"
         )
     if result.status is ReadStatus.NOT_REGULAR:
         raise CoordinatorUnavailable(
-            f"{secret_file} is not a regular file; restart with `agent-coherence-coordinator`"
+            f"{secret_file} is not a regular file; {_how_to_restart(coherence_dir)}"
         )
     if result.status is not ReadStatus.READ or result.data is None:
         raise CoordinatorUnavailable(f"could not read {secret_file}: {result.error}") from result.error
@@ -616,12 +630,12 @@ def _read_bearer(coherence_dir: Path, secret_file: Path) -> str:
     bearer = result.data.decode("utf-8", errors="replace").strip()
     if not bearer:
         raise CoordinatorUnavailable(
-            f"{secret_file} is empty; restart with `agent-coherence-coordinator`"
+            f"{secret_file} is empty; {_how_to_restart(coherence_dir)}"
         )
     if not _is_printable_ascii_line(bearer):
         raise CoordinatorUnavailable(
             f"{secret_file} is not printable ASCII text on one line; remove it and "
-            "restart with `agent-coherence-coordinator`"
+            f"{_how_to_restart(coherence_dir)}"
         )
     return bearer
 

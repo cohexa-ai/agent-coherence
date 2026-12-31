@@ -300,6 +300,8 @@ def test_a_coordinator_unreachable_refusal_is_a_typed_stop_that_says_restart_and
     assert [item.text for item in result.content[1:]] == [words]
     for phrase in ("stop", "report", "restart", "other route", "will not start"):
         assert phrase in words.lower(), phrase
+    # A stopped service keeps clients from starting one, so stopping is no way out there.
+    assert "restart the workspace's coordinator service, or stop its coordinator process where it has no service" in words
     assert "retry" not in words.lower()
     assert "try again" not in words.lower()
 
