@@ -1,0 +1,75 @@
+# A coordinator that runs as a service, a sample executor, and the store the
+# executor writes its records to.
+#   docker compose up --build --detach
+#   docker compose logs --follow executor
+#   docker compose down --volumes
+name: coordinator-service-demo
+
+x-agents: &agents
+  build:
+    context: ../../..
+    dockerfile: examples/coordinator_service/docker/Dockerfile
+  image: coordinator-service-demo
+  user: "10001:10001"
+  init: true
+  read_only: true
+  tmpfs: ["/tmp"]
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+
+services:
+  # Holds the network the coordinator and the executor share. The coordinator
+  # listens on 127.0.0.1 only, and an executor that shared the coordinator's own
+  # network would be cut off for good by its first restart.
+  net:
+    <<: *agents
+    command: ["sleep", "infinity"]
+    networks: [records]
+
+  coordinator:
+    <<: *agents
+    command: ["agent-coherence-coordinator", "--serve", "--root", "/workspace"]
+    network_mode: "service:net"
+    volumes: ["workspace:/workspace"]
+    # Not "always": a coordinator that was asked to stop exits 0 and stays stopped.
+    restart: on-failure
+    # It finishes the requests in progress before it exits.
+    stop_grace_period: 30s
+    healthcheck:
+      test: ["CMD", "python", "/app/healthy.py", "/workspace"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  executor:
+    <<: *agents
+    command: ["python", "/app/executor.py"]
+    network_mode: "service:net"
+    volumes: ["workspace:/workspace"]
+    environment:
+      RECORDS_URL: postgresql://postgres@records/postgres
+    depends_on:
+      coordinator: {condition: service_healthy}
+      records: {condition: service_healthy}
+
+  records:
+    image: postgres:16-alpine
+    environment:
+      # No password: only this demo's own network leads here.
+      POSTGRES_HOST_AUTH_METHOD: trust
+    volumes: ["records:/var/lib/postgresql/data"]
+    networks: [records]
+    healthcheck:
+      # Over TCP, since the server the image starts to set itself up has the socket alone.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
+      interval: 1s
+      timeout: 5s
+      retries: 60
+
+networks:
+  records:
+    internal: true
+
+volumes:
+  workspace:
+  records:

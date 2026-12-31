@@ -60,6 +60,16 @@ Postgres selected, a certificate those requests would refuse is refused before
 the spawn. On SQLite, which does not compare the coordinator epoch a commit
 names, such a start is refused.
 
+## Service mode
+
+``--serve --root DIR`` runs the coordinator in this process, in the foreground,
+for a service manager (:mod:`ccs.cli._serve`, which has its exit codes). It
+marks the workspace, and from then on this command and every client only join
+the coordinator there and start none
+(:mod:`ccs.adapters.claude_code.service_mark`). ``--print-unit USER --root DIR``
+starts nothing: it prints a systemd unit that runs it
+(:mod:`ccs.cli._service_unit`), or exits 2 when no unit can.
+
 ## Store check (#345)
 
 ``--check-store [--json]`` starts nothing. It says what a start would do to
@@ -123,7 +133,8 @@ Exit codes (spawn mode):
 - 0: coordinator is up and reachable (port printed to stdout)
 - 1: not in a git repository (no coordinator root resolved)
 - 2: coordinator failed to spawn (platform unsupported, FS read-only,
-     port never appeared in the file, or detached child crashed),
+     port never appeared in the file, or detached child crashed), the
+     workspace's coordinator runs as a service that does not answer,
      ``.coherence`` is a symlink or not a directory, or holds a symlink
      (or a FIFO, socket or device), the start was refused on its registry
      backend, a coordinator of this workspace holds the workspace lock with
@@ -191,6 +202,7 @@ from ccs.adapters.claude_code.regular_file import ReadStatus, read_state_file
 from ccs.adapters.claude_code.resolver import find_coordinator_root
 from ccs.adapters.claude_code.secret_rotation import rotate_secret
 from ccs.adapters.claude_code.server_tls import TlsServerConfig, load_server_context
+from ccs.adapters.claude_code.service_mark import runs_as_service, service_is_down
 from ccs.adapters.claude_code.stale_worker import StaleWorker, end_stale_worker, find_stale_worker
 from ccs.adapters.claude_code.state_dir import check_coherence_dir
 from ccs.adapters.claude_code.store_check import (
@@ -210,6 +222,8 @@ from ccs.cli._routed_start import (
     why_https_failed,
     why_not_this_coordinator,
 )
+from ccs.cli._serve import run_serve
+from ccs.cli._service_unit import UnitRefused, render_unit
 from ccs.coordinator.backend_selection import (
     POSTGRES_BACKEND,
     check_joined_backend,
@@ -393,6 +407,27 @@ def build_parser() -> argparse.ArgumentParser:
         help="With --advance-epoch: why, in one line; the store keeps it with the login and the time.",
     )
     parser.add_argument(
+        "--serve",
+        action="store_true",
+        help=(
+            "Run the coordinator in the foreground for a service manager: on 127.0.0.1 "
+            "only, with no idle stop, until SIGTERM, SIGINT or --prepare-for-migration "
+            "stops it. Needs --root. From then on no client starts a coordinator in the "
+            "workspace. Exits 0 when stopped, 1 when the start failed, 2 when it was "
+            "refused and a new start does not help, 3 when another coordinator or "
+            "program holds the workspace or its store cannot be reached."
+        ),
+    )
+    parser.add_argument(
+        "--print-unit",
+        default=None,
+        metavar="USER",
+        help=(
+            "Start nothing: print the systemd unit that runs --serve for --root as USER. "
+            "Exits 2 when no unit can."
+        ),
+    )
+    parser.add_argument(
         "--_daemonized",
         action="store_true",
         help=argparse.SUPPRESS,  # hidden — internal detached-worker flag
@@ -411,6 +446,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     _reject_rotate_secret_misuse(parser, args)
     _reject_check_store_misuse(parser, args)
     _reject_advance_epoch_misuse(parser, args)
+    _reject_service_misuse(parser, args)
 
     root_arg = args.root if args.root is not None else find_coordinator_root()
     if root_arg is None:
@@ -433,6 +469,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     # say that nothing was advanced.
     if args.advance_epoch:
         return run_advance_epoch(root, args.reason, quiet=args.quiet)
+    # Both bind nothing the flag names, and the start checks .coherence itself.
+    if args.print_unit is not None:
+        return _run_print_unit(root, args.print_unit)
+    if args.serve:
+        return run_serve(root, quiet=args.quiet)
 
     # Validate here, not only in the forked child's server construction:
     # the parent dials this host directly for the reuse/spawn probes, and
@@ -500,6 +541,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     existing_port = running_coordinator_port(pid_file, LifecycleConfig(), bind_host=args.bind_host)
     if existing_port is not None:
         return _report_port(_Start(root, args.bind_host, args.quiet, tls), existing_port)
+    if runs_as_service(root):
+        err(f"agent-coherence-coordinator: {escape_nonprintable(service_is_down(root))}")
+        return 2
     # A worker spawned beside it would lose the lock and join a port nothing
     # listens on, so the start would only time out.
     stale = find_stale_worker(root)
@@ -699,6 +743,45 @@ def _reject_advance_epoch_misuse(
         parser.error(refusal)
 
 
+def _reject_service_misuse(
+    parser: argparse.ArgumentParser, args: argparse.Namespace
+) -> None:
+    """Usage errors (exit 2) for ``--serve`` and ``--print-unit``: each is a
+    mode of its own, needs the workspace named, and has no address or
+    certificate to choose."""
+    if args.serve and args.print_unit is not None:
+        parser.error("--serve cannot be combined with --print-unit")
+    if not args.serve and args.print_unit is None:
+        return
+    mode = "--serve" if args.serve else "--print-unit"
+    for flag, given in (
+        ("--check-store", args.check_store),
+        ("--rotate-secret", args.rotate_secret),
+        ("--advance-epoch", args.advance_epoch),
+        ("--prepare-for-migration", args.prepare_for_migration),
+        ("--no-detach", args.no_detach),
+        ("--_daemonized", args._daemonized),
+        ("--tls-cert", args.tls_cert is not None),
+        ("--tls-key", args.tls_key is not None),
+    ):
+        if given:
+            parser.error(f"{mode} cannot be combined with {flag}")
+    if args.bind_host != "127.0.0.1":
+        parser.error(f"{mode} serves 127.0.0.1 only")
+    if args.root is None:
+        parser.error(f"{mode} requires --root")
+
+
+def _run_print_unit(root: Path, user: str) -> int:
+    try:
+        unit = render_unit(root, user)
+    except UnitRefused as exc:
+        err(f"agent-coherence-coordinator: {escape_nonprintable(str(exc))}")
+        return 2
+    print(unit, end="", flush=True)
+    return 0
+
+
 def _run_rotate_secret(root: Path, *, quiet: bool) -> int:
     """Replace the workspace's key and say where it went, or print why the
     rotation refused or could not confirm that no coordinator kept the old
@@ -714,10 +797,14 @@ def _run_rotate_secret(root: Path, *, quiet: bool) -> int:
         return 2
     if not quiet:
         key_file = escape_nonprintable(str(root / ".coherence" / "hook.secret"))
+        starts_next = (
+            "start the service"
+            if runs_as_service(root)
+            else "the next Claude Code session starts one, or run agent-coherence-coordinator"
+        )
         print(
             f"rotate-secret: wrote a new key to {key_file}; the next coordinator to start "
-            "accepts only the new key (the next Claude Code session starts one, or run "
-            "agent-coherence-coordinator)",
+            f"accepts only the new key ({starts_next})",
             flush=True,
         )
     return 0
@@ -940,8 +1027,8 @@ def _end_stale_worker(root: Path, stale: StaleWorker, *, quiet: bool) -> bool:
     """Send SIGTERM to a coordinator :func:`find_stale_worker` confirmed, and
     whether the workspace lock was free within :data:`_LOCK_RELEASE_TIMEOUT_SEC`.
 
-    SIGTERM is enough: the coordinator installs no handler for it, so the
-    process ends and the kernel frees its lock. Its store is already closed,
+    SIGTERM is enough: only ``--serve`` installs a handler for it, one that stops
+    the coordinator and exits, so the process ends and the kernel frees its lock. Its store is already closed,
     and SQLite keeps every committed write across the end of a process.
     :func:`end_stale_worker` pins the process and checks it again before the
     signal, so a process that took its pid in between is left alone."""

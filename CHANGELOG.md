@@ -44,6 +44,16 @@ gives each command.
 
 ### Added
 
+- **The coordinator runs as a service.** `agent-coherence-coordinator --serve
+  --root <workspace>` keeps it in the foreground on `127.0.0.1`, with no idle stop,
+  until `SIGTERM`, `SIGINT` or `--prepare-for-migration` stops it; its exit code says
+  whether a new start can help. `--print-unit USER` prints a hardened systemd unit for
+  a workspace, and `examples/coordinator_service` has a Compose file with a sample
+  executor. A served workspace holds `.coherence/service`, and while that file is
+  there no Python client starts a coordinator of its own: with the service down a
+  strict `CoherentVolume` raises `CoordinatorUnreachable`, `ensure_coordinator`
+  returns `-1` and `agent-coherence-coordinator` exits `2`. No other workspace changes.
+  See [Running the coordinator as a service](docs/guide.md#running-the-coordinator-as-a-service).
 - **A coordinator beyond loopback serves https itself** (remote coordinator mode,
   experimental and off by default). `agent-coherence-coordinator --bind-host
   <address>` takes `--tls-cert` and `--tls-key`, or `CCS_SERVE_TLS_CERT_FILE` and

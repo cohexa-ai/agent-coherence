@@ -1,0 +1,8 @@
+# Used in place of the repository's own .dockerignore, which leaves out examples/.
+*
+!pyproject.toml
+!README.md
+!LICENSE
+!src
+!examples/coordinator_service
+**/__pycache__

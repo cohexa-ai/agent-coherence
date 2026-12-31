@@ -833,6 +833,18 @@ file while a writer holds it lets a second writer lock a new file of the same
 name, so leave it in place. `--check-store` probes the lock with a shared lock it
 drops at once, and creates nothing.
 
+### Service mark
+
+| File | Path | Mode | Created when |
+|---|---|---|---|
+| Service mark | `<workspace>/.coherence/service` | `0600` | Each start of `agent-coherence-coordinator --serve` ([a coordinator run as a service](guide.md#running-the-coordinator-as-a-service)). Three lines of fixed text; only its presence is read |
+
+While it is there, no Python client and no `agent-coherence-coordinator` without
+`--serve` starts a coordinator in the workspace. A start replaces a symbolic link at that
+name and does not follow it. It stays when the service stops; delete it to let
+clients start coordinators again. It is a convention among well-behaved clients,
+not a separation: a process of the same OS user can delete it.
+
 ### Workspace key
 
 | File | Path | Mode | Holds |

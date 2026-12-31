@@ -57,6 +57,7 @@ from ccs.adapters.claude_code.coordinator_server import (
     CoordinatorHTTPServer,
 )
 from ccs.adapters.claude_code.server_tls import TlsServerConfig
+from ccs.adapters.claude_code.service_mark import runs_as_service, service_is_down, write_service_mark
 from ccs.adapters.claude_code.state_dir import check_coherence_dir, entry_link_refused
 from ccs.coordinator.backend_selection import POSTGRES_BACKEND, REGISTRY_URL_ENV, selected_backend_kind
 from ccs.coordinator.liveness_clock import liveness_now
@@ -280,6 +281,7 @@ def ensure_coordinator_handle(
     config: LifecycleConfig | None = None,
     bind_host: str = "127.0.0.1",
     tls: TlsServerConfig | None = None,
+    as_service: bool = False,
 ) -> CoordinatorHandle | None:
     """Lazy-spawn entry point that also says what the call did (#348).
 
@@ -312,10 +314,16 @@ def ensure_coordinator_handle(
     coordinator another caller in this process started, and after an
     other-process join it returns False and stops nothing.
 
+    ``as_service`` starts the workspace's coordinator as a service: it leaves
+    the mark (:mod:`~ccs.adapters.claude_code.service_mark`) that keeps every
+    call without ``as_service`` from starting one here from then on. A call
+    that joins leaves no mark.
+
     Returns None (``-1`` from :func:`ensure_coordinator`) where the call can
     neither start nor join a coordinator: no fcntl, an unwritable parent
     repo, a pid file it cannot open, pid-file churn beyond the revalidation
-    budget, or a join whose retry budget ran out.
+    budget, a join whose retry budget ran out, or a workspace whose service is
+    not running.
 
     Raises when a start fails, after stopping what it started and releasing
     the flock, so no coordinator is left running:
@@ -494,6 +502,12 @@ def ensure_coordinator_handle(
             # #488: the first call after the flock, inside the try: an interrupt
             # delivered as it returns must reach the cleanup below.
             cold_start_start = time.monotonic()
+            # Under the lock, so a client that found the service gone cannot
+            # start in its place. Before the pid file is emptied, as below.
+            if not as_service and runs_as_service(coordinator_root):
+                logger.warning("ensure_coordinator: %s", service_is_down(coordinator_root))
+                _release_pidfile(fd)
+                return None
             # Before the pid file is emptied, so a refused start changes nothing.
             _refuse_postgres_without_a_sweep(cfg)
             # #348: a binder that exited without stop_coordinator (SIGTERM,
@@ -561,6 +575,11 @@ def ensure_coordinator_handle(
             # Installed before the port is published: a request that arrives
             # the moment it is must not stop through shutdown() alone.
             coordinator.install_shutdown_sequence(partial(_shutdown_sequence, unregistered))
+            # Before the port is visible, so no client is served in a workspace
+            # that is not marked yet; after the build, so a start the store
+            # refuses leaves no mark.
+            if as_service:
+                write_service_mark(coherence_dir)
             _write_pidfile(fd, os.getpid(), port)
             coordinator.serve_in_thread()
             entry = unregistered
@@ -757,6 +776,28 @@ def wait_for_shutdown(
             return False
         time.sleep(poll_interval_sec)
     return True
+
+
+#: How long :func:`run_until_stopped` waits between two looks at whether a stop
+#: raised. A stop that completes, and an interrupt, end the wait at once.
+_ABORTED_STOP_CHECK_SEC = 1.0
+
+
+def run_until_stopped(coordinator_root: Path) -> None:
+    """Block until the coordinator this process started for
+    ``coordinator_root`` has stopped, and return at once when it has or when
+    this process started none.
+
+    For a process that runs a coordinator with no idle stop. A stop that raises
+    keeps the workspace lock and is meant to be repeated, and the idle watcher,
+    which repeats it otherwise, is not there: this repeats it, up to the number
+    of attempts at which the sequence gives the lock up."""
+    entry = _SPAWNED_REGISTRY.get(str(Path(coordinator_root).resolve()))
+    if entry is None:
+        return
+    while not entry.shutdown_done.wait(_ABORTED_STOP_CHECK_SEC):
+        if entry.coordinator.shutting_down:
+            _shutdown_sequence(entry)
 
 
 # ----------------------------------------------------------------------

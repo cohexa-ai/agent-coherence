@@ -2073,7 +2073,8 @@ Limits:
 
 - The counters and session names live in the coordinator process. A restart,
   including the coordinator's own exit after 15 idle minutes
-  (`idle_shutdown_sec`), sets the counters back to zero and forgets the names.
+  (`idle_shutdown_sec`; [a service](#running-the-coordinator-as-a-service) has
+  none), sets the counters back to zero and forgets the names.
   The reclaim itself is kept, so after a restart the holder still gets a row,
   with a null `agent_name`, until 24 hours after its newest reclaim. Then the
   row is dropped.
@@ -3684,7 +3685,8 @@ it never finds a coordinator started after the old one went away:
   on the same port: the volume sends it nothing (see
   [A client sends nothing to a coordinator that exited](#a-client-sends-nothing-to-a-coordinator-that-exited)).
 - Otherwise build a new `CoherentVolume`. It attaches to the running
-  coordinator, or starts one.
+  coordinator, or starts one unless the workspace's coordinator
+  [runs as a service](#running-the-coordinator-as-a-service).
 - If the release was answered, the volume gave up its write grant and kept a
   read of the file at the version it held, so its next `write()` of that
   file goes through without `reacquire()`, while no other agent has written
@@ -3692,7 +3694,8 @@ it never finds a coordinator started after the old one went away:
 
 A coordinator goes away when it is killed or crashes, when the session or
 process hosting it exits, or after `idle_shutdown_sec` (900 s by default) with
-no authenticated requests. A request refused at the Host check (`403`) or for
+no authenticated requests, unless it
+[runs as a service](#running-the-coordinator-as-a-service). A request refused at the Host check (`403`) or for
 its key (`401`), such as one from a client still holding a key a rotation
 retired, does not keep it running. During a graceful stop it answers `503` for a moment before it
 stops listening. A commit in that moment raises `CommitUnconfirmed`, as on any
@@ -3835,6 +3838,105 @@ warns once and stays detached, the `stale-write-guard-fs` server does not
 start, and `agent-coherence-coordinator` prints one line and exits `2`. To ask
 before a start migrates the store, call
 [`check_store`](#checking-a-store-before-a-coordinator-starts) first.
+
+### Running the coordinator as a service
+
+`agent-coherence-coordinator --serve --root <workspace>` runs the workspace's
+coordinator in the foreground, for a service manager such as systemd or a
+container. It listens on `127.0.0.1` only and has no idle stop, so it runs until it
+is stopped. `SIGTERM`, `SIGINT` and `--prepare-for-migration` each stop it cleanly:
+it finishes the requests in progress and closes the store. It logs to stderr and
+prints `port=N` on stdout, unless `--quiet` is given.
+
+**No client starts a coordinator in a served workspace.** Without that rule, a client
+that comes while the service restarts would start a coordinator in its own process
+and hold the workspace, and the service could not come back until that process ends.
+So `--serve` writes `.coherence/service`, and while that file is there:
+
+- a client joins the running service as it would any coordinator;
+- while the service is down, a strict `CoherentVolume`, the MCP server's volume and a
+  `SubstrateCoordinatorSession` raise `CoordinatorUnreachable`, a volume with
+  `on_error="degrade"` warns and works without a coordinator,
+  `agent-coherence-coordinator` exits `2` and `ensure_coordinator` returns `-1`. None
+  of them writes a policy file.
+
+The file stays when the service stops. To go back to coordinators that clients start,
+stop and disable the service, then delete the file. The plugin's Node coordinator does
+not read it, so do not use that one in a served workspace.
+
+| Exit code of `--serve` | Meaning |
+|---|---|
+| `0` | It was asked to stop. |
+| `1` | The start failed for a reason not listed here; the line on stderr names it. |
+| `2` | The start was refused, and a new start does not help until something is changed: a usage error, a missing workspace, a link inside `.coherence`, a store this release cannot open, a wrong Postgres setting. |
+| `3` | Not now: another coordinator serves the workspace, another program holds its store, or the Postgres store cannot be reached. |
+
+A volume attached to the service does not attach again after the service restarts: its
+calls raise `CoordinatorUnreachable`, as after any coordinator exit. Build a new
+`CoherentVolume`.
+
+#### Set up a systemd service
+
+The service, the programs that use the coordinator and every `agent-coherence-*`
+command on the workspace **must run as one user**, and that user should own the
+workspace. Each start sets `.coherence` to mode `0700`, so another user cannot be a
+client. Never run these commands as root: a start or a key rotation as root leaves
+files the service cannot open.
+
+Install the package where that user can read it, outside `/tmp`, for example in a
+virtual environment under `/opt`. With a user `agents` and a workspace `/srv/agents`:
+
+```bash
+sudo useradd --system agents
+sudo install -d -o agents -m 0750 /srv/agents
+sudo install -d -o agents -m 0700 /srv/agents/.coherence
+```
+
+Write the policy before the first start, because the coordinator reads it once, when it
+starts. A volume that joins a running coordinator adds no globs of its own: it is
+refused unless each of its `managed` globs is in both files, written the same way. The
+MCP server's default is `**`:
+
+```bash
+printf -- '- "**"\n' | sudo -u agents tee /srv/agents/.coherence/tracked.yaml
+printf -- '- "**"\n' | sudo -u agents tee /srv/agents/.coherence/strict_mode.yaml
+```
+
+Then print the unit, install it and start it. `--print-unit` only prints: it names this
+workspace, this Python and the user you give, and exits `2` with the reason when no
+unit can serve them.
+
+```bash
+/opt/agents/bin/agent-coherence-coordinator --root /srv/agents --print-unit agents \
+  | sudo tee /etc/systemd/system/agent-coherence-coordinator.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now agent-coherence-coordinator
+```
+
+`systemctl start` returns once the coordinator answers. The unit restarts it after a
+crash and after exit code `3`, every 5 seconds without a limit, and not after `0` or
+`2`. It gives the process no privileges, a read-only file system apart from
+`.coherence`, a private `/tmp`, and no network but loopback. A kernel that cannot
+filter a service's network, as in some containers, ignores the last one, and systemd
+says so in the journal. If the workspace or the Python environment is under `/home`,
+`/root` or `/run/user`, home directories stay readable. Print the unit again after
+moving either one.
+
+- **With the state in Postgres,** put the `CCS_REGISTRY_*` variables in a drop-in
+  (`sudo systemctl edit agent-coherence-coordinator`) with `Environment=` lines, and
+  the password in a file the user can read. For a store on another host add its
+  address with `IPAddressAllow=`, and `RestrictAddressFamilies=AF_INET6` if it is an
+  IPv6 one.
+- **Install git,** and let the service's user own the repository when the workspace is
+  one. Every sweep asks git which tracked files changed outside the coordinator.
+  Without git, or in a repository another user owns, that fails and logs a traceback
+  each time, every 5 seconds.
+- **To upgrade,** stop the service, upgrade the package, start the service. Anything
+  attached to the old one has to attach again.
+
+`agent-coherence-status` exits `0` whether or not a coordinator runs, and
+`agent-coherence-coordinator` can start one, so neither is a health check. Use
+`systemctl is-active`.
 
 ### Rotating the workspace key
 
@@ -4657,7 +4759,8 @@ agent-coherence-coordinator --root ~/coordinator --bind-host 10.0.0.1 --prepare-
 **It stops after 15 minutes without an authenticated request,** and no client can
 start it again over the network. Start it again on its own machine, and give each
 client the port that start printed, since every start takes a new one. A coordinator
-started from Python with `LifecycleConfig(idle_shutdown_sec=0)` has no idle stop.
+started from Python with `LifecycleConfig(idle_shutdown_sec=0)` has no idle stop;
+`--serve` has none either, but serves loopback only.
 
 **While all its handler slots are busy** it closes a new connection without an
 answer, where a coordinator on loopback answers `503`. The client raises
@@ -4886,7 +4989,8 @@ export CCS_REGISTRY_SCHEMA=ccs
 export CCS_REGISTRY_PASSWORD_FILE=/etc/ccs/registry-password
 ```
 
-A coordinator stops after 15 idle minutes, and whichever process needs it next
+Unless it [runs as a service](#running-the-coordinator-as-a-service), a
+coordinator stops after 15 idle minutes, and whichever process needs it next
 starts it again: a Claude Code session through `agent-coherence-coordinator`, a
 `CoherentVolume`, the MCP server or a `SubstrateCoordinatorSession`. Set the
 same variables for every one of them. A start without them on a workspace that
@@ -7444,7 +7548,8 @@ reconciler by accident. A session id written in uppercase is refused, since
 it derives another identity. Each run presents the session's caller
 principal, which the first run claims and stores under `.coherence/`, as the
 handoff commands do. Neither starts a coordinator: when none is running, as
-after an idle stop, start one with `agent-coherence-coordinator` first.
+after an idle stop, start one with `agent-coherence-coordinator` first, or start
+the [service](#running-the-coordinator-as-a-service) if the workspace has one.
 `--evidence-digest` is
 the SHA-256 of your proof of the outcome (see [Evidence](#evidence)). Exit
 codes: `0` done; `1` a usage error, with nothing sent; `2` refused,
@@ -10637,6 +10742,7 @@ Correctness demos lead; the token-savings / hit-rate demos follow.
 | Workspace versioning & restore | `python -m examples.workspace_versioning.main` | Checkpoint a mixed file + S3 workspace, then restore it with per-member honesty (`restored` / `conflict` / delete leg / forward-only skip); `--baseline` shows the unrecoverable loss first (offline, no keys) |
 | Session handoff | `python -m examples.session_handoff.main` | Two sessions, each a real OS process, share a scratch file and hand off through a checkpoint: plain file I/O loses the second session's line with nothing raised; `CoherentVolume` denies the stale write and both lines survive; a rewind lands cleanly when the handing-off session stopped and concludes `conflict` when it is still writing (offline, no keys) |
 | Conversations stale-read | `python -m examples.conversations_stale_read.main` | Two agents share one conversation; client-cache invalidation (offline, no keys) |
+| Coordinator as a service | `docker compose -f examples/coordinator_service/docker/docker-compose.yml up --build` | The coordinator runs with `--serve` in its own container; a sample executor records each action in Postgres once, across a coordinator crash (needs Docker, no keys) |
 | Remote coordinator (experimental, demo-grade) | `python examples/cross_host/main.py` | Stale-write deny + effect ordering for volumes that reach one coordinator over the network (local smoke; Docker runner in `examples/cross_host/`) |
 | LangGraph planner | `python -m examples.langgraph_planner.main` | 4-agent, 1 artifact, 75% hit rate |
 | Code review pipeline | `python -m examples.code_review.main` | 3-agent, SHARED state transitions |
@@ -11259,7 +11365,7 @@ All bundled CLIs are installed as console scripts when you
 | `agent-coherence-replay` | `[langgraph]` | Replay a captured coordinator session and report invariant breaches |
 | `agent-coherence-verify-evidence` | `[evidence]` | Verify an evidence export offline; see [Evidence export verification](#evidence-export-verification) |
 | `agent-coherence-action-lookback` | — | Count past actions that fired after a declared input changed between decision and fire, from two CSV exports; see [`agent-coherence-action-lookback`](#agent-coherence-action-lookback) |
-| `agent-coherence-coordinator` | — | Start the workspace's coordinator in the background. `--prepare-for-migration` releases its write grants and stops it; `--check-store [--json]` says what a start would do to the store, without starting one; see [Checking a store before a coordinator starts](#checking-a-store-before-a-coordinator-starts). `--rotate-secret` replaces the workspace key while no coordinator serves; see [Rotating the workspace key](#rotating-the-workspace-key). `--advance-epoch --reason TEXT` raises the coordinator epoch of a workspace on Postgres, so that every remote client reads again before it writes; see [The coordinator epoch](#advance-the-coordinator-epoch). `--bind-host` serves clients on other machines over https (experimental), with `--tls-cert` and `--tls-key`, or `CCS_SERVE_TLS_CERT_FILE` and `CCS_SERVE_TLS_KEY_FILE`; see [Remote coordinator mode](#remote-coordinator-mode-experimental-demo-grade-default-off). With `CCS_REGISTRY_URL` set, the coordinator keeps its state in Postgres (`[coherent-row]`); see [Keeping coordinator state in Postgres](#keeping-coordinator-state-in-postgres) |
+| `agent-coherence-coordinator` | — | Start the workspace's coordinator in the background. `--serve` runs it in the foreground for a service manager and `--print-unit USER` prints a systemd unit for that; see [Running the coordinator as a service](#running-the-coordinator-as-a-service). `--prepare-for-migration` releases its write grants and stops it; `--check-store [--json]` says what a start would do to the store, without starting one; see [Checking a store before a coordinator starts](#checking-a-store-before-a-coordinator-starts). `--rotate-secret` replaces the workspace key while no coordinator serves; see [Rotating the workspace key](#rotating-the-workspace-key). `--advance-epoch --reason TEXT` raises the coordinator epoch of a workspace on Postgres, so that every remote client reads again before it writes; see [The coordinator epoch](#advance-the-coordinator-epoch). `--bind-host` serves clients on other machines over https (experimental), with `--tls-cert` and `--tls-key`, or `CCS_SERVE_TLS_CERT_FILE` and `CCS_SERVE_TLS_KEY_FILE`; see [Remote coordinator mode](#remote-coordinator-mode-experimental-demo-grade-default-off). With `CCS_REGISTRY_URL` set, the coordinator keeps its state in Postgres (`[coherent-row]`); see [Keeping coordinator state in Postgres](#keeping-coordinator-state-in-postgres) |
 | `agent-coherence-status` | — | Print the coordinator's tracked paths, sessions, handoffs, sweep reclaims and counters; see [Status, track and untrack commands](#status-track-and-untrack-commands) and [Reading a sweep reclaim from `/status`](#reading-a-sweep-reclaim-from-status) |
 | `agent-coherence-track` | — | Add paths to the coordinator's tracked set; see [Status, track and untrack commands](#status-track-and-untrack-commands) |
 | `agent-coherence-untrack` | — | Add paths to the coordinator's ignored set (a path enforced in strict mode is refused); see [Status, track and untrack commands](#status-track-and-untrack-commands) |

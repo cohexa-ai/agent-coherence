@@ -86,6 +86,7 @@ from ccs.adapters.claude_code.new_files_wire import (
 )
 from ccs.adapters.claude_code.policy import PolicyMatchContext, TrackedArtifactPolicy
 from ccs.adapters.claude_code.regular_file import NotRegularFile
+from ccs.adapters.claude_code.service_mark import runs_as_service, service_is_down
 from ccs.adapters.claude_code.state_dir import check_coherence_dir, is_state_name
 from ccs.adapters.claude_code.workspace_files import (
     read_workspace_file,
@@ -2475,6 +2476,12 @@ class CoherentVolume:
         # after attaching instead.
         pre_existing = running_coordinator_port(pid_file, cfg, bind_host=self._bind_host) is not None
         if not pre_existing:
+            # The service that serves this workspace is down, and it reads the
+            # policy files at its next start: write nothing and start nothing.
+            if runs_as_service(self._root):
+                self._unreachable_or_degrade(service_is_down(self._root))
+                self._endpoint = None
+                return
             try:
                 write_start_policy(self._root, self._managed)
             except CoherenceDirRefused as exc:
