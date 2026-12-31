@@ -5200,7 +5200,14 @@ the new one, so a begin of a key whose effect may already have fired is
 admitted there. Before you switch, settle each key that is still `unknown`
 once the worker that began it is known to have stopped (see
 [Settling a key `rejected`](#settling-a-key-rejected)), and after it, begin
-no key the old store holds.
+no key the old store holds. One case differs: an effect whose latest key there
+was admitted with `durable` `False` and is settled `rejected` starts again on
+the new store from its first key. Only the worker whose begin was admitted can
+tell that this is the case: neither a refusal nor the record says whether the
+key was durable. Let that worker alone retry the effect, because two workers
+that choose differently begin two keys, and both effects can run. When that
+worker is gone and nobody knows what its begin answered, do not fire the
+effect, and report the key.
 
 With Postgres selected, `agent-coherence-coordinator`, `CoherentVolume`, the
 MCP server and `SubstrateCoordinatorSession` refuse to join a running
@@ -6941,8 +6948,9 @@ import uuid
 from ccs.core.basis import EffectBasisMember
 from ccs.core.types import EffectBeginAdmitted
 
-# One worker slot, used by one process at a time; each worker running at once
-# takes its own slot name. Kept across the worker's restarts; never uuid4() per process.
+# One worker slot, used by one worker (a process, thread or task) at a time; each worker
+# running at once takes its own slot name. Kept across the worker's restarts; never
+# uuid4() per process.
 INVOICER = uuid.uuid5(uuid.NAMESPACE_URL, "https://billing.example/agents/invoicer/slot-1")
 
 key = "billing/invoice-0042/charge"  # one key per effect, chosen by the caller
@@ -6966,6 +6974,8 @@ if not begun.durable:
 charge = provider.charge(payload, idempotency_key=key)
 proof = json.dumps({"charge_id": charge.id, "status": charge.status}, sort_keys=True)
 store_proof(key, proof)  # your own record of the outcome; the library never sees it
+# Only once the provider has applied the charge: one it has only accepted or queued
+# can still fail, so leave that key unknown.
 service.effect_settle(key, caller=INVOICER, settled_as="confirmed",
                       evidence_digest=hashlib.sha256(proof.encode("utf-8")).hexdigest(),
                       settled_at=time.time())
@@ -7065,15 +7075,15 @@ in `ccs.core.exceptions`, with `EFFECT_BEGIN_REFUSAL_REASONS` and
 
 | `reason` | From | What it means | What to do |
 |---|---|---|---|
-| `effect_outcome_unknown` | begin | the key's record is still `unknown`, whatever digest you sent: the first attempt may already have fired | do not fire, and **never fire under a new key while this one is `unknown`**. Reconcile with the provider, looking the effect up by the key or reference you sent it. Settle the key only if you are the identity that began it, or the reconciler when one is named: `confirmed` if it happened, `rejected` only if it did not and cannot still happen (a paused or slow worker, or a call already sent, can still make it happen; see [Settling a key `rejected`](#settling-a-key-rejected)). A caller that did not begin the key leaves it to its owner, and acts as that identity only once the owner is known to have stopped (see [The owner must outlive the caller's process](#the-owner-must-outlive-the-callers-process)) |
+| `effect_outcome_unknown` | begin | the key's record is still `unknown`, whatever digest you sent: the first attempt may already have fired | do not fire, and **never fire under a new key while this one is `unknown`**. Reconcile with the provider, looking the effect up by the key or reference you sent it. Settle the key only if you are the identity that began it, or the reconciler when one is named: `confirmed` if it happened, not when the provider has only accepted or queued it, and `rejected` only if it did not and cannot still happen (a paused or slow worker, or a call already sent, can still make it happen, and a search or a list that lags behind can miss it; see [Settling a key `rejected`](#settling-a-key-rejected)). A caller that did not begin the key leaves it to its owner, and acts as that identity only once the owner is known to have stopped (see [The owner must outlive the caller's process](#the-owner-must-outlive-the-callers-process)) |
 | `effect_already_confirmed` | begin | the key is settled `confirmed` with this digest: the effect happened | do not fire; the record's `settled_by` and `evidence_digest` say who settled it and on which proof |
-| `effect_key_rejected` | begin | the key is settled `rejected` with this digest: the effect did not happen, and the key stays spent | to try the effect again, begin it under a new key |
-| `effect_payload_mismatch` | begin | the key is settled with another digest: it names another effect, or the same one with other payload bytes | do not fire under this key. A new effect takes a key of its own; a retry of the recorded effect is already settled, so read the record |
+| `effect_key_rejected` | begin | the key is settled `rejected` with this digest: the effect did not happen, and the key stays spent | to try the effect again, begin it under its next retry key: the effect's first key plus `/2` for the first retry, then `/3` in its place (see [The owner must outlive the caller's process](#the-owner-must-outlive-the-callers-process)). When that begin is refused too, follow the row of its `reason` |
+| `effect_payload_mismatch` | begin | the key is settled with another digest: it names another effect, or the same one with other payload bytes | do not fire under this key. Other payload bytes alone do not make it another effect, and only another effect takes a key of its own. For a retry of the recorded effect, read the record: `confirmed` means that it is done, and `rejected` that the retry begins the effect's next retry key (see [The owner must outlive the caller's process](#the-owner-must-outlive-the-callers-process)). When you cannot tell which it is, do not fire, and report the key |
 | `effect_basis_stale` | begin | the key has no record, and an input the decision read is no longer what you read: its version, registration or carried owner generation moved, or its path has no record, or, for a member without a registration, more than one record carries its path (pass the member's registration). From a `CoherentVolume` or over HTTP, it is also the answer when the begin can tell that the read behind a member returned bytes that are not the content of the version it names: the member carries the registration that read reported, or it carries none and the same volume or session read it (see [From a `CoherentVolume`](#from-a-coherentvolume) for what a begin does not see). `record` is `None`; `stale_members` lists every stale member, in your order | do not fire. Read those inputs again, decide again from what you read, and begin again: the key is still fresh. While an input holds an edit made outside the coordinator, reading it again does not help: commit that content through the coordinator or undo the edit first |
 | `effect_not_found` | settle | there is no record for the key | check the key, and that this is the store the begin wrote to: a deleted store, or one restored from an older copy, has forgotten its keys, and a record whose begin answered `durable: false` may not survive a restart of the coordinator or a crash of its store. When the key is right, the effect may already have happened: do not run it again under this key or a new one, and reconcile it with the provider by hand |
 | `effect_not_owner` | settle | no reconciler is named, and `caller` is not the identity that began the key; the refusal's record names the owner | leave the key to its owner. Once the owner is known to have stopped, settle as that identity or name a reconciler (see [The owner must outlive the caller's process](#the-owner-must-outlive-the-callers-process)) |
 | `effect_reconciler_only` | settle | a reconciler is named, and `caller` is not it: while one is named, only it settles, and the key's owner is refused too | leave the key to the reconciler, or settle as the reconciler (see [Naming a reconciler](#naming-a-reconciler)) |
-| `effect_already_settled` | settle | the key is already `confirmed` or `rejected` | nothing, when this is a retry of your own settle: compare the refusal's `record.state`, `record.settled_by` and `record.evidence_digest` with what you sent. When the state is not the one you sent, do not settle again: another process settled the key and may have fired again under a new key, so reconcile by hand |
+| `effect_already_settled` | settle | the key is already `confirmed` or `rejected` | nothing, when this is a retry of your own settle: compare the refusal's `record.state`, `record.settled_by` and `record.evidence_digest` with what you sent. When the state is not the one you sent, do not settle again: another worker with your identity or a reconciler settled the key, and the effect may have been fired again under its next retry key, so reconcile by hand |
 | `effect_input_invalid` | raised by begin, settle or read | an input is outside its bounds (see [Input bounds](#input-bounds)); `input_name` names it, and the message never repeats the value | fix that input, but when it is a `key` and that key is a retry key or one you were given, report it and do not shorten it: the shorter key is another key, so its begin is admitted and the effect can fire twice (see [The owner must outlive the caller's process](#the-owner-must-outlive-the-callers-process)) |
 | `effect_record_unsupported` | raised by every call | the registry in use keeps no effect records; the service never keeps one in its own process instead | run on `SqliteArtifactRegistry`, or on the in-memory `ArtifactRegistry` for a test |
 
@@ -7083,8 +7093,10 @@ release has no call that lists or releases such keys. Reconcile it: learn from
 the provider whether the effect happened. If it did, settle `confirmed`.
 Settle `rejected` only if it did not happen and cannot still happen, as
 [Settling a key `rejected`](#settling-a-key-rejected) says, and only then
-begin the next attempt under a new key. When you cannot tell, leave the key
-`unknown` and do not fire the effect under this key or any other.
+begin the next attempt, under the effect's next retry key (see
+[The owner must outlive the caller's process](#the-owner-must-outlive-the-callers-process)).
+When you cannot tell, leave the key `unknown` and do not fire the effect under
+this key or any other.
 
 ### The record over HTTP
 
@@ -7143,12 +7155,17 @@ begin or settle wrote nothing.
 - **An answer that may have landed is never `ok: true`.** A begin or settle
   the coordinator could not finish in time, or whose work failed, answers
   `{"ok": false, "degraded": true, "reason": "commit_unconfirmed", "held_by"}`.
-  The record may have been written: do not fire. After a lost begin, send the
+  The record may have been written: do not fire. No answer at all, as when your
+  own request times out, means the same. After a lost begin, send the
   same begin again, whose answer is the key's record, not this attempt's: an
   `effect_outcome_unknown` answer cannot tell this begin from an earlier one
   that fired, so it never means the effect did not fire. After a lost settle,
-  read the key with `POST /hooks/effect-record` before settling again: no
-  record there means it was lost after the effect ran. A read cut short answers
+  read the key with `POST /hooks/effect-record` before settling again, and
+  never fire the effect under that key, whatever state the read shows: the
+  settle may have landed or may still land (see
+  [Settling a key `rejected`](#settling-a-key-rejected)). A read that finds
+  no record means that the record was lost, never that the effect did not
+  fire. A read cut short answers
   `{"ok": false, "degraded": true}`, which says nothing about the key.
 - **Nothing retries.** Never begin a key again in a loop on
   `effect_outcome_unknown`: the key stays `unknown` until it is settled.
@@ -7249,8 +7266,11 @@ settle, and in both `on_error` modes it raises:
   After a lost begin, begin again with the same key: the answer is the key's
   record, not this attempt's, so `effect_outcome_unknown` never means the
   effect did not run. After a lost settle, read the key with
-  `get_effect_record` before settling again: `None` there means the record
-  was lost after the effect ran.
+  `get_effect_record` before settling again, and never run the effect under
+  that key, whatever state the read shows: the settle may have landed or may
+  still land (see [Settling a key `rejected`](#settling-a-key-rejected)). A read that
+  returns `None` means that the record was lost, never that the effect did not
+  run.
 - `EffectInputInvalid` for an input the coordinator refused, naming it.
 - `EffectRecordUnsupported` against a coordinator that keeps no effect
   records: the Node coordinator, a Python one older than this release, or a
@@ -7276,15 +7296,17 @@ the restart, or read back one it stored. Never mint one per process with
 `uuid.uuid4()`. A caller that does cannot settle, after a crash, the keys its
 earlier process began.
 
-**One identity that begins keys is used by one process at a time.** Two
-processes running at once under one identity settle each other's keys, and
-the record cannot tell them apart: one of them can settle `rejected`, after a
-lookup that found nothing yet, a key the other is still firing. A restarted
-worker takes the identity back only once the earlier process is known to have
-stopped, such as its supervisor seeing it exit: never a silence, a missed
-heartbeat or a timeout. So a slot name names one worker, not a role or a pool,
-and each worker that runs while another does takes its own slot name. The rule
-holds while a reconciler is named too.
+**One identity that begins keys is used by one worker at a time: one process,
+thread or task.** Two workers running at once under one identity, in one
+process or in two, settle each other's keys, and the record cannot tell them
+apart: one of them can settle `rejected`, after a lookup that found nothing
+yet, a key the other is still firing. A restarted worker takes the identity
+back only once the earlier one is known to have stopped, such as its
+supervisor seeing the process exit, or the code that started it seeing the
+thread or task end with nothing it started still running: never a silence, a
+missed heartbeat or a timeout. So a slot name names one worker, never a role,
+a pool of processes or a thread pool, and each worker that runs while another
+does takes its own slot name. The rule holds while a reconciler is named too.
 
 **When a job reaches a second worker** while the first is still running,
 paused or slow, as when a queue delivers the job again, the second worker
@@ -7298,7 +7320,10 @@ number, the first retry adds `/2`, as in `billing/invoice-0042/charge/2`, and
 the next adds `/3` in its place. Only once the effect's latest key is settled
 `rejected` does a retry take a new key, so the number never follows a queue's
 delivery count or a worker's own attempts: a job delivered again starts from
-the effect's first key.
+the effect's first key. After the `rejected` settle of the effect's latest key,
+when its begin answered `durable` `False`, the retry starts again from the
+first key instead, on a store that keeps its records (see
+[Settling a key `rejected`](#settling-a-key-rejected)).
 Choose a new effect's first key of at most 250 bytes, so that its retry keys
 fit the 255-byte limit. Never shorten a key already in use: the shorter key is
 another key, so its begin is admitted and the effect can fire twice. A retry
@@ -7319,17 +7344,40 @@ constant time.
 ### Settling a key `rejected`
 
 Settle a key `rejected` only when its effect did not happen and cannot still
-happen. A lookup that finds nothing is proof only when no process that may
-still fire the key is running and no call already sent can still land. A
-worker that is paused or slow, a job still in a queue and a provider that
-applies a call late can each still make the effect happen. A `rejected`
-settle is what lets the next attempt begin under a new key, so a wrong one
-fires the effect twice. The rule holds for the key's owner and for a
-reconciler alike.
+happen. A lookup that finds nothing is proof only when no worker (a process,
+thread or task) that may still fire the key is running, no call already sent
+can still land, and the lookup shows every write the target has applied. A
+search or a list that can lag behind is no proof. A worker that is paused or
+slow, a job still in a queue and a provider that applies a call late can each
+still make the effect happen. A `rejected` settle is what lets the next
+attempt begin, under the effect's next retry key (see
+[The owner must outlive the caller's process](#the-owner-must-outlive-the-callers-process)),
+so a wrong one fires the effect twice.
+
+A call the target has only accepted or queued settles the key neither way: it
+can still happen, and it can still fail. Settle `confirmed` only once the
+target shows that it applied the call. A key settled `confirmed` too early is
+not tried again, even when the call then fails.
+
+**Once you have asked to settle a key, never fire its effect under that key**,
+whatever the answer: a settled record, a refusal, an error or none. A settle
+whose answer was lost may have landed or may still land, and once the key is
+`rejected`, another worker can begin the next retry key and fire the effect
+too. Neither a later read of the key nor a later begin of it changes that.
+
+To fire the effect after all, first get the key settled `rejected`: after a
+lost answer, read the key, and settle it again if it reads `unknown`. Then
+begin the next retry key. One case differs: when the begin of the effect's
+latest key answered `durable` `False`, start again from the effect's first key
+after the `rejected` settle, on a store that keeps its records (see
+[Durable and in-memory admissions](#durable-and-in-memory-admissions)).
+
+These rules hold for the key's owner and for a reconciler alike.
 
 When you cannot tell, leave the key `unknown`, do not fire the effect under
 this key or any other, and escalate: report the key to someone who can find
-out.
+out. When all you have is a lookup that found nothing and can lag behind, you
+cannot tell.
 
 ### Naming a reconciler
 
@@ -7496,8 +7544,10 @@ their owner or basis: a begin by another caller on your key is refused just as
 your own retry would be. Choose keys that name the effect and cannot collide
 with another caller's, such as a prefix for your service and the id of the
 business object, as in `billing/invoice-0042/charge`. A key never names a
-second effect: a `rejected` key stays spent, and a new attempt takes a new
-key. Another store does not know your keys, and neither does this one after
+second effect: a `rejected` key stays spent, and a new attempt takes the
+effect's next retry key (see
+[The owner must outlive the caller's process](#the-owner-must-outlive-the-callers-process)).
+Another store does not know your keys, and neither does this one after
 it is deleted or restored from an older copy.
 
 ### Evidence
@@ -7506,7 +7556,8 @@ A settle never hands the library its evidence. You keep the proof of the
 outcome, such as the provider's record of the charge, deployment or message,
 and pass `evidence_digest`, the SHA-256 you compute over it as 64 lowercase
 hex digits. For `rejected`, the proof is a positive answer that the effect was
-not applied, such as the provider reporting no charge under your key, never
+not applied, such as the provider reporting no charge under your key in a
+lookup that shows every charge it has applied, never
 the absence of an answer, and it is proof only once nothing can still fire the
 key (see [Settling a key `rejected`](#settling-a-key-rejected)). The store keeps the digest and the identity that
 settled (`settled_by`), never the proof, and never checks one against the
@@ -9899,8 +9950,9 @@ A begin the coordinator admits answers `key`, `state` (`unknown`) and
 `durable` is `true`. On `durable` `false` do not fire: the record would not
 survive a coordinator restart, so a store that admits the key may have lost an
 earlier attempt under it. Look for the effect at its target first, whatever key
-it went under: settle `confirmed` if it is there, `rejected` only if the target
-shows it did not happen and cannot still happen, and when you cannot tell,
+it went under: settle `confirmed` if it is there and was applied, `rejected`
+only if the target shows it did not happen and cannot still happen (see
+[Settling a key `rejected`](#settling-a-key-rejected)), and when you cannot tell,
 leave the key `unknown` and report it to your user or host. After a `rejected`
 settle, stop: tell them that the effect was not fired and that this
 coordinator's store does not keep effect records across a restart. Begin the
@@ -12030,7 +12082,9 @@ record = gate(
     payload_digest=hashlib.sha256(charge_payload).hexdigest(),
 )
 # record.state == "unknown": the charge may have happened. Find out from the
-# provider, then settle the key with the digest of its answer.
+# provider, then settle the key with the digest of its answer: confirmed only
+# once it has applied the charge. One it has only accepted or queued can still
+# fail, so leave that key unknown.
 vol.effect_settle(record.key, settled_as="confirmed", evidence_digest=receipt_digest)
 ```
 
@@ -12043,7 +12097,9 @@ member and runs `effect` only when the begin admits a durable record. The
 record says `unknown` because the library never sees the effect's target:
 whether the effect happened is yours to find out and record with
 `effect_settle`, `confirmed` with the evidence that it did, `rejected` with
-the evidence that it did not. An exception from `effect` propagates as itself,
+the evidence that it did not and cannot still happen (see
+[Settling a key `rejected`](#settling-a-key-rejected)).
+An exception from `effect` propagates as itself,
 and the record stays `unknown` until it is settled.
 
 `effect` must do its work when called. A coroutine, generator or async
@@ -12162,9 +12218,13 @@ are cleared too, and an object only they held is finalized inside `gate()`.
 The function, and the object while `gate()` ended it, may have done work, so
 the record stays `unknown`: settle it by what the effect's target shows, as any
 other `unknown` record, `rejected` only if the target shows it did not happen
-and cannot still happen.
+and cannot still happen (see [Settling a key `rejected`](#settling-a-key-rejected)).
 
 The key's owner is the volume's session, which ends when the volume closes.
+Every thread or task that calls `gate()` with one volume acts as that one
+owner, so give each worker that may begin keys while another runs its own
+volume (see
+[The owner must outlive the caller's process](#the-owner-must-outlive-the-callers-process)).
 While no reconciler is named, that session settles the key, so settle it
 before the volume that began it closes, inside its `with` block when it has
 one. A key it began and did not settle before the volume closed or its
@@ -12184,7 +12244,7 @@ answer carries:
 
 | The begin | `key_state` | `begin_outcome` | What to do |
 |---|---|---|---|
-| admitted a record that would not survive a coordinator restart (`durable` false; see [Durable and in-memory admissions](#durable-and-in-memory-admissions)) | `recorded` | the `EffectBeginAdmitted` | this call began the record, and the effect did not run. A store that admits the key may have lost an earlier attempt under it, so look for the effect at its target, whatever key it went under, before any settle: settle `confirmed` if it is there, `rejected` only if the target shows it did not happen and cannot still happen (see [Settling a key `rejected`](#settling-a-key-rejected)), and when you cannot tell, leave the key `unknown`, do not run the effect, with a key or without one, on this store or another, and report the key. The named reconciler settles it when one is named, this volume otherwise. Only after a `rejected` settle, re-decide under a new key on a durable store: every admission here is non-durable |
+| admitted a record that would not survive a coordinator restart (`durable` false; see [Durable and in-memory admissions](#durable-and-in-memory-admissions)) | `recorded` | the `EffectBeginAdmitted` | this call began the record, and the effect did not run. A store that admits the key may have lost an earlier attempt under it, so look for the effect at its target, whatever key it went under, before any settle: settle `confirmed` if it is there and was applied, `rejected` only if the target shows it did not happen and cannot still happen (see [Settling a key `rejected`](#settling-a-key-rejected)), and when you cannot tell, leave the key `unknown`, do not run the effect, with a key or without one, on this store or another, and report the key. The named reconciler settles it when one is named, this volume otherwise. Only after a `rejected` settle, re-decide and use the effect's first key on a durable store: every admission here is non-durable |
 | was refused `effect_basis_stale`: the input moved after the fence | `fresh` | the `EffectBeginRefused` | nothing was stored: reacquire, re-decide and gate again, with the same key |
 | was refused by the key's record (`effect_outcome_unknown`, `effect_already_confirmed`, `effect_key_rejected` or `effect_payload_mismatch`) | `recorded` | the `EffectBeginRefused` | an earlier attempt holds the key: follow that reason's row in [Refusals and what to do](#refusals-and-what-to-do) |
 | raised (its error is `__cause__`) | `unknown` | `None` | read the key with `get_effect_record` before using it again: no record means the key is fresh, and an `unknown` one is the `effect_outcome_unknown` row |
@@ -12200,14 +12260,15 @@ not run, and the `StaleView` carries `key_state` and `begin_outcome`:
 |---|---|
 | `not_checked` | no begin was sent; the key is as it was before the call |
 | `fresh` | the begin stored nothing and the key has no record; the message is the HOLD's own |
-| `recorded` | the key has a record. When `begin_outcome` is an `EffectBeginAdmitted`, this call began it and the effect did not run. A store that admits a held member, such as one restored from an older copy, may have lost an earlier attempt under the key, so look for the effect at its target, whatever key it went under, before any settle: settle `confirmed` if it is there, `rejected` only if the target shows it did not happen and cannot still happen (see [Settling a key `rejected`](#settling-a-key-rejected)), and when you cannot tell, leave the key `unknown`, do not run the effect, with a key or without one, on this store or another, and report the key. The named reconciler settles it when one is named, this volume otherwise. Only after a `rejected` settle, reacquire, re-decide and use a new key; when the admission's `durable` is false, use it on a durable store: every admission on this one is non-durable. When it is an `EffectBeginRefused`, follow that reason's row |
+| `recorded` | the key has a record. When `begin_outcome` is an `EffectBeginAdmitted`, this call began it and the effect did not run. A store that admits a held member, such as one restored from an older copy, may have lost an earlier attempt under the key, so look for the effect at its target, whatever key it went under, before any settle: settle `confirmed` if it is there and was applied, `rejected` only if the target shows it did not happen and cannot still happen (see [Settling a key `rejected`](#settling-a-key-rejected)), and when you cannot tell, leave the key `unknown`, do not run the effect, with a key or without one, on this store or another, and report the key. The named reconciler settles it when one is named, this volume otherwise. Only after a `rejected` settle, reacquire, re-decide and use the effect's next retry key: its first key plus `/2` for the first retry, then `/3` in its place (see [The owner must outlive the caller's process](#the-owner-must-outlive-the-callers-process)); when the admission's `durable` is false, use the first key on a durable store: every admission on this one is non-durable. When it is an `EffectBeginRefused`, follow that reason's row |
 | `unknown` | the begin raised, or its member could not be built; that error is `__cause__`. Read the key with `get_effect_record` before using it again |
 
 A `StaleView` raised by the capture read or inside `decide` is not this
 gate's HOLD: it carries `key_state` `None`, and no begin was sent. An
 exception raised inside `effect`, even a `StaleView` or a nested gate's
 `EffectNotRun`, comes after this call's begin was admitted: its record stays
-`unknown`, so settle it by what the effect's target shows. A split pair that the fence finds on its re-read is this
+`unknown`, so settle it by what the effect's target shows, as
+[Settling a key `rejected`](#settling-a-key-rejected) says. A split pair that the fence finds on its re-read is this
 gate's HOLD, with `key_state` `not_checked`. The Claude Code plugin's Node
 coordinator confirms no grant, so there a keyed call holds before any begin,
 with `key_state` `not_checked`.

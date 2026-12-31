@@ -3,8 +3,7 @@
 
    A DESIGN MODEL. The package keeps effect records (effect_begin and
    effect_settle in src/ccs/coordinator/service.py), but it has no lease, no
-   takeover and no token yet. This spec is the protocol they are to follow.
-   Nothing here is a claim about a released version.
+   takeover and no token. Nothing here is a claim about a released version.
 
    THE PROBLEM. A worker records an effect as `unknown` under a key, sends one
    write to a destination, and settles the record. If it dies in between, the

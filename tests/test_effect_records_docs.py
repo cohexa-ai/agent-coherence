@@ -22,17 +22,30 @@ the registration its input was read under.
 
 from __future__ import annotations
 
+import ast
+import dataclasses
+import inspect
 import re
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+from ccs.adapters.coherent_volume import CoherentVolume
 from ccs.coordinator.service import CoordinatorService
 from ccs.coordinator.sqlite_registry import SqliteArtifactRegistry
+from ccs.core import exceptions as exceptions_module
+from ccs.core import types as types_module
 from ccs.core.exceptions import EFFECT_REASONS
 from ccs.core.hashing import compute_content_hash
-from ccs.core.types import EFFECT_KEY_MAX_BYTES, EFFECT_STATE_CONFIRMED, EffectRecord
+from ccs.core.types import (
+    EFFECT_KEY_MAX_BYTES,
+    EFFECT_STATE_CONFIRMED,
+    EffectBeginAdmitted,
+    EffectBeginRefused,
+    EffectRecord,
+)
 
 _GUIDE_PATH = Path(__file__).resolve().parents[1] / "docs" / "guide.md"
 
@@ -184,15 +197,20 @@ def _subsection(section: str, heading: str) -> str:
 _OWNER_HEADING = "### The owner must outlive the caller's process"
 
 
-def test_the_owner_section_keeps_one_identity_to_one_process_at_a_time(guide: str) -> None:
-    """Two processes running at once under one identity settle each other's
-    keys, and the record cannot tell them apart. The owner section says so,
+def test_the_owner_section_keeps_one_identity_to_one_worker_at_a_time(guide: str) -> None:
+    """Two workers running at once under one identity settle each other's
+    keys, and the record cannot tell them apart. Two threads of one process
+    are two workers: a rule that names processes alone lets one of them settle
+    ``rejected`` a key the other is still firing. The owner section says so,
     says when a restart may take the identity back, and says what a second
     worker handed the same job does instead."""
     owner = _normalized(_subsection(_effect_section(guide), _OWNER_HEADING))
     for words in (
-        "One identity that begins keys is used by one process at a time.",
-        "only once the earlier process is known to have stopped",
+        "One identity that begins keys is used by one worker at a time: one process, thread or task.",
+        "Two workers running at once under one identity, in one process or in two, settle each other's keys",
+        "only once the earlier one is known to have stopped",
+        "seeing the thread or task end with nothing it started still running",
+        "never a role, a pool of processes or a thread pool",
         "never a silence, a missed heartbeat or a timeout",
         "each worker that runs while another does takes its own slot name",
         "The rule holds while a reconciler is named too.",
@@ -243,8 +261,9 @@ def test_the_mcp_begin_answer_paragraph_says_not_to_fire_on_a_record_that_is_not
         "`ok`: fire only after such an answer, and only when `durable` is `true`. On `durable` `false` "
         "do not fire: the record would not survive a coordinator restart, so a store that admits the key "
         "may have lost an earlier attempt under it. Look for the effect at its target first, whatever "
-        "key it went under: settle `confirmed` if it is there, `rejected` only if the target shows it "
-        "did not happen and cannot still happen, and when you cannot tell, leave the key `unknown` and "
+        "key it went under: settle `confirmed` if it is there and was applied, `rejected` only if the target "
+        "shows it did not happen and cannot still happen (see [Settling a key "
+        "`rejected`](#settling-a-key-rejected)), and when you cannot tell, leave the key `unknown` and "
         "report it to your user or host. After a `rejected` settle, stop: tell them that the effect was "
         "not fired and that this coordinator's store does not keep effect records across a restart. "
         "Begin the effect again only when they say the store is fixed, and then from its first key: the "
@@ -301,6 +320,23 @@ _RECONCILER_ONLY_ROW = (
     "do not fire the effect under any key, report the key, begin it again only once you are told that it is settled, "
     "and then fire only as that begin answers |"
 )
+#: FROZEN: the same refusal's row for library and HTTP callers, whole.
+_LIBRARY_KEY_REJECTED_ROW = (
+    "| `effect_key_rejected` | begin | the key is settled `rejected` with this digest: the effect did not happen, "
+    "and the key stays spent | to try the effect again, begin it under its next retry key: the effect's first key "
+    "plus `/2` for the first retry, then `/3` in its place (see [The owner must outlive the caller's "
+    "process](#the-owner-must-outlive-the-callers-process)). When that begin is refused too, follow the row of its "
+    "`reason` |"
+)
+#: FROZEN: what a begin with other payload bytes on a settled key means, whole.
+_LIBRARY_PAYLOAD_MISMATCH_ROW = (
+    "| `effect_payload_mismatch` | begin | the key is settled with another digest: it names another effect, or the "
+    "same one with other payload bytes | do not fire under this key. Other payload bytes alone do not make it "
+    "another effect, and only another effect takes a key of its own. For a retry of the recorded effect, read the "
+    "record: `confirmed` means that it is done, and `rejected` that the retry begins the effect's next retry key "
+    "(see [The owner must outlive the caller's process](#the-owner-must-outlive-the-callers-process)). When you "
+    "cannot tell which it is, do not fire, and report the key |"
+)
 #: FROZEN: the MCP row for a key settled ``rejected``, whole.
 _KEY_REJECTED_ROW = (
     "| `effect_key_rejected` | `new_key` | the effect did not happen under this key, which stays spent. If you "
@@ -347,6 +383,38 @@ def test_the_guide_spells_a_retry_key_the_same_way_wherever_it_names_one(guide: 
     assert _OWNER_LINK in tools and _OWNER_LINK in row
 
 
+_STUCK_KEY_LEAD = "**A stuck `unknown` key.**"
+_KEYS_HEADING = "### Keys"
+
+
+def test_the_library_part_of_the_guide_never_leaves_a_retry_key_to_the_reader(guide: str) -> None:
+    """Two workers told only "a new key" derive two keys for one retry, and
+    both are admitted. Each place spells the key or points at the rule."""
+    section = _effect_section(guide)
+    places = {
+        "and only then begin the next attempt, under the effect's next retry key (see": _paragraph_starting(
+            section, _STUCK_KEY_LEAD
+        ),
+        "lets the next attempt begin, under the effect's next retry key (see": _normalized(
+            _subsection(section, _REJECTED_HEADING)
+        ),
+        "a `rejected` key stays spent, and a new attempt takes the effect's next retry key (see": _normalized(
+            _subsection(section, _KEYS_HEADING)
+        ),
+    }
+
+    assert _rows_starting(guide, "| `effect_key_rejected` | begin |") == [_LIBRARY_KEY_REJECTED_ROW]
+    assert _rows_starting(guide, "| `effect_payload_mismatch` | begin |") == [_LIBRARY_PAYLOAD_MISMATCH_ROW]
+    for words, place in places.items():
+        assert words in place and _OWNER_LINK in place, words
+    whole = _normalized(guide)
+    for words in (
+        "begin it under a new key |", "next attempt under a new key", "attempt begin under a new key",
+        "a new attempt takes a new key", "re-decide under a new key", "re-decide and use a new key",
+    ):
+        assert words not in whole, words
+
+
 def test_the_guide_sends_an_unanswered_begin_or_settle_again_unchanged_once(guide: str) -> None:
     """A host's timeout gives no refusal to follow. A new key would record a
     second effect, and resending for ever never ends."""
@@ -378,18 +446,131 @@ _OWNER_LINK = "(#the-owner-must-outlive-the-callers-process)"
 
 
 def test_the_rejected_rule_is_stated_once_in_full(guide: str) -> None:
-    """A lookup that finds nothing proves nothing while a process that may
-    fire the key still runs, or a call already sent can still land. The guide
-    states that rule once, under its own heading, with the branch for a
-    caller who cannot tell."""
+    """A lookup that finds nothing proves nothing while a worker that may
+    fire the key still runs, a call already sent can still land, or the lookup
+    can miss a write the target has applied. The guide states that rule once,
+    under its own heading, with the branch for a caller who cannot tell."""
     rule = _normalized(_subsection(_effect_section(guide), _REJECTED_HEADING))
     for words in (
         "only when its effect did not happen and cannot still happen",
-        "no process that may still fire the key is running and no call already sent can still land",
+        "A lookup that finds nothing is proof only when no worker (a process, thread or task) that may still "
+        "fire the key is running, no call already sent can still land, and the lookup shows every write the "
+        "target has applied. A search or a list that can lag behind is no proof.",
         "A worker that is paused or slow, a job still in a queue and a provider that applies a call late",
         "leave the key `unknown`, do not fire the effect under this key or any other, and escalate",
+        "When all you have is a lookup that found nothing and can lag behind, you cannot tell.",
     ):
         assert words in rule, words
+
+
+def test_a_call_the_target_only_accepted_settles_the_key_neither_way(guide: str) -> None:
+    """A call a target has queued can fail, and then a key settled
+    ``confirmed`` names an effect that never happened and nobody tries again.
+    It can also still happen, so ``rejected`` is wrong too."""
+    rule = _normalized(_subsection(_effect_section(guide), _REJECTED_HEADING))
+    (row,) = _rows_starting(guide, "| `effect_outcome_unknown` | begin |")
+
+    assert (
+        "A call the target has only accepted or queued settles the key neither way: it can still happen, and it "
+        "can still fail. Settle `confirmed` only once the target shows that it applied the call."
+    ) in rule
+    assert "`confirmed` if it happened, not when the provider has only accepted or queued it" in row
+
+
+#: FROZEN: the rule on firing after a settle, whole: a softer word in it lets
+#: one worker fire beside the next key's worker.
+_NEVER_FIRE_AFTER_A_SETTLE = (
+    "**Once you have asked to settle a key, never fire its effect under that key**, whatever the answer: a settled "
+    "record, a refusal, an error or none. A settle whose answer was lost may have landed or may still land, and "
+    "once the key is `rejected`, another worker can begin the next retry key and fire the effect too. Neither a "
+    "later read of the key nor a later begin of it changes that. To fire the effect after all, first get the key "
+    "settled `rejected`: after a lost answer, read the key, and settle it again if it reads `unknown`. Then "
+    "begin the next retry key. One case differs: when the begin of the effect's latest key answered `durable` "
+    "`False`, start again from the effect's first key after the `rejected` settle, on a store that keeps its records "
+    "(see [Durable and in-memory admissions](#durable-and-in-memory-admissions)). These rules hold for the key's owner and for a "
+    "reconciler alike."
+)
+
+
+@pytest.mark.parametrize(
+    ("lead", "never_again"),
+    [
+        ("- **An answer that may have landed is never `ok: true`.**", "never fire the effect under that key"),
+        ("- `CommitUnconfirmed` when the begin or settle may have landed.", "never run the effect under that key"),
+    ],
+    ids=["http", "volume"],
+)
+def test_a_worker_that_asked_to_settle_a_key_never_fires_under_it_again(
+    guide: str, lead: str, never_again: str
+) -> None:
+    """A worker that begins, settles ``rejected`` before it fires, loses the
+    answer and then fires does so beside the next key's worker. The rule is
+    stated under its own heading, and each route's lost-settle advice says
+    that reading the key does not lift it."""
+    section = _effect_section(guide)
+    (bullet,) = [_normalized(unit) for unit in re.split(r"\n(?=- )|\n\s*\n", section) if unit.startswith(lead)]
+
+    assert _NEVER_FIRE_AFTER_A_SETTLE in _normalized(_subsection(section, _REJECTED_HEADING))
+    assert (
+        f"before settling again, and {never_again}, whatever state the read shows: the settle may have landed or "
+        "may still land (see [Settling a key `rejected`](#settling-a-key-rejected))"
+    ) in bullet
+    assert "the record was lost, never that the effect did not" in bullet
+
+
+def test_a_client_that_got_no_answer_does_not_fire(guide: str) -> None:
+    """A client whose own request timed out gets no ``commit_unconfirmed`` to
+    follow, so the guide says that silence means the same."""
+    assert (
+        "do not fire. No answer at all, as when your own request times out, means the same."
+    ) in _normalized(_effect_section(guide))
+
+
+def test_the_keyed_gate_says_that_one_volume_is_one_owner(guide: str) -> None:
+    """A thread pool that calls ``gate()`` on one volume settles each other's
+    keys, which the paragraph on who settles has to say."""
+    assert (
+        "Every thread or task that calls `gate()` with one volume acts as that one owner, so give each worker that "
+        "may begin keys while another runs its own volume"
+    ) in _normalized(_with_a_key(guide))
+
+
+def test_a_key_admitted_without_a_durable_record_starts_again_from_the_first_key(guide: str) -> None:
+    """A durable store has no record of a key begun on one that keeps none.
+    A retry key begun there and another worker's first key would both be
+    admitted, so every place that sends a reader there names the first key.
+    The rule on switching stores leaves that key free only when it is the
+    effect's latest: a later key may have been fired and confirmed."""
+    whole = _normalized(guide)
+    assert (
+        "and after it, begin no key the old store holds. One case differs: an effect whose latest key there was "
+        "admitted with `durable` `False` and is settled `rejected` starts again on the new store from its first key."
+    ) in whole
+    assert (
+        "After the `rejected` settle of the effect's latest key, when its begin answered `durable` `False`, the "
+        "retry starts again from the first key instead, on a store that keeps its records (see [Settling a key "
+        "`rejected`](#settling-a-key-rejected))."
+    ) in _normalized(_subsection(_effect_section(guide), _OWNER_HEADING)), "every retry link lands there"
+    for place in (_NOT_DURABLE_ROW, _HELD_RECORDED_ROW):
+        (row,) = _rows_starting(_with_a_key(guide), place)
+        assert "first key on a durable store: every admission" in row
+
+
+def test_only_the_admitted_worker_retries_a_key_that_was_not_durable(guide: str) -> None:
+    """Two workers that read the first-key rule differently begin two keys on
+    the new store, and both are admitted. No answer but the admission says
+    which case it is, so the guide names the one worker that may retry, and
+    what to do once that worker is gone."""
+    for answer in (EffectBeginRefused, EffectRecord):
+        assert "durable" not in {field.name for field in dataclasses.fields(answer)}
+    assert "durable" in {field.name for field in dataclasses.fields(EffectBeginAdmitted)}
+    assert (
+        "starts again on the new store from its first key. Only the worker whose begin was admitted can tell that "
+        "this is the case: neither a refusal nor the record says whether the key was durable. Let that worker alone "
+        "retry the effect, because two workers that choose differently begin two keys, and both effects can run. "
+        "When that worker is gone and nobody knows what its begin answered, do not fire the effect, and report the "
+        "key."
+    ) in _normalized(guide)
 
 
 def test_the_reconciler_settles_rejected_only_on_evidence_a_worker_stopped(guide: str) -> None:
@@ -455,11 +636,15 @@ def test_the_headline_example_sends_a_timed_out_call_to_the_rejected_rule(guide:
 
 def test_the_headline_example_names_one_worker_slot(guide: str) -> None:
     """The identity a reader copies from the example names one worker slot,
-    run by one process at a time, never a role a pool of workers would share."""
+    used by one worker at a time, never a role a pool of workers would share.
+    Every thread of the module shares the example's constant, so its comment
+    names threads and tasks too."""
     example = _first_python_block(_effect_section(guide), _EXAMPLE_HEADING)
     (name,) = re.findall(r'uuid\.uuid5\(uuid\.NAMESPACE_URL, "([^"]+)"\)', example)
+    comments = _normalized(example.replace("\n# ", " "))
     assert "slot" in name
-    assert "one process at a time" in _normalized(example)
+    assert "used by one worker (a process, thread or task) at a time" in comments
+    assert "it has only accepted or queued can still fail, so leave that key unknown" in comments
 
 
 def test_the_headline_example_runs_and_records_each_input_with_its_registration(
@@ -818,7 +1003,7 @@ def _with_a_key(guide: str) -> str:
 # fails each pin below.
 _LOOK_AT_THE_TARGET_FIRST = (
     "look for the effect at its target, whatever key it went under, before any settle: settle "
-    "`confirmed` if it is there, `rejected` only if the target shows it did not "
+    "`confirmed` if it is there and was applied, `rejected` only if the target shows it did not "
     "happen and cannot still happen (see [Settling a key `rejected`](#settling-a-key-rejected)), "
     "and when you cannot tell, leave the key `unknown`, do not run the effect, "
     "with a key or without one, on this store or another, and report the key. "
@@ -834,8 +1019,8 @@ _LOOK_AT_THE_TARGET_FIRST = (
             "| admitted a record that would not survive a coordinator restart (`durable` false; see "
             "[Durable and in-memory admissions](#durable-and-in-memory-admissions)) | `recorded` | the "
             "`EffectBeginAdmitted` | this call began the record, and the effect did not run. A store that "
-            f"admits the key may have lost an earlier attempt under it, so {_LOOK_AT_THE_TARGET_FIRST} Only after a `rejected` settle, re-decide under a "
-            "new key on a durable store: every admission here is non-durable |",
+            f"admits the key may have lost an earlier attempt under it, so {_LOOK_AT_THE_TARGET_FIRST} Only after a `rejected` settle, re-decide and "
+            "use the effect's first key on a durable store: every admission here is non-durable |",
         ),
         (
             _HELD_RECORDED_ROW,
@@ -843,7 +1028,10 @@ _LOOK_AT_THE_TARGET_FIRST = (
             "began it and the effect did not run. A store that admits a held member, such as one restored "
             "from an older copy, may have lost an earlier attempt under the key, so "
             f"{_LOOK_AT_THE_TARGET_FIRST} Only after a `rejected` settle, reacquire, "
-            "re-decide and use a new key; when the admission's `durable` is false, use it on a durable "
+            "re-decide and use the effect's next retry key: its first key plus `/2` for the first retry, then "
+            "`/3` in its place (see [The owner must outlive the caller's "
+            "process](#the-owner-must-outlive-the-callers-process)); when the admission's `durable` is false, "
+            "use the first key on a durable "
             "store: every admission on this one is non-durable. When it is an `EffectBeginRefused`, follow "
             "that reason's row |",
         ),
@@ -856,11 +1044,37 @@ def test_a_keyed_admission_the_effect_did_not_run_under_is_reconciled_at_the_tar
     """A begin admitted without durability, or under a HOLD, is this call's
     record, and the effect did not run. The store that admitted it may have
     lost an earlier attempt that fired, so each row sends a reader to the
-    target before any settle, and to a new key only after a ``rejected``
-    one. Pinned whole, so no settle can be added to either row."""
+    target before any settle, and to another key only after a ``rejected``
+    one: the next retry key where the record is durable, and the first key on
+    a durable store where it is not. Pinned whole, so no settle can be added
+    to either row."""
     (row,) = _rows_starting(_with_a_key(guide), prefix)
 
     assert row == expected
+
+
+#: Each paragraph and row outside the rule's own heading that sends a reader to
+#: look an effect up and then settle its key, by how it starts.
+_LOOKUP_PLACES = (
+    "| `effect_outcome_unknown` | begin |",
+    "| `effect_outcome_unknown` | `reconcile` |",
+    _STUCK_KEY_LEAD,
+    _MCP_BEGIN_ANSWER_LEAD,
+    "The capture is one `read_with_version_generation(path, want_registration=True)`",
+    _NOT_DURABLE_ROW,
+    _HELD_RECORDED_ROW,
+    "The function, and the object while `gate()` ended it, may have done work",
+)
+
+
+@pytest.mark.parametrize("lead", _LOOKUP_PLACES)
+def test_each_place_that_sends_a_reader_to_look_an_effect_up_points_at_the_rule(guide: str, lead: str) -> None:
+    """What a lookup has to show is stated once. A place that says only
+    "look it up" lets a reader settle ``rejected`` on an empty search."""
+    units = [_normalized(unit) for unit in re.split(r"\n\s*\n|\n(?=\|)", guide)]
+    (place,) = [unit for unit in units if unit.startswith(lead)]
+    assert "cannot still happen" in place, lead
+    assert _REJECTED_LINK in place, lead
 
 
 _LAZY_EFFECT_LEAD = "`effect` must do its work when called."
@@ -982,7 +1196,8 @@ def test_the_keyed_gate_says_what_it_ends_of_a_lazy_effect_and_what_may_still_ru
         "The function, and the object while `gate()` ended it, may have done work, "
         "so the record stays `unknown`: settle it by what the effect's target "
         "shows, as any other `unknown` record, `rejected` only if the target shows "
-        "it did not happen and cannot still happen."
+        "it did not happen and cannot still happen (see [Settling a key "
+        "`rejected`](#settling-a-key-rejected))."
     )
 
 
@@ -996,6 +1211,81 @@ def test_the_keyed_gate_subsection_tells_a_reader_to_branch_on_the_answer(guide:
     assert "| The begin | `key_state` | `begin_outcome` | What to do |" in subsection
     (held_row,) = _rows_starting(subsection, _HELD_RECORDED_ROW)
     assert "`EffectBeginAdmitted`" in held_row and "`EffectBeginRefused`" in held_row
+
+
+def _doc(verb: Callable[..., object]) -> str:
+    return _normalized(inspect.getdoc(verb) or "")
+
+
+def test_the_begin_doc_keeps_one_caller_to_one_worker_at_a_time() -> None:
+    """The settle compares the caller's identity and nothing else, so two
+    threads that pass one ``caller`` are one owner."""
+    assert (
+        "Use one ``caller`` in one worker at a time (a process, thread or task): two workers running at once "
+        "under it, in one process or in two, settle each other's keys, and the record cannot tell them apart."
+    ) in _doc(CoordinatorService.effect_begin)
+
+
+@pytest.mark.parametrize("settle", [CoordinatorService.effect_settle, CoherentVolume.effect_settle], ids=["service", "volume"])
+def test_each_settle_doc_says_what_a_lookup_shows_and_ends_the_right_to_run(settle: Callable[..., object]) -> None:
+    """A caller who reads only the docstring settles ``rejected`` on what it
+    lists, and may run the effect after a settle whose answer was lost."""
+    doc = _doc(settle)
+    for words in (
+        "no call already sent",
+        "shows every write the target has applied, which a search or a list that can lag behind does not.",
+        "A call the target has only accepted or queued settles the key neither way: it can still happen, and it "
+        "can still fail. When you cannot tell, leave the key ``unknown`` and report it.",
+        "Once you have asked to settle a key, never run its effect under that key, whatever this call returns or "
+        "raises and whatever a later read of the record shows. Only once the effect's latest key is settled "
+        "``rejected`` may you begin its next retry key: the first key plus ``/2`` for the first retry, then ``/3`` in "
+        "its place. One case differs: when the begin of that rejected key answered ``durable`` ``False``, begin the "
+        "effect's first key instead, on a store that keeps its records.",
+    ):
+        assert words in doc, words
+
+
+def _constant_doc(name: str) -> str:
+    """The string under ``name``'s assignment in ``ccs.core.exceptions``, on
+    one line: ``getdoc`` cannot read it."""
+    body = ast.parse(inspect.getsource(exceptions_module)).body
+    (doc,) = [
+        after.value.value for constant, after in zip(body, body[1:])
+        if isinstance(constant, ast.Assign) and [getattr(target, "id", None) for target in constant.targets] == [name]
+        and isinstance(after, ast.Expr) and isinstance(after.value, ast.Constant)
+    ]
+    return _normalized(doc)
+
+
+def test_the_source_spells_the_retry_key_where_it_says_a_rejected_key_is_spent() -> None:
+    """The reason's own doc and the comment on the ``rejected`` state are what
+    a caller's editor shows. Other payload bytes alone do not make another
+    effect, so the mismatch's doc sends nobody to a key of its own."""
+    retry_key = (
+        "The key stays spent. To retry, the caller begins the effect's next retry key, and only once its latest key "
+        "is settled ``rejected``: the first key plus ``/2`` for the first retry, then ``/3`` in its place."
+    )
+    states = _normalized(inspect.getsource(types_module).replace("\n#", " "))
+
+    from_the_first_key = (
+        "When the begin of that latest key answered ``durable`` ``False``, the caller starts again from the first key "
+        "instead, on a store that keeps its records."
+    )
+
+    assert states.count(retry_key) == 1 and states.count(from_the_first_key) == 1
+    assert (
+        f"{from_the_first_key} From there, each begin refused for this reason moves it on to the next retry key."
+    ) in _constant_doc("EFFECT_KEY_REJECTED_REASON"), "a store that holds the first key as rejected would loop"
+    assert retry_key.replace("The key", "the key", 1) in _constant_doc("EFFECT_KEY_REJECTED_REASON")
+    assert "Never shorten a key to make a retry key fit." in _constant_doc("EFFECT_KEY_REJECTED_REASON")
+    assert (
+        "the key names another effect, or the same one with other payload bytes, which alone do not make it "
+        "another effect."
+    ) in _constant_doc("EFFECT_PAYLOAD_MISMATCH_REASON")
+    assert (
+        "a search or a list that can lag behind may miss it. A call the provider has only accepted or queued can "
+        "still happen or fail. When you cannot tell, leave the key ``unknown`` and report it."
+    ) in _constant_doc("EFFECT_OUTCOME_UNKNOWN_REASON")
 
 
 _CHANGELOG_PATH = _GUIDE_PATH.parents[1] / "CHANGELOG.md"

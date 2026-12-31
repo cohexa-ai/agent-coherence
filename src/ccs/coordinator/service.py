@@ -4497,10 +4497,10 @@ class CoordinatorService:
         ``caller`` is the caller principal's session-level identity, as the
         transfer verbs take it. It becomes the record's owner, the identity
         that may settle the key while no reconciler is named (see
-        :meth:`effect_settle`). Use one ``caller`` in one process at a time:
-        two processes running at once under it settle each other's keys, and
-        the record cannot tell them apart. ``begun_at`` is wall-clock epoch
-        seconds. The
+        :meth:`effect_settle`). Use one ``caller`` in one worker at a time (a
+        process, thread or task): two workers running at once under it, in
+        one process or in two, settle each other's keys, and the record
+        cannot tell them apart. ``begun_at`` is wall-clock epoch seconds. The
         answer is the registry's, as it built it: see
         :meth:`EffectRecordStore.effect_begin
         <ccs.coordinator.registry_protocol.EffectRecordStore.effect_begin>`.
@@ -4539,9 +4539,23 @@ class CoordinatorService:
         ``settled_at`` (wall-clock epoch seconds), with ``evidence_digest``,
         the lowercase SHA-256 hex digest ``caller`` computed over its own
         proof that the effect was applied or, for ``rejected``, was not
-        applied and cannot still be: no process that may fire it is still
-        running, and no call already sent can still land. The proof itself
-        never reaches the library.
+        applied and cannot still be: no worker (a process, thread or task)
+        that may fire it is still running, and no call already sent can
+        still land. A lookup that finds nothing is proof only when it also
+        shows every write the target has applied, which a search or a list
+        that can lag behind does not. A call the target has only accepted or
+        queued settles the key neither way: it can still happen, and it can
+        still fail. When you cannot tell, leave the key ``unknown`` and
+        report it. The proof itself never reaches the library.
+
+        Once you have asked to settle a key, never run its effect under that
+        key, whatever this call returns or raises and whatever a later read
+        of the record shows. Only once the effect's latest key is settled
+        ``rejected`` may you begin its next retry key: the first key plus
+        ``/2`` for the first retry, then ``/3`` in its place. One case
+        differs: when the begin of that rejected key answered ``durable``
+        ``False``, begin the effect's first key instead, on a store that
+        keeps its records.
 
         ``caller`` is the settler, stored on the record. While
         :attr:`effect_reconciler` is named, only it may settle

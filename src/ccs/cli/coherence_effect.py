@@ -357,11 +357,17 @@ def settle_main(argv: Sequence[str] | None = None) -> int:
     ``--rejected``, with the digest of the evidence that decided it."""
     parser = _session_parser(_SETTLE)
     outcome = parser.add_mutually_exclusive_group(required=True)
-    outcome.add_argument("--confirmed", action="store_true", help="The effect was applied.")
+    outcome.add_argument(
+        "--confirmed", action="store_true",
+        help="The effect was applied. Do not settle one the outside system has only accepted or queued: "
+        "it can still fail.",
+    )
     outcome.add_argument(
         "--rejected", action="store_true",
         help="The effect was not applied and cannot still be: no worker that may fire it is still "
-        "running, and no call already sent can still land.",
+        "running (a process, thread or task), no call already sent can still land, and a lookup that "
+        "found nothing shows every write the outside system has applied, which a search or a list "
+        "that can lag behind does not.",
     )
     parser.add_argument(
         "--evidence-digest", required=True, metavar="SHA256_HEX",

@@ -421,7 +421,8 @@ def _keyed_hold(volume: "CoherentVolume", read: _KeyedRead, verdict: "_Verdict")
 
 def _held_admission_row(outcome: "BeginOutcome") -> str:
     """The row of a begin a HOLD sent, were it admitted: whether the store
-    keeps a durable record decides where a new key can go."""
+    keeps a durable record decides which key the next try takes, and on
+    which store."""
     durable = isinstance(outcome, EffectBeginAdmitted) and outcome.durable
     return _ADMITTED_UNDER_HOLD if durable else _ADMITTED_UNDER_HOLD_NOT_DURABLE
 
@@ -656,8 +657,9 @@ _READ_THE_RECORD = "the key already has a record: read it with get_effect_record
 _RECONCILE_AT_THE_TARGET = (
     "may have lost an earlier attempt under it, so look for the effect at its "
     "target, whatever key it went under, before any settle: settle confirmed "
-    "if it is there, rejected only if the target shows it did not happen and "
-    "cannot still happen, and when you cannot tell, leave the key unknown, do "
+    "if it is there and was applied, rejected only if the target shows it did "
+    "not happen and cannot still happen (a search or a list that can lag behind "
+    "is no proof), and when you cannot tell, leave the key unknown, do "
     "not run the effect, with a key or without one, on this store or another, "
     "and report the key; the named reconciler settles it when one is named, "
     "this volume otherwise"
@@ -665,37 +667,54 @@ _RECONCILE_AT_THE_TARGET = (
 _HELD_MEMBER_ADMITTED = (
     "this call did not run the effect; a store that admits a held member, such "
     f"as one restored from an older copy, {_RECONCILE_AT_THE_TARGET}; only "
-    "after a rejected settle, reacquire, re-decide and use a new key"
+    "after a rejected settle, reacquire, re-decide and use "
 )
-# A store that admits without a durable record admits every key that way, so a
-# new key helps only on another store.
-_ON_A_DURABLE_STORE = " on a durable store: every admission here is non-durable"
+_THE_NEXT_RETRY_KEY = "the effect's next retry key: its first key plus /2 for the first retry, then /3 in its place"
+# A store that admits without a durable record admits every key that way, so
+# only another store helps. That one may hold no record of this effect: a retry
+# key begun there and another worker's first key would both be admitted.
+_THE_FIRST_KEY_ELSEWHERE = "the effect's first key on a durable store: every admission here is non-durable"
 _KEY_STATE_ROWS: dict[str, tuple[str, str]] = {
     # Nothing was stored, so the key is as fresh as before the call, and the
     # recovery is a plain HOLD's, byte for byte.
     EFFECT_BASIS_STALE_REASON: (KEY_STATE_FRESH, _REACQUIRE_AND_RE_DECIDE),
     EFFECT_OUTCOME_UNKNOWN_REASON: (
         KEY_STATE_RECORDED,
-        "an earlier attempt may have run the effect: do not run it under this "
-        "key or a new one while the record is unknown; the named reconciler "
-        "settles it when one is named, the session that began it otherwise, and "
-        "settles it rejected only when the effect did not happen and cannot "
-        "still happen",
+        "an earlier attempt may have run the effect or may be running it now: "
+        "do not run it under this key or a new one while the record is unknown; "
+        "the named reconciler settles it when one is named, the session that "
+        "began it otherwise: confirmed only if it was applied, rejected only if "
+        "it did not happen and cannot still happen (a search or a list that can "
+        "lag behind is no proof); when you cannot tell, leave the key unknown "
+        "and report it; only after a rejected settle, to try the effect again on "
+        f"this store, re-decide and use {_THE_NEXT_RETRY_KEY}",
     ),
     EFFECT_ALREADY_CONFIRMED_REASON: (KEY_STATE_RECORDED, _READ_THE_RECORD),
-    EFFECT_KEY_REJECTED_REASON: (KEY_STATE_RECORDED, _READ_THE_RECORD),
-    EFFECT_PAYLOAD_MISMATCH_REASON: (KEY_STATE_RECORDED, _READ_THE_RECORD),
+    EFFECT_KEY_REJECTED_REASON: (
+        KEY_STATE_RECORDED,
+        "the key is settled rejected and stays spent: to try the effect again on "
+        f"this store, re-decide and use {_THE_NEXT_RETRY_KEY}",
+    ),
+    EFFECT_PAYLOAD_MISMATCH_REASON: (
+        KEY_STATE_RECORDED,
+        "the key is settled with another payload: read it with "
+        "get_effect_record(); other payload bytes alone do not make it another "
+        "effect, and only another effect takes a key of its own; for this same "
+        "effect, confirmed means that it is done, and after rejected, to try it "
+        f"again on this store, re-decide and use {_THE_NEXT_RETRY_KEY}; when you "
+        "cannot tell which it is, do not run the effect, and report the key",
+    ),
     _ADMITTED_NOT_DURABLE: (
         KEY_STATE_RECORDED,
         "this call did not run the effect, because the record would not survive "
         "a coordinator restart; a store that admits the key "
         f"{_RECONCILE_AT_THE_TARGET}; only after a rejected settle, re-decide "
-        f"under a new key{_ON_A_DURABLE_STORE}",
+        f"and use {_THE_FIRST_KEY_ELSEWHERE}",
     ),
-    _ADMITTED_UNDER_HOLD: (KEY_STATE_RECORDED, _HELD_MEMBER_ADMITTED),
+    _ADMITTED_UNDER_HOLD: (KEY_STATE_RECORDED, f"{_HELD_MEMBER_ADMITTED}{_THE_NEXT_RETRY_KEY}"),
     _ADMITTED_UNDER_HOLD_NOT_DURABLE: (
         KEY_STATE_RECORDED,
-        f"{_HELD_MEMBER_ADMITTED}{_ON_A_DURABLE_STORE}",
+        f"{_HELD_MEMBER_ADMITTED}{_THE_FIRST_KEY_ELSEWHERE}",
     ),
     _BEGIN_RAISED: (
         KEY_STATE_UNKNOWN,
