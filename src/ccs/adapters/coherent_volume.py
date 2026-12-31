@@ -86,7 +86,7 @@ from ccs.adapters.claude_code.new_files_wire import (
 )
 from ccs.adapters.claude_code.policy import PolicyMatchContext, TrackedArtifactPolicy
 from ccs.adapters.claude_code.regular_file import NotRegularFile
-from ccs.adapters.claude_code.service_mark import runs_as_service, service_is_down
+from ccs.adapters.claude_code.service_mark import runs_as_service, why_none_is_started
 from ccs.adapters.claude_code.state_dir import check_coherence_dir, is_state_name
 from ccs.adapters.claude_code.workspace_files import (
     read_workspace_file,
@@ -1221,6 +1221,14 @@ _NODE_COORDINATOR_REMEDY = (
     "attaching volume adds none to them: add these globs to .coherence/tracked.yaml "
     "and .coherence/strict_mode.yaml, then reload its policy (a successful track or "
     "untrack request does) or restart it, or use a dedicated workspace root."
+)
+#: The same for a coordinator that runs as a service, which no volume starts
+#: either.
+_SERVED_COORDINATOR_REMEDY = (
+    "The coordinator of this workspace runs as a service and enforces the globs in "
+    "its own policy files, and a volume adds none to them: add these globs to "
+    ".coherence/tracked.yaml and .coherence/strict_mode.yaml, then restart the "
+    "service, or use a dedicated workspace root."
 )
 _ENFORCEMENT_OFF_IN_DEGRADE = (
     "In degrade mode the volume operates best-effort with coherence enforcement off."
@@ -2479,7 +2487,7 @@ class CoherentVolume:
             # The service that serves this workspace is down, and it reads the
             # policy files at its next start: write nothing and start nothing.
             if runs_as_service(self._root):
-                self._unreachable_or_degrade(service_is_down(self._root))
+                self._unreachable_or_degrade(why_none_is_started(self._root, self._bind_host))
                 self._endpoint = None
                 return
             try:
@@ -2649,6 +2657,8 @@ class CoherentVolume:
         Python coordinator on the store Node created, which refuses it."""
         if coordinator_backend(self._root) == NODE_BACKEND:
             return _NODE_COORDINATOR_REMEDY
+        if runs_as_service(self._root):
+            return _SERVED_COORDINATOR_REMEDY
         return _SPAWNED_COORDINATOR_REMEDY
 
     def _claim_principal(self) -> None:

@@ -57,7 +57,7 @@ from ccs.adapters.claude_code.coordinator_server import (
     CoordinatorHTTPServer,
 )
 from ccs.adapters.claude_code.server_tls import TlsServerConfig
-from ccs.adapters.claude_code.service_mark import runs_as_service, service_is_down, write_service_mark
+from ccs.adapters.claude_code.service_mark import runs_as_service, why_none_is_started, write_service_mark
 from ccs.adapters.claude_code.state_dir import check_coherence_dir, entry_link_refused
 from ccs.coordinator.backend_selection import POSTGRES_BACKEND, REGISTRY_URL_ENV, selected_backend_kind
 from ccs.coordinator.liveness_clock import liveness_now
@@ -505,7 +505,7 @@ def ensure_coordinator_handle(
             # Under the lock, so a client that found the service gone cannot
             # start in its place. Before the pid file is emptied, as below.
             if not as_service and runs_as_service(coordinator_root):
-                logger.warning("ensure_coordinator: %s", service_is_down(coordinator_root))
+                logger.warning("ensure_coordinator: %s", why_none_is_started(coordinator_root, bind_host))
                 _release_pidfile(fd)
                 return None
             # Before the pid file is emptied, so a refused start changes nothing.

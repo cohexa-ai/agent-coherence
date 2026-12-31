@@ -11,6 +11,7 @@ test started and reaps."""
 
 from __future__ import annotations
 
+import getpass
 import os
 import shutil
 import signal
@@ -35,13 +36,15 @@ from ccs.adapters.claude_code.lifecycle import (
 from ccs.adapters.claude_code.store_check import StoreCheckOutcome, check_store
 from ccs.adapters.coherent_volume import CoherentVolume
 from ccs.adapters.substrate import SubstrateCoordinatorSession
-from ccs.cli import _serve, coherence_coordinator
-from ccs.cli._coherence_client import get, resolve_endpoint
-from ccs.coordinator.sqlite_registry import SqliteArtifactRegistry
+from ccs.cli import _serve, coherence_coordinator, coherence_status
+from ccs.cli._coherence_client import CoordinatorUnavailable, get, resolve_endpoint
+from ccs.coordinator.sqlite_registry import SchemaVersionError, SqliteArtifactRegistry
 from ccs.core.exceptions import (
     BIND_CAUSE_STORE_REFUSED,
     BIND_CAUSE_STORE_UNAVAILABLE,
     BackendBindRefused,
+    CoherenceDegradedWarning,
+    CoherenceError,
     CoordinatorUnreachable,
 )
 
@@ -76,6 +79,23 @@ if os.environ.get("SHIM_STOP_RAISES_ONCE"):
             failed.append(True)
             raise OSError("the first stop fails")
     CoordinatorHTTPServer.shutdown = shutdown
+if os.environ.get("SHIM_STOP_IN_THE_DISK_PROBE"):
+    import signal
+    real_open = os.open
+    def open_then_stop(path, *args, **options):
+        fd = real_open(path, *args, **options)
+        if "fold-probe-" in os.fspath(path):
+            os.open = real_open
+            os.kill(os.getpid(), signal.SIGTERM)
+        return fd
+    os.open = open_then_stop
+if os.environ.get("SHIM_STOP_IN_THE_STORE_CHECK"):
+    import signal
+    from ccs.cli import _serve
+    def stop_in_the_check(root):
+        os.kill(os.getpid(), signal.SIGTERM)
+        raise AssertionError("the signal was not taken")
+    _serve.check_store = stop_in_the_check
 """
 
 
@@ -204,6 +224,27 @@ def test_a_signal_stops_it_cleanly_with_exit_0(run_command, workspace: Path, sto
     _assert_stopped(workspace)
 
 
+def test_a_signal_lost_in_the_start_still_stops_it(run_command, workspace: Path) -> None:
+    """The start's disk probe removes what it made, and that removal fails here
+    while the signal's exception passes: the failure takes its place."""
+    served = run_command("--serve", "--root", str(workspace), SHIM_STOP_IN_THE_DISK_PROBE="1")
+
+    assert served.exit_code() == 0, served.err
+    assert "fold-probe-" in str(os.listdir(workspace / ".coherence")), "the signal did not come in the probe"
+    assert "Traceback" not in served.err
+    _assert_stopped(workspace)
+
+
+def test_a_signal_while_a_failed_start_is_explained_stops_it_with_exit_0(run_command, workspace: Path) -> None:
+    (workspace / ".coherence").mkdir(mode=0o700)
+    _no_store(workspace / ".coherence")
+
+    served = run_command("--serve", "--root", str(workspace), SHIM_STOP_IN_THE_STORE_CHECK="1")
+
+    assert served.exit_code() == 0, served.err
+    assert "Traceback" not in served.err
+
+
 def test_a_drain_stops_it_with_exit_0(run_command, workspace: Path) -> None:
     served = run_command("--serve", "--root", str(workspace))
     served.port()
@@ -306,6 +347,71 @@ def test_a_start_that_cannot_succeed_later_exits_2_with_one_line_and_no_mark(
     assert not _mark(workspace).exists()
 
 
+def test_a_link_at_the_name_of_the_mark_is_refused_and_not_followed(run_command, workspace: Path) -> None:
+    (workspace / ".coherence").mkdir(mode=0o700)
+    _mark(workspace).symlink_to(workspace / "elsewhere")
+
+    served = run_command("--serve", "--root", str(workspace))
+
+    assert served.exit_code() == 2, served.err
+    assert str(_mark(workspace)) in served.err
+    assert _mark(workspace).is_symlink() and not (workspace / "elsewhere").exists()
+
+
+_as_root = pytest.mark.skipif(os.geteuid() == 0, reason="root may use every file")
+
+
+@_as_root
+@pytest.mark.parametrize("mode", [0o500, 0o600, 0o000], ids=oct)
+def test_a_workspace_this_user_cannot_write_exits_2_on_one_line(run_command, workspace: Path, mode: int) -> None:
+    workspace.chmod(mode)
+    try:
+        served = run_command("--serve", "--root", str(workspace))
+
+        assert served.exit_code() == 2, served.err
+        assert f"this user cannot use {workspace / '.coherence'}" in served.err
+        assert "Traceback" not in served.err
+    finally:
+        workspace.chmod(0o700)
+
+
+@_as_root
+@pytest.mark.parametrize("name", ["server.pid", "state.db", "state.db.writer-lock", "hook.secret"])
+def test_a_state_file_this_user_cannot_open_exits_2_and_names_the_cause(
+    run_command, workspace: Path, name: str
+) -> None:
+    """Each stands for a file that a start or a key rotation as another user left."""
+    first = run_command("--serve", "--root", str(workspace))
+    first.port()
+    first.process.send_signal(signal.SIGTERM)
+    assert first.exit_code() == 0
+    (workspace / ".coherence" / name).chmod(0)
+
+    served = run_command("--serve", "--root", str(workspace))
+
+    assert served.exit_code() == 2, served.err
+    assert f"this user cannot use {workspace / '.coherence' / name}" in served.err
+    assert "Traceback" not in served.err
+
+
+@_as_root
+@pytest.mark.parametrize("mode", [["--serve"], ["--print-unit", getpass.getuser()]], ids=["serve", "print-unit"])
+def test_a_workspace_this_user_cannot_reach_exits_2_on_one_line(
+    run_command, tmp_path: Path, mode: list[str]
+) -> None:
+    closed = tmp_path / "closed"
+    (closed / "workspace").mkdir(parents=True)
+    closed.chmod(0)
+    try:
+        command = run_command(*mode, "--root", str(closed / "workspace"))
+
+        assert command.exit_code() == 2, command.err
+        assert "or this user may not enter it" in command.err
+        assert "Traceback" not in command.err
+    finally:
+        closed.chmod(0o700)
+
+
 def test_a_missing_workspace_exits_2_and_is_not_created(run_command, tmp_path: Path) -> None:
     served = run_command("--serve", "--root", str(tmp_path / "absent"))
 
@@ -339,9 +445,10 @@ def own_signal_handlers() -> Iterator[None]:
     [
         (BackendBindRefused(BIND_CAUSE_STORE_UNAVAILABLE, "no answer"), 3),
         (BackendBindRefused(BIND_CAUSE_STORE_REFUSED, "wrong store"), 2),
+        (SchemaVersionError("another schema"), 2),
         (RuntimeError("anything else"), 1),
     ],
-    ids=["store_unavailable", "store_refused", "unexpected"],
+    ids=["store_unavailable", "store_refused", "schema", "unexpected"],
 )
 def test_each_kind_of_failed_start_has_its_exit_code(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], own_signal_handlers: None,
@@ -354,6 +461,20 @@ def test_each_kind_of_failed_start_has_its_exit_code(
 
     assert coherence_coordinator.main(["--serve", "--root", str(workspace)]) == exit_code
     assert str(failure) in capsys.readouterr().err
+
+
+def test_a_signal_whose_exception_a_failing_start_replaced_exits_0(
+    monkeypatch: pytest.MonkeyPatch, own_signal_handlers: None, workspace: Path
+) -> None:
+    def fail_while_it_passes(*_args: object, **_options: object) -> None:
+        try:
+            signal.raise_signal(signal.SIGTERM)
+        except KeyboardInterrupt:
+            raise RuntimeError("a cleanup failed") from None
+
+    monkeypatch.setattr(_serve, "ensure_coordinator_handle", fail_while_it_passes)
+
+    assert coherence_coordinator.main(["--serve", "--root", str(workspace)]) == 0
 
 
 def test_an_unexpected_failure_on_postgres_prints_no_driver_text(
@@ -460,6 +581,76 @@ def test_no_other_start_is_made_while_the_service_is_down(
     assert str(_mark(stopped_service)) in capsys.readouterr().err
 
 
+def test_a_degrading_volume_works_without_a_coordinator_while_the_service_is_down(stopped_service: Path) -> None:
+    before = sorted(os.listdir(stopped_service / ".coherence"))
+
+    try:
+        with pytest.warns(CoherenceDegradedWarning, match="runs as a service"):
+            volume = CoherentVolume(stopped_service, managed=("**",), config=_FAST, on_error="degrade")
+        assert not volume.is_attached
+        volume.close()
+    finally:
+        stop_coordinator(stopped_service)
+
+    assert sorted(os.listdir(stopped_service / ".coherence")) == before
+
+
+def _open_volume_on_another_address(root: Path) -> None:
+    CoherentVolume(root, managed=("**",), config=_FAST, bind_host="127.0.0.2").close()
+
+
+def _open_session_on_another_address(root: Path) -> None:
+    SubstrateCoordinatorSession(root, managed=("**",), config=_FAST, bind_host="127.0.0.2")
+
+
+@pytest.mark.parametrize("open_client", [_open_volume_on_another_address, _open_session_on_another_address])
+def test_a_client_of_another_address_is_told_where_the_service_listens(
+    stopped_service: Path, open_client: Callable[[Path], None]
+) -> None:
+    """The service can be up: a client that looks elsewhere cannot tell."""
+    with pytest.raises(CoordinatorUnreachable, match="listens on 127.0.0.1 only and not on 127.0.0.2") as refused:
+        open_client(stopped_service)
+
+    assert "does not answer" not in str(refused.value)
+
+
+def test_the_command_for_another_address_says_where_the_service_listens(
+    stopped_service: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CCS_REMOTE_COORDINATOR", "1")
+    # Such an address needs a certificate, which this test has no use for.
+    monkeypatch.setattr(coherence_coordinator, "_checked_tls", lambda _args: None)
+    assert coherence_coordinator.main(["--root", str(stopped_service), "--bind-host", "10.0.0.1"]) == 2
+    assert "listens on 127.0.0.1 only and not on 10.0.0.1" in capsys.readouterr().err
+    assert coherence_coordinator.main(["--root", str(stopped_service), "--bind-host", "localhost"]) == 2
+    assert "start the service" in capsys.readouterr().err
+
+
+def test_a_command_that_finds_no_coordinator_says_to_start_the_service(
+    stopped_service: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(CoordinatorUnavailable, match="; start its service$"):
+        resolve_endpoint(stopped_service)
+
+    assert coherence_status.main(["--self-test", "--root", str(stopped_service)]) == 3
+    err = capsys.readouterr().err
+    assert "start its service" in err and "agent-coherence-coordinator" not in err
+
+
+@pytest.mark.parametrize("key", [None, b"", b"\xff\xfe"], ids=["missing", "empty", "not_text"])
+def test_a_command_that_finds_no_usable_key_says_to_restart_the_service(
+    run_command, workspace: Path, key: bytes | None
+) -> None:
+    run_command("--serve", "--root", str(workspace)).port()
+    secret = workspace / ".coherence" / "hook.secret"
+    secret.unlink()
+    if key is not None:
+        secret.write_bytes(key)
+
+    with pytest.raises(CoordinatorUnavailable, match="restart its service$"):
+        resolve_endpoint(workspace)
+
+
 def test_a_refused_client_leaves_the_lock_free_for_the_service(run_command, stopped_service: Path) -> None:
     assert ensure_coordinator(stopped_service, config=_FAST) == -1
 
@@ -496,6 +687,21 @@ def test_a_client_joins_the_running_service(run_command, workspace: Path) -> Non
 
     assert resolve_endpoint(workspace).port == port
     assert get(resolve_endpoint(workspace), "/status").get("ok") is not False
+
+
+def test_a_volume_whose_glob_the_service_does_not_enforce_names_both_policy_files(
+    run_command, workspace: Path
+) -> None:
+    """Told to stop the coordinator, as elsewhere, its user would meet the same
+    refusal after every restart."""
+    run_command("--serve", "--root", str(workspace)).port()
+
+    with pytest.raises(CoherenceError) as refused:
+        _open_volume(workspace)
+
+    words = str(refused.value)
+    assert ".coherence/tracked.yaml and .coherence/strict_mode.yaml, then restart the service" in words
+    assert "Stop it" not in words
 
 
 def test_the_mark_is_there_before_a_client_can_find_the_port(

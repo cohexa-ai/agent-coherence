@@ -16,8 +16,6 @@ service on purpose: a stop, a crash and a reboot are the times it is for.
 Deleting it lets clients start coordinators again.
 
 What the file says is for a person. Only its presence is read.
-
-Standard library only.
 """
 
 from __future__ import annotations
@@ -26,6 +24,8 @@ import contextlib
 import os
 import secrets
 from pathlib import Path
+
+from ccs.adapters.claude_code.auth import is_loopback_host
 
 SERVICE_MARK_NAME = "service"
 
@@ -58,9 +58,15 @@ def write_service_mark(coherence_dir: Path) -> None:
         raise
 
 
-def service_is_down(root: Path) -> str:
-    """What a client that found no coordinator in a marked workspace is told."""
+def why_none_is_started(root: Path, bind_host: str = "127.0.0.1") -> str:
+    """What a client that found no coordinator on ``bind_host`` in a marked
+    workspace is told."""
+    cause = (
+        "runs as a service, and it does not answer; start the service"
+        if is_loopback_host(bind_host)
+        else f"runs as a service, which listens on 127.0.0.1 only and not on {bind_host}"
+    )
     return (
-        "the coordinator of this workspace runs as a service, and it does not answer; start the service. "
-        f"No client starts a coordinator here while {root / '.coherence' / SERVICE_MARK_NAME} exists"
+        f"the coordinator of this workspace {cause}. No client starts a coordinator here "
+        f"while {root / '.coherence' / SERVICE_MARK_NAME} exists"
     )

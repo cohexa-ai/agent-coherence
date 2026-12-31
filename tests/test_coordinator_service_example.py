@@ -9,6 +9,8 @@ from __future__ import annotations
 import importlib.util
 import re
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -17,6 +19,7 @@ import pytest
 import yaml
 
 from ccs.adapters import CoherentVolume
+from ccs.adapters.claude_code.lifecycle import LifecycleConfig, stop_coordinator
 from ccs.cli.coherence_coordinator import build_parser
 from ccs.core.basis import EffectBasisMember
 
@@ -88,8 +91,8 @@ def executor(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> ModuleType:
 class _Records:
     """The executor's table, kept in a dict."""
 
-    def __init__(self) -> None:
-        self.rows: dict[str, int] = {}
+    def __init__(self, rows: dict[str, int] | None = None) -> None:
+        self.rows: dict[str, int] = dict(rows or {})
         self.inserts = 0
         self._found: tuple[str, int] | None = None
 
@@ -105,11 +108,45 @@ class _Records:
         return self._found
 
 
+@contextmanager
+def _attached(root: Path) -> Iterator[CoherentVolume]:
+    """A volume on a coordinator of this test's own, stopped at its end."""
+    config = LifecycleConfig(idle_shutdown_sec=0, sweep_interval_sec=0)
+    try:
+        with CoherentVolume(root, managed=("policy/**",), config=config) as volume:
+            yield volume
+    finally:
+        stop_coordinator(root)
+
+
+class _LosingRecords(_Records):
+    """A table that takes no insert."""
+
+    def execute(self, statement: str, values: tuple[Any, ...]) -> _Records:
+        return self if statement.startswith("INSERT") else super().execute(statement, values)
+
+
+@pytest.mark.parametrize(
+    ("records", "shown"),
+    [(_LosingRecords(), "None"), (_Records({"demo/refund-1": 75}), "('demo/refund-1', 75)")],
+    ids=["no_row", "another_amount"],
+)
+def test_the_executor_settles_nothing_the_table_does_not_show(
+    executor: ModuleType, tmp_path: Path, records: _Records, shown: str
+) -> None:
+    (tmp_path / "policy").mkdir()
+    (tmp_path / "policy" / "refund-limit.txt").write_text("100\n", encoding="utf-8")
+    with _attached(tmp_path) as volume:
+        paid = executor.pay(volume, records, "demo/refund-1", 40)
+        assert paid == f"not settled: for this key the table shows {shown}"
+        assert executor.pay(volume, records, "demo/refund-1", 40) == "not paid now: effect_outcome_unknown"
+
+
 def test_the_executor_writes_a_refund_once_and_none_over_the_limit(executor: ModuleType, tmp_path: Path) -> None:
     (tmp_path / "policy").mkdir()
     (tmp_path / "policy" / "refund-limit.txt").write_text("100\n", encoding="utf-8")
     records = _Records()
-    with CoherentVolume(tmp_path, managed=("policy/**",)) as volume:
+    with _attached(tmp_path) as volume:
         assert executor.pay(volume, records, "demo/refund-1", 40) == "paid 40"
         assert executor.pay(volume, records, "demo/refund-1", 40) == "not paid now: effect_already_confirmed"
         assert executor.pay(volume, records, "demo/refund-2", 120) == "over the limit of 100, not paid"

@@ -24,7 +24,8 @@ import ccs.adapters.coherent_volume as coherent_volume_module
 import ccs.cli._coherence_client as client_module
 import ccs.mcp.server as server_module
 from ccs.adapters.claude_code.backend_pin import write_pin
-from ccs.adapters.claude_code.lifecycle import LifecycleConfig, stop_coordinator
+from ccs.adapters.claude_code.lifecycle import LifecycleConfig, ensure_coordinator_handle, stop_coordinator
+from ccs.adapters.claude_code.service_mark import write_service_mark
 from ccs.adapters.coherent_volume import CoherentVolume
 from ccs.cli._coherence_client import CoordinatorUnavailable, escape_nonprintable
 from ccs.core.exceptions import CoherenceDirRefused, CoherenceError, CoordinatorUnreachable
@@ -304,6 +305,39 @@ def test_the_server_refuses_a_policy_file_it_cannot_load_on_one_line_and_exits_2
     assert not any(byte < 0x20 or byte == 0x7F for byte in result.stderr.replace(b"\n", b"")), result.stderr
     assert os.listdir(broken.parent) == ["tracked.yaml"]
     assert broken.read_text() == "- docs/**\n- *.md\n"
+
+
+def test_the_server_of_a_workspace_whose_service_is_down_exits_2_on_one_line(tmp_path: Path) -> None:
+    """The coordinator of the workspace runs as a service and is down, so the
+    server starts none: it stops before it serves, on one stderr line that says
+    to start the service, and exit 2. Prevents a traceback in the host's log."""
+    _seed(tmp_path)
+    (tmp_path / ".coherence").mkdir(mode=0o700)
+    write_service_mark(tmp_path / ".coherence")
+
+    result = _run_the_server(tmp_path, "displace")
+
+    refusal = _refusal_line(result)
+    assert refusal.startswith("stale-write-guard-fs: the coordinator of this workspace runs as a service")
+    assert "start the service" in refusal
+    assert os.listdir(tmp_path / ".coherence") == ["service"]
+
+
+def test_the_server_whose_globs_the_running_coordinator_does_not_enforce_exits_2_on_one_line(tmp_path: Path) -> None:
+    """The first mistake to expect in a workspace whose coordinator runs as a
+    service: nobody wrote the policy files, and there the server does not."""
+    _seed(tmp_path)
+    root = tmp_path.resolve()
+    ensure_coordinator_handle(root, config=LifecycleConfig(idle_shutdown_sec=0), as_service=True)
+
+    try:
+        result = _run_the_server(root, "displace")
+    finally:
+        stop_coordinator(root)
+
+    refusal = _refusal_line(result)
+    assert refusal.startswith("stale-write-guard-fs: attached to a coordinator whose policy does not enforce")
+    assert ".coherence/tracked.yaml and .coherence/strict_mode.yaml, then restart the service" in refusal
 
 
 def test_the_server_whose_strict_policy_write_fails_says_tracked_was_written_and_exits_2(

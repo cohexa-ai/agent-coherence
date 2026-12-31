@@ -202,7 +202,7 @@ from ccs.adapters.claude_code.regular_file import ReadStatus, read_state_file
 from ccs.adapters.claude_code.resolver import find_coordinator_root
 from ccs.adapters.claude_code.secret_rotation import rotate_secret
 from ccs.adapters.claude_code.server_tls import TlsServerConfig, load_server_context
-from ccs.adapters.claude_code.service_mark import runs_as_service, service_is_down
+from ccs.adapters.claude_code.service_mark import runs_as_service, why_none_is_started
 from ccs.adapters.claude_code.stale_worker import StaleWorker, end_stale_worker, find_stale_worker
 from ccs.adapters.claude_code.state_dir import check_coherence_dir
 from ccs.adapters.claude_code.store_check import (
@@ -415,7 +415,7 @@ def build_parser() -> argparse.ArgumentParser:
             "stops it. Needs --root. From then on no client starts a coordinator in the "
             "workspace. Exits 0 when stopped, 1 when the start failed, 2 when it was "
             "refused and a new start does not help, 3 when another coordinator or "
-            "program holds the workspace or its store cannot be reached."
+            "program holds the workspace or its store cannot be reached or logged in to."
         ),
     )
     parser.add_argument(
@@ -542,7 +542,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if existing_port is not None:
         return _report_port(_Start(root, args.bind_host, args.quiet, tls), existing_port)
     if runs_as_service(root):
-        err(f"agent-coherence-coordinator: {escape_nonprintable(service_is_down(root))}")
+        err(f"agent-coherence-coordinator: {escape_nonprintable(why_none_is_started(root, args.bind_host))}")
         return 2
     # A worker spawned beside it would lose the lock and join a port nothing
     # listens on, so the start would only time out.

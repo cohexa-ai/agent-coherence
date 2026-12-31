@@ -3835,7 +3835,8 @@ selects (see [When a start is refused](#when-a-start-is-refused)). A `KeyboardIn
 `SystemExit` during a start gets the same cleanup and then propagates. On a
 held store a strict `CoherentVolume` raises the `StoreHeldError`, a degrade one
 warns once and stays detached, the `stale-write-guard-fs` server does not
-start, and `agent-coherence-coordinator` prints one line and exits `2`. To ask
+start, and `agent-coherence-coordinator` prints one line and exits `2`, or `3`
+with `--serve`. To ask
 before a start migrates the store, call
 [`check_store`](#checking-a-store-before-a-coordinator-starts) first.
 
@@ -3854,10 +3855,10 @@ and hold the workspace, and the service could not come back until that process e
 So `--serve` writes `.coherence/service`, and while that file is there:
 
 - a client joins the running service as it would any coordinator;
-- while the service is down, a strict `CoherentVolume`, the MCP server's volume and a
+- while the service is down, a strict `CoherentVolume` and a
   `SubstrateCoordinatorSession` raise `CoordinatorUnreachable`, a volume with
-  `on_error="degrade"` warns and works without a coordinator,
-  `agent-coherence-coordinator` exits `2` and `ensure_coordinator` returns `-1`. None
+  `on_error="degrade"` warns and works without a coordinator, the MCP server and
+  `agent-coherence-coordinator` exit `2`, and `ensure_coordinator` returns `-1`. None
   of them writes a policy file.
 
 The file stays when the service stops. To go back to coordinators that clients start,
@@ -3868,8 +3869,8 @@ not read it, so do not use that one in a served workspace.
 |---|---|
 | `0` | It was asked to stop. |
 | `1` | The start failed for a reason not listed here; the line on stderr names it. |
-| `2` | The start was refused, and a new start does not help until something is changed: a usage error, a missing workspace, a link inside `.coherence`, a store this release cannot open, a wrong Postgres setting. |
-| `3` | Not now: another coordinator serves the workspace, another program holds its store, or the Postgres store cannot be reached. |
+| `2` | The start was refused, and a new start does not help until something is changed: a usage error, a missing workspace or one this user may not enter, a link inside `.coherence`, state this user cannot use, a store this release cannot open, a Postgres setting or store the start refuses. |
+| `3` | Not now: another coordinator serves the workspace, another program holds its store, or the Postgres store cannot be reached or does not let the coordinator log in. A wrong password, database or host name gives this code too. |
 
 A volume attached to the service does not attach again after the service restarts: its
 calls raise `CoordinatorUnreachable`, as after any coordinator exit. Build a new
@@ -3892,17 +3893,17 @@ sudo install -d -o agents -m 0750 /srv/agents
 sudo install -d -o agents -m 0700 /srv/agents/.coherence
 ```
 
-Write the policy before the first start, because the coordinator reads it once, when it
-starts. A volume that joins a running coordinator adds no globs of its own: it is
-refused unless each of its `managed` globs is in both files, written the same way. The
-MCP server's default is `**`:
+Write the policy before the first start, because no client adds its globs to a served
+workspace. A volume is refused unless each of its `managed` globs is in both files,
+written the same way. A `SubstrateCoordinatorSession` is not refused: a key that none of
+the globs match gets no deny before a stale write. The MCP server's default is `**`:
 
 ```bash
 printf -- '- "**"\n' | sudo -u agents tee /srv/agents/.coherence/tracked.yaml
 printf -- '- "**"\n' | sudo -u agents tee /srv/agents/.coherence/strict_mode.yaml
 ```
 
-Then print the unit, install it and start it. `--print-unit` only prints: it names this
+Print the unit, install it and start it. `--print-unit` only prints: it names this
 workspace, this Python and the user you give, and exits `2` with the reason when no
 unit can serve them.
 
@@ -3922,11 +3923,17 @@ says so in the journal. If the workspace or the Python environment is under `/ho
 `/root` or `/run/user`, home directories stay readable. Print the unit again after
 moving either one.
 
+- **To add a glob later,** put it in both policy files, then restart the service, or
+  keep it running and give it the glob: `sudo -u agents
+  /opt/agents/bin/agent-coherence-track --root /srv/agents 'docs/**'`.
 - **With the state in Postgres,** put the `CCS_REGISTRY_*` variables in a drop-in
   (`sudo systemctl edit agent-coherence-coordinator`) with `Environment=` lines, and
-  the password in a file the user can read. For a store on another host add its
+  the password in a file that user owns, mode `0600` (see
+  [Selecting Postgres](#selecting-postgres)). For a store on another host add its
   address with `IPAddressAllow=`, and `RestrictAddressFamilies=AF_INET6` if it is an
-  IPv6 one.
+  IPv6 one. If the URL names the host and this machine asks a DNS server that is not on
+  loopback, allow that server's address as well, or put the store's address in the URL
+  with `hostaddr=`.
 - **Install git,** and let the service's user own the repository when the workspace is
   one. Every sweep asks git which tracked files changed outside the coordinator.
   Without git, or in a repository another user owns, that fails and logs a traceback
@@ -3943,7 +3950,10 @@ moving either one.
 Every request to the workspace's coordinator carries the key in
 `.coherence/hook.secret`, and a coordinator reads that key once, when it
 starts. To retire a key that may have leaked, or that a person or program
-should no longer hold, stop the coordinator, rotate, and start one again:
+should no longer hold, stop the coordinator, rotate, and start one again (a
+[service](#running-the-coordinator-as-a-service) with `systemctl start`). Run both
+commands as the workspace's user, and outside a git repository give each
+`--root <workspace>`:
 
 ```bash
 agent-coherence-coordinator --prepare-for-migration
@@ -4194,7 +4204,8 @@ a coordinator started since keeps those grants until its sweep.
 The same check keeps a start from taking a process on a dead coordinator's
 port for a running coordinator. `connect_or_spawn`, a `CoherentVolume`, a
 substrate session and `agent-coherence-coordinator` start a coordinator
-instead (a volume and a session write their policy first), and a start that
+instead (a volume and a session write their policy first), unless the workspace's
+coordinator [runs as a service](#running-the-coordinator-as-a-service), and a start that
 loses the workspace lock never joins a binder whose pid no longer runs
 ([#428](https://github.com/Cohexa-ai/agent-coherence/issues/428)).
 
@@ -5234,7 +5245,8 @@ Where the refusal reaches you:
 
 - `agent-coherence-coordinator` prints one line,
   `agent-coherence-coordinator: backend_bind_refused cause=<cause>: <message>`,
-  and exits `2`. It runs the selection checks itself before it starts a
+  and exits `2`, or with `--serve` `3` for the cause `store_unavailable`. It
+  runs the selection checks itself before it starts a
   worker, and checks the pin's shape, root and host; the worker checks the
   store's id once the store answers. A refusal the detached worker meets
   later is left in `.coherence/start-refusal`, which the command prints as
@@ -5608,7 +5620,7 @@ row.commit("ws-42", expected_token=token, new_bytes=revised)
 #   -> StaleView: your cached view moved. reacquire() for fresh bytes, re-decide, retry.
 ```
 
-Each agent builds its own `SubstrateCoordinatorSession` over the same workspace root. When no coordinator is running there, the session writes its `managed` globs into the workspace's `.coherence/tracked.yaml` and `strict_mode.yaml` and then starts one, which loads those files as it starts. A session that attaches to a running coordinator writes no globs, so its `managed` adds nothing. A key that matches none of the coordinator's globs gets no deny before the write: a stale commit of it is refused only at write time, by the substrate's compare-and-set, as `CasVersionConflict`.
+Each agent builds its own `SubstrateCoordinatorSession` over the same workspace root. When no coordinator is running there and none [runs as a service](#running-the-coordinator-as-a-service), the session writes its `managed` globs into the workspace's `.coherence/tracked.yaml` and `strict_mode.yaml` and then starts one, which loads those files as it starts. A session that attaches to a running coordinator writes no globs, so its `managed` adds nothing. A key that matches none of the coordinator's globs gets no deny before the write: a stale commit of it is refused only at write time, by the substrate's compare-and-set, as `CasVersionConflict`.
 
 `CoherentRow` needs a `bytea` value column and an integer version column. A value column that hands back anything other than bytes (`text`, `jsonb`, an integer) makes `read()` raise `CoherenceError` naming the table, column and type, never the value, and makes reconciliation of an unconfirmed write hold.
 
@@ -10393,9 +10405,11 @@ one went away: the volume keeps the endpoint it attached to. A coordinator that
 is only too slow to answer within the client's timeout gets the same answer,
 although a later call might have gone through; stopping is the safe side of
 that guess. Restarting the server
-attaches it again; if it will not start, stop the workspace's coordinator
-process first. The same `reason` with `recover: retry_later` comes only from a
-server whose volume never attached, so branch on `recover`, not on `reason`. A
+attaches it again; if it will not start, first restart the workspace's
+coordinator [service](#running-the-coordinator-as-a-service), or stop its
+coordinator process where it has no service. The same `reason` with
+`recover: retry_later` comes only from a server whose volume never attached, so
+branch on `recover`, not on `reason`. A
 commit that was sent and got no answer, or that the coordinator answered with
 an HTTP `5xx`, answers `commit_unconfirmed`, where `swg_write` and
 `swg_write_cas` answered `internal_error` before: `swg_write` with
@@ -10445,6 +10459,16 @@ serves. After any lines its start-up logged, stderr carries one line:
 with control characters escaped; a failed write also says which file, if any,
 was already written. The server exits `2`, with no traceback and nothing on
 stdout. Fix the named file, or free the disk, and start the server again.
+
+**No coordinator the server can use.** In two more cases the server does not
+serve, prints one line to stderr that says why, and exits `2`. A coordinator
+that [runs as a service](#running-the-coordinator-as-a-service) is down, and the
+server starts none in its place: start the service, then the server. Or the
+running coordinator does not enforce the server's globs: do what the line says,
+then start the server. A start that cannot open `.coherence/state.db`, because
+another program holds it or this release cannot read it, still ends with a
+traceback and exit `1`; [`check_store`](#checking-a-store-before-a-coordinator-starts)
+says which.
 
 **A coordinator that fails while answering.** When the coordinator answers a
 read with its `internal:` failure envelope ([details](#when-the-coordinator-answers-with-a-failure)),

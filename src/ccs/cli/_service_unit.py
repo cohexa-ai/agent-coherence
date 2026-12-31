@@ -11,6 +11,7 @@ under ``/etc`` is the operator's step, with the operator's rights.
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
@@ -20,6 +21,9 @@ import ccs
 _PRIVATE_DIRS = ("/tmp", "/var/tmp")
 #: What ``ProtectHome=yes`` hides.
 _HOME_DIRS = ("/home", "/root", "/run/user")
+
+#: systemd takes the program's own path as it is written, with no way to escape these.
+_NOT_IN_A_PROGRAM = "$'\"\\"
 
 _TEMPLATE = """\
 # The agent-coherence coordinator of one workspace, from
@@ -62,7 +66,8 @@ RestrictNamespaces=yes
 RestrictRealtime=yes
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
-RemoveIPC=yes
+# Without RemoveIPC=yes: it deletes the shared memory and semaphores of every
+# process of the user, and the agents run as this user too.
 
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
@@ -101,9 +106,12 @@ class UnitRefused(ValueError):
 def render_unit(root: Path, user: str) -> str:
     """The unit that serves ``root`` as ``user``. Raises :class:`UnitRefused`."""
     _refuse_user(user)
-    if not root.is_dir():
-        raise UnitRefused(f"{root} is not a directory")
+    # os.path: Path.is_dir raises where this user may not look.
+    if not os.path.isdir(root):
+        raise UnitRefused(f"{root} is not a directory, or this user may not enter it")
     interpreter = Path(sys.executable)
+    if any(character in str(interpreter) for character in _NOT_IN_A_PROGRAM):
+        raise UnitRefused(f"systemd cannot run a program at {str(interpreter)!r}; use another path")
     needed = (root, interpreter, *_where_python_runs_from(interpreter))
     for path in needed:
         _refuse_path(path)
@@ -150,14 +158,18 @@ def _refuse_user(user: str) -> None:
 
 def _refuse_path(path: Path) -> None:
     text = str(path)
-    if not text.isprintable() or text != text.rstrip():
-        raise UnitRefused(f"{text!r} has a character at which systemd ends a path; use another path")
+    # A line that ends in a backslash goes on in the next one.
+    if not text.isprintable() or text != text.rstrip() or text.endswith("\\"):
+        raise UnitRefused(f"a unit file cannot hold the path {text!r}; use another path")
     if _is_under(path, _PRIVATE_DIRS):
         raise UnitRefused(f"{text} is in a temporary directory, which the unit does not see; move it")
 
 
 def _is_under(path: Path, directories: tuple[str, ...]) -> bool:
-    return any(path.is_relative_to(directory) for directory in directories)
+    """Whether ``path`` is in one of them, or in what one of them links to: on
+    some hosts /home is a link, and systemd follows it."""
+    named = [Path(directory) for directory in directories]
+    return any(path.is_relative_to(place) for place in (*named, *(directory.resolve() for directory in named)))
 
 
 def _specifiers(text: str) -> str:

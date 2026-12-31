@@ -429,7 +429,9 @@ rotation is made while no coordinator serves the workspace:
    step that stops that coordinator, with its pid where `server.pid` gives
    one; it never stops or signals one itself.
 3. Start a coordinator again: the next Claude Code session starts one, or run
-   `agent-coherence-coordinator`. It reads the new key and answers the old one
+   `agent-coherence-coordinator`, or start the
+   [service](guide.md#running-the-coordinator-as-a-service) if the workspace has
+   one. It reads the new key and answers the old one
    with `401`.
 
 The Claude Code hooks read the key on every call and the console scripts on
@@ -840,9 +842,10 @@ drops at once, and creates nothing.
 | Service mark | `<workspace>/.coherence/service` | `0600` | Each start of `agent-coherence-coordinator --serve` ([a coordinator run as a service](guide.md#running-the-coordinator-as-a-service)). Three lines of fixed text; only its presence is read |
 
 While it is there, no Python client and no `agent-coherence-coordinator` without
-`--serve` starts a coordinator in the workspace. A start replaces a symbolic link at that
-name and does not follow it. It stays when the service stops; delete it to let
-clients start coordinators again. It is a convention among well-behaved clients,
+`--serve` starts a coordinator in the workspace. A start refuses a symbolic link at that
+name, as at any name in `.coherence`; one put there after that check is replaced and
+not followed. The mark stays when the service stops; delete it to let clients start
+coordinators again. It is a convention among well-behaved clients,
 not a separation: a process of the same OS user can delete it.
 
 ### Workspace key

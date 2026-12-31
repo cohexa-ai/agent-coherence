@@ -38,7 +38,7 @@ from ccs.adapters.claude_code.lifecycle import (
 from ccs.adapters.claude_code.store_check import StoreCheckOutcome, check_store
 from ccs.cli._coherence_client import err, escape_nonprintable
 from ccs.coordinator.backend_selection import POSTGRES_BACKEND, selected_backend_kind
-from ccs.coordinator.sqlite_registry import StoreHeldError
+from ccs.coordinator.sqlite_registry import SchemaVersionError, StoreHeldError
 from ccs.core.exceptions import BIND_CAUSE_STORE_UNAVAILABLE, BackendBindRefused, CoherenceDirRefused
 
 logger = logging.getLogger(__name__)
@@ -53,33 +53,47 @@ _STOP_SIGNALS = (signal.SIGTERM, signal.SIGINT)
 _UNOPENABLE_STORES = frozenset(
     {StoreCheckOutcome.NEWER, StoreCheckOutcome.FOREIGN, StoreCheckOutcome.UNUSABLE}
 )
+#: The files a start opens for writing, where they exist.
+_WRITTEN_BY_A_START = ("server.pid", "state.db", "state.db-wal", "state.db-shm", "state.db.writer-lock")
 
 
 def run_serve(root: Path, *, quiet: bool) -> int:
     """Serve ``root``'s workspace until a signal or a drain stops it, and
     return this mode's exit code."""
-    if not root.is_dir():
-        return _say(REFUSED, f"{root} is not a directory")
+    # os.path: Path.is_dir raises where this user may not look.
+    if not os.path.isdir(root):
+        return _say(REFUSED, f"{root} is not a directory, or this user may not enter it")
     logging.basicConfig(
         level=logging.INFO, stream=sys.stderr, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
     )
-    _interrupt_on_stop_signals()
+    stop = _StopRequest()
     try:
-        return _serve(root, quiet=quiet)
+        stop.listen()
+        return _serve_or_refuse(root, stop, quiet=quiet)
     except KeyboardInterrupt:
         # Raised once: both signals are ignored from then on. A start it
         # interrupted has undone itself. One attempt is enough even if it
         # raises, since the lock goes with the process.
         stop_coordinator(root)
         return STOPPED
+
+
+def _serve_or_refuse(root: Path, stop: _StopRequest, *, quiet: bool) -> int:
+    try:
+        return _serve(root, stop, quiet=quiet)
     except Exception as exc:  # noqa: BLE001 — the boundary: one line and a code, whatever a start raises
+        stop.raise_if_made()
         stop_coordinator(root)
         return _refusal(root, exc)
 
 
-def _serve(root: Path, *, quiet: bool) -> int:
+def _serve(root: Path, stop: _StopRequest, *, quiet: bool) -> int:
     handle = ensure_coordinator_handle(root, config=LifecycleConfig(idle_shutdown_sec=0), as_service=True)
+    stop.raise_if_made()
     if handle is None:
+        closed = _closed_to_this_user(root)
+        if closed is not None:
+            return _say(REFUSED, _another_users(closed))
         return _say(NOT_NOW, f"no coordinator could be started for {root}; the warning above says why")
     if handle.outcome is not SpawnOutcome.BOUND:
         return _say(NOT_NOW, _already_served(root, handle))
@@ -90,18 +104,30 @@ def _serve(root: Path, *, quiet: bool) -> int:
     return STOPPED
 
 
-def _interrupt_on_stop_signals() -> None:
-    """Have SIGTERM and SIGINT raise ``KeyboardInterrupt`` in the main thread,
-    once. SIGINT is set too: a process started in the background can inherit
-    it ignored, and process 1 of a container ignores a SIGTERM nobody handles."""
-    for stop_signal in _STOP_SIGNALS:
-        signal.signal(stop_signal, _interrupt_once)
+class _StopRequest:
+    """SIGTERM or SIGINT, raised as ``KeyboardInterrupt`` in the main thread
+    once, and remembered. An exception alone can get lost in a start: a cleanup
+    that fails while it passes raises its own in its place."""
 
+    def __init__(self) -> None:
+        self._made = False
 
-def _interrupt_once(_signum: int, _frame: FrameType | None) -> NoReturn:
-    for stop_signal in _STOP_SIGNALS:
-        signal.signal(stop_signal, signal.SIG_IGN)
-    raise KeyboardInterrupt
+    def listen(self) -> None:
+        """Take both signals. SIGINT is set too: a process started in the
+        background can inherit it ignored, and process 1 of a container ignores
+        a SIGTERM nobody handles."""
+        for stop_signal in _STOP_SIGNALS:
+            signal.signal(stop_signal, self._take)
+
+    def raise_if_made(self) -> None:
+        if self._made:
+            raise KeyboardInterrupt
+
+    def _take(self, _signum: int, _frame: FrameType | None) -> NoReturn:
+        self._made = True
+        for stop_signal in _STOP_SIGNALS:
+            signal.signal(stop_signal, signal.SIG_IGN)
+        raise KeyboardInterrupt
 
 
 def _notify_ready() -> None:
@@ -128,6 +154,26 @@ def _already_served(root: Path, handle: CoordinatorHandle) -> str:
     )
 
 
+def _closed_to_this_user(root: Path) -> Path | None:
+    """What a start needs in ``.coherence`` and this user has no rights to, as
+    after a start or a key rotation by another user. Waiting does not change that."""
+    state_dir = root / ".coherence"
+    if not os.path.isdir(state_dir):
+        return None if os.access(root, os.W_OK | os.X_OK) else state_dir
+    if not os.access(state_dir, os.R_OK | os.W_OK | os.X_OK):
+        return state_dir
+    needed = [(state_dir / name, os.R_OK | os.W_OK) for name in _WRITTEN_BY_A_START]
+    needed.append((state_dir / "hook.secret", os.R_OK))
+    return next((path for path, rights in needed if path.exists() and not os.access(path, rights)), None)
+
+
+def _another_users(closed: Path) -> str:
+    return (
+        f"this user cannot use {closed}; the service and every client have to run as the user "
+        "that owns the workspace's .coherence and the files in it"
+    )
+
+
 def _refusal(root: Path, exc: Exception) -> int:
     """Say on one line why the start failed, and return the code that tells a
     service manager whether to try again."""
@@ -135,7 +181,13 @@ def _refusal(root: Path, exc: Exception) -> int:
         return _say(NOT_NOW, str(exc))
     if isinstance(exc, BackendBindRefused):
         return _say(NOT_NOW if exc.cause == BIND_CAUSE_STORE_UNAVAILABLE else REFUSED, str(exc))
-    if isinstance(exc, (CoherenceDirRefused, EnsureSecretError)):
+    if isinstance(exc, (CoherenceDirRefused, SchemaVersionError)):
+        return _say(REFUSED, str(exc))
+    # Before the key's own error, which takes a key it may not read for an empty one.
+    closed = _closed_to_this_user(root)
+    if closed is not None:
+        return _say(REFUSED, _another_users(closed))
+    if isinstance(exc, EnsureSecretError):
         return _say(REFUSED, str(exc))
     logger.debug("the start failed", exc_info=exc)
     if selected_backend_kind() == POSTGRES_BACKEND:

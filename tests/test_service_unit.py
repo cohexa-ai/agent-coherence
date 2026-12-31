@@ -34,7 +34,7 @@ def an_installed_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(pwd, "getpwnam", known.__getitem__)
     monkeypatch.setattr(sys, "executable", "/opt/agents/bin/python")
     monkeypatch.setattr(_service_unit, "_where_python_runs_from", lambda _interpreter: (Path("/usr/lib/python3"),))
-    monkeypatch.setattr(Path, "is_dir", lambda _path: True)
+    monkeypatch.setattr(os.path, "isdir", lambda _path: True)
 
 
 def _settings(unit: str) -> dict[str, list[str]]:
@@ -79,9 +79,37 @@ def test_the_unit_protects_the_system_and_leaves_the_state_directory_writable() 
     assert "WorkingDirectory" not in settings
 
 
+def test_the_unit_leaves_the_shared_memory_of_the_users_other_processes_alone() -> None:
+    """The agents run as the same user, and that setting deletes theirs too."""
+    assert "RemoveIPC" not in _settings(render_unit(Path("/srv/agents"), _USER))
+
+
 @pytest.mark.parametrize("home", ["/home/dev/agents", "/root/agents", "/run/user/1000/agents"])
 def test_a_workspace_under_a_home_directory_keeps_home_readable(home: str) -> None:
     assert _settings(render_unit(Path(home), _USER))["ProtectHome"] == ["read-only"]
+
+
+def test_a_workspace_under_a_linked_home_keeps_home_readable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The command resolves the workspace's path, and systemd follows the link."""
+    (tmp_path / "export").mkdir()
+    (tmp_path / "home").symlink_to(tmp_path / "export")
+    monkeypatch.setattr(_service_unit, "_PRIVATE_DIRS", ())
+    monkeypatch.setattr(_service_unit, "_HOME_DIRS", (str(tmp_path / "home"),))
+
+    workspace = (tmp_path / "home" / "dev").resolve()
+
+    assert _settings(render_unit(workspace, _USER))["ProtectHome"] == ["read-only"]
+
+
+def test_a_workspace_under_a_linked_temporary_directory_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "scratch").mkdir()
+    (tmp_path / "tmp").symlink_to(tmp_path / "scratch")
+    monkeypatch.setattr(_service_unit, "_PRIVATE_DIRS", (str(tmp_path / "tmp"),))
+
+    with pytest.raises(UnitRefused):
+        render_unit((tmp_path / "tmp" / "agents").resolve(), _USER)
 
 
 def test_a_python_under_a_home_directory_keeps_home_readable(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -102,7 +130,11 @@ def test_a_path_with_characters_systemd_expands_is_escaped_per_setting() -> None
 
 
 @pytest.mark.parametrize(
-    "root", ["/srv/a\nExecStartPre=/bin/x", "/srv/a\tb", "/srv/ends-in-a-space ", "/tmp/agents", "/var/tmp/agents"]
+    "root",
+    [
+        "/srv/a\nExecStartPre=/bin/x", "/srv/a\tb", "/srv/ends-in-a-space ", "/srv/ends-in-a-backslash\\",
+        "/tmp/agents", "/var/tmp/agents",
+    ],
 )
 def test_a_workspace_the_unit_cannot_serve_is_refused(root: str) -> None:
     with pytest.raises(UnitRefused):
@@ -113,6 +145,14 @@ def test_a_python_in_a_temporary_directory_is_refused(monkeypatch: pytest.Monkey
     monkeypatch.setattr(sys, "executable", "/tmp/venv/bin/python")
 
     with pytest.raises(UnitRefused, match="/tmp/venv/bin/python"):
+        render_unit(Path("/srv/agents"), _USER)
+
+
+@pytest.mark.parametrize("character", ["$", "'", '"', "\\"])
+def test_a_python_whose_path_systemd_cannot_run_is_refused(monkeypatch: pytest.MonkeyPatch, character: str) -> None:
+    monkeypatch.setattr(sys, "executable", f"/opt/a{character}b/bin/python")
+
+    with pytest.raises(UnitRefused, match="cannot run a program"):
         render_unit(Path("/srv/agents"), _USER)
 
 
@@ -141,10 +181,21 @@ def test_the_command_prints_a_refusal_on_stderr_and_exits_2(capsys: pytest.Captu
     assert "does not need root" in captured.err
 
 
-_ANALYZE = shutil.which("systemd-analyze")
+def _analyze_that_can_leave_out_other_units() -> str | None:
+    """``systemd-analyze`` from systemd 250 on, the first with the option the
+    test needs."""
+    program = shutil.which("systemd-analyze")
+    if program is None:
+        return None
+    printed = subprocess.run([program, "--version"], capture_output=True, text=True, timeout=60, check=False).stdout
+    version = re.match(r"systemd (\d+)", printed)
+    return program if version is not None and int(version[1]) >= 250 else None
 
 
-@pytest.mark.skipif(_ANALYZE is None, reason="needs systemd-analyze, which the Linux CI image has")
+_ANALYZE = _analyze_that_can_leave_out_other_units()
+
+
+@pytest.mark.skipif(_ANALYZE is None, reason="needs systemd-analyze 250 or later, which the Linux CI image has")
 class TestSystemdReadsTheUnit:
     @staticmethod
     def _verify(folder: Path, unit: str) -> subprocess.CompletedProcess[str]:
@@ -168,9 +219,14 @@ class TestSystemdReadsTheUnit:
         assert (verified.returncode, verified.stdout, verified.stderr) == (0, "", "")
 
     @pytest.mark.parametrize(
-        ("setting", "broken"),
-        [("ProtectSystem=strict", "ProtectSytem=strict"), ("ProtectSystem=strict", "ProtectSystem=strictly")],
+        ("setting", "broken", "named"),
+        [
+            ("ProtectSystem=strict", "ProtectSytem=strict", "ProtectSytem"),
+            ("ProtectSystem=strict", "ProtectSystem=strictly", "strictly"),
+        ],
         ids=["misspelled", "bad_value"],
     )
-    def test_verify_reports_a_broken_one(self, tmp_path: Path, unit: str, setting: str, broken: str) -> None:
-        assert self._verify(tmp_path, re.sub(f"^{setting}$", broken, unit, flags=re.MULTILINE)).stderr != ""
+    def test_verify_reports_a_broken_one(
+        self, tmp_path: Path, unit: str, setting: str, broken: str, named: str
+    ) -> None:
+        assert named in self._verify(tmp_path, re.sub(f"^{setting}$", broken, unit, flags=re.MULTILINE)).stderr

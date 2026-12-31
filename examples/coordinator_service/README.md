@@ -22,7 +22,8 @@ demo/refund-5: paid 60
 the table holds 4 refunds, 190 in total
 ```
 
-**Run the executor again.** Every key was begun before, so it writes nothing:
+**Run the executor again.** It writes nothing: the key of every refund it paid was begun
+before, and the third is still over the limit:
 
 ```bash
 docker compose run --rm executor
@@ -54,13 +55,18 @@ docker compose down --volumes
   executor has to share its network. Both join the container `net`, which does
   nothing else. An executor that joined the coordinator's own network would lose it at
   the first restart.
-- **The policy before the first start.** The coordinator reads
-  `.coherence/tracked.yaml` and `strict_mode.yaml` once, when it starts, so the image
-  brings both. The globs in `managed=` have to be in them, written the same way.
+- **The policy before the first start.** No client adds its globs to a served
+  workspace, so the image brings `.coherence/tracked.yaml` and `strict_mode.yaml`. The
+  globs in `managed=` have to be in both, written the same way.
+- **A look at the target before the settle.** The executor settles a key `confirmed` only
+  when the table shows that refund.
 - **`restart: on-failure`.** A coordinator that was asked to stop exits `0` and stays
   stopped.
 - **A named volume for the workspace.** `.coherence` is made `0700` at each start, and
   the store in it needs a local disk with file locks.
+
+Do not keep the open database: its superuser has no password, and any user of the host
+can reach the container's address. Set one.
 
 On a host with systemd use a unit instead: see
 [Running the coordinator as a service](../../docs/guide.md#running-the-coordinator-as-a-service).

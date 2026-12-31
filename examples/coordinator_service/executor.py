@@ -6,7 +6,7 @@
 It pays a list of refunds, one row of a Postgres table each. For every refund it
 reads the limit, begins the action's key at the coordinator, writes the row and
 settles the key from what the table then shows. Run it twice and the second run
-writes nothing: every key was begun before.
+writes nothing: the key of every refund it paid was begun before.
 
 The coordinator can restart under it. The volume it had is then of no use, so it
 builds a new one and goes on with the next refund. A key whose settle was lost
@@ -66,6 +66,9 @@ def pay(volume: CoherentVolume, records: psycopg.Connection, key: str, amount: i
     # The table keeps one row for a key, whoever sends it.
     records.execute("INSERT INTO refunds VALUES (%s, %s) ON CONFLICT (action_key) DO NOTHING", (key, amount))
     row = records.execute("SELECT action_key, amount FROM refunds WHERE action_key = %s", (key,)).fetchone()
+    if row != (key, amount):
+        # The table does not show this payment, so nothing confirms it: leave the key unknown.
+        return f"not settled: for this key the table shows {row}"
     settled = volume.effect_settle(key, settled_as="confirmed", evidence_digest=digest(repr(row)))
     if isinstance(settled, EffectSettleRefused):
         return f"paid {amount}, not settled: {settled.reason}"

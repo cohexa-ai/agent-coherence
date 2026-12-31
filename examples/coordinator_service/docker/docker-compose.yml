@@ -55,7 +55,8 @@ services:
   records:
     image: postgres:16-alpine
     environment:
-      # No password: only this demo's own network leads here.
+      # No password, for the demo only: the demo's network and any user of this
+      # host can connect.
       POSTGRES_HOST_AUTH_METHOD: trust
     volumes: ["records:/var/lib/postgresql/data"]
     networks: [records]
