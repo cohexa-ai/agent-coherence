@@ -56,8 +56,9 @@ class Store:
 
     def behind(self, address: str, port: int) -> Store:
         """The same store, for a coordinator that reaches it through a relay there.
-        The relay reads what it passes on, so a link without its certificate has to be plain."""
-        url = self.url.reveal() + ("" if self.tls else "sslmode=disable&gssencmode=disable&")
+        The relay reads what it passes on, so a link without its certificate has to
+        be plain. It never speaks GSS, which a client with a Kerberos ticket asks for first."""
+        url = self.url.reveal() + "gssencmode=disable&" + ("" if self.tls else "sslmode=disable&")
         login = urlsplit(url).netloc
         return replace(self, url=Hidden(url.replace(login, f"{login.rpartition('@')[0]}@{address}:{port}", 1)))
 

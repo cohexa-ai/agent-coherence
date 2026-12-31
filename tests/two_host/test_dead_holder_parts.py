@@ -21,6 +21,7 @@ from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
@@ -54,7 +55,7 @@ from tests.two_host._samples import (
     with_commits,
     with_grants,
 )
-from tests.two_host._setup import mint
+from tests.two_host._setup import Store, mint
 
 AS_IT_MUST = Verdict(PASSED, "")
 ALIKE = LEGS["clocks_alike"]
@@ -763,6 +764,15 @@ def _log_in(port: int, ca: Path) -> bytes:
             assert [_frame(link) for _ in range(4)][-1] == _DONE
             link.sendall(_typed(b"Q", b"SELECT 1\0"))
             return _frame(link) + _frame(link)
+
+
+@pytest.mark.parametrize(("query", "tls"), [("", False), ("sslmode=verify-full&sslrootcert=%s&", True)])
+def test_a_coordinator_behind_the_relay_asks_for_nothing_that_the_relay_does_not_speak(query: str, tls: bool) -> None:
+    """With a Kerberos ticket at hand it would ask for that encryption first."""
+    behind = Store("one", Hidden(f"postgresql://app@10.0.0.1:5499/db?{query}")).behind("127.0.0.1", 6000)
+    at = urlsplit(behind.url.reveal())
+    assert (at.netloc, behind.tls) == ("app@127.0.0.1:6000", tls)
+    assert parse_qs(at.query)["gssencmode"] == ["disable"]
 
 
 @requires_openssl
