@@ -29,7 +29,17 @@ from tests.tls_cert_helpers import requires_openssl
 from tests.two_host import _agent, _clocks, _dead_holder, _lost_answer
 from tests.two_host import test_dead_holder as scenario
 from tests.two_host._clocks import HostClocks, judge_moved
-from tests.two_host._dead_holder import DEAD, LEGS, Look, Moment, judge_both, judge_dead, judge_live, tenure
+from tests.two_host._dead_holder import (
+    DEAD,
+    LEGS,
+    Look,
+    Moment,
+    judge_both,
+    judge_dead,
+    judge_live,
+    silent_from,
+    tenure,
+)
 from tests.two_host._fence import LANDED, LANDED_CHECKED, OLD_GENERATION, Outcome
 from tests.two_host._hosts import Agent, CannotTell, Hidden, Host, HostFailed
 from tests.two_host._race import CANNOT_TELL, PASSED, REFUTED, Refuted, Verdict
@@ -274,6 +284,11 @@ def test_a_grant_stands_until_the_first_look_that_does_not_show_it() -> None:
     assert seen == _dead_holder.Tenure(True, 250, 2_000, 2_400, 2_000, "reclaim_heartbeat", 1)
     assert tenure(held, since, given=True) == _dead_holder.Tenure(True, 250, 2_000, None, None, None, 0)
     assert tenure([gone], since, given=False) == replace(seen, given=False, stood_ms=None)
+
+
+def test_a_long_silence_before_the_last_sign_of_life_leaves_the_time_of_the_kill_as_sure_as_it_was() -> None:
+    before, after = _look(100, "EXCLUSIVE"), _look(100.5, "EXCLUSIVE")
+    assert silent_from(before, after, {"since": 0.25, "gap": 1.75}) == Moment(100.5, 0.75)
 
 
 # --- the verdict on a lost answer -------------------------------------------------------

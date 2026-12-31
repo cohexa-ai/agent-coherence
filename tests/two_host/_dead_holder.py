@@ -411,6 +411,12 @@ class Moment(NamedTuple):
         return round((clock - self.clock) * 1000)
 
 
+def silent_from(before: Look, after: Look, life: dict[str, Any]) -> Moment:
+    """The look after a kill, and how much sooner the last sign of life can have
+    come. A longer silence before that sign has nothing to do with it."""
+    return Moment(after.clock, after.clock - before.clock + life["since"])
+
+
 def tenure(looks: list[Look], since: Moment, *, given: bool) -> Tenure:
     """What a row of looks at one grant says, counted from a moment. Nothing after its end belongs to it."""
     end = next((number for number, one in enumerate(looks) if not one.held), len(looks))
@@ -610,10 +616,8 @@ class _Round:
         said = stage.beside.ask("kill", processes=processes)
         after = self._look()
         _until(lambda: stage.connected() == 0)
-        # The last sign of life came at most this much sooner than the look after the kill.
-        unsure = after["live"].clock - before["live"].clock + life["since"]
         return _Kill(
-            moment=Moment(after["live"].clock, unsure),
+            moment=silent_from(before["live"], after["live"], life),
             states={name: [said["before"][at], said["after"][at]] for at, name in enumerate(whom)},
             connected=[connected, stage.connected()],
             life=life,
