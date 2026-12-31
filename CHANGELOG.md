@@ -262,10 +262,12 @@ gives each command.
   first key plus `/2`, then `/3` in its place. They said "a new key", from
   which two workers could make two keys. When the begin of the effect's latest
   key answered `durable` `False`, the retry after its `rejected` settle starts
-  again from the effect's first key, on a store that keeps its records. The
-  messages of a keyed `gate()` follow the same rules. Those for a key already
-  settled `rejected`, or settled with another payload, only said to read the
-  record. What each call accepts and records is unchanged.
+  again from the effect's first key, on a store that keeps its records. Only the
+  worker whose begin was admitted can tell that this is the case, so the guide
+  now says that it alone retries the effect. The messages of a keyed `gate()`
+  follow the same rules. Those for a key already settled `rejected`, or settled
+  with another payload, only said to read the record. What each call accepts and
+  records is unchanged.
 - **A refused read no longer tells an agent to write over another agent's open
   edit.** An edit that is open has its bytes on disk before its commit, so
   another agent's `swg_read` of the file is refused with `stale_view`. After

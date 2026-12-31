@@ -23,6 +23,7 @@ the registration its input was read under.
 from __future__ import annotations
 
 import ast
+import dataclasses
 import inspect
 import re
 from collections.abc import Callable
@@ -38,7 +39,13 @@ from ccs.core import exceptions as exceptions_module
 from ccs.core import types as types_module
 from ccs.core.exceptions import EFFECT_REASONS
 from ccs.core.hashing import compute_content_hash
-from ccs.core.types import EFFECT_KEY_MAX_BYTES, EFFECT_STATE_CONFIRMED, EffectRecord
+from ccs.core.types import (
+    EFFECT_KEY_MAX_BYTES,
+    EFFECT_STATE_CONFIRMED,
+    EffectBeginAdmitted,
+    EffectBeginRefused,
+    EffectRecord,
+)
 
 _GUIDE_PATH = Path(__file__).resolve().parents[1] / "docs" / "guide.md"
 
@@ -547,6 +554,23 @@ def test_a_key_admitted_without_a_durable_record_starts_again_from_the_first_key
     for place in (_NOT_DURABLE_ROW, _HELD_RECORDED_ROW):
         (row,) = _rows_starting(_with_a_key(guide), place)
         assert "first key on a durable store: every admission" in row
+
+
+def test_only_the_admitted_worker_retries_a_key_that_was_not_durable(guide: str) -> None:
+    """Two workers that read the first-key rule differently begin two keys on
+    the new store, and both are admitted. No answer but the admission says
+    which case it is, so the guide names the one worker that may retry, and
+    what to do once that worker is gone."""
+    for answer in (EffectBeginRefused, EffectRecord):
+        assert "durable" not in {field.name for field in dataclasses.fields(answer)}
+    assert "durable" in {field.name for field in dataclasses.fields(EffectBeginAdmitted)}
+    assert (
+        "starts again on the new store from its first key. Only the worker whose begin was admitted can tell that "
+        "this is the case: neither a refusal nor the record says whether the key was durable. Let that worker alone "
+        "retry the effect, because two workers that choose differently begin two keys, and both effects can run. "
+        "When that worker is gone and nobody knows what its begin answered, do not fire the effect, and report the "
+        "key."
+    ) in _normalized(guide)
 
 
 def test_the_reconciler_settles_rejected_only_on_evidence_a_worker_stopped(guide: str) -> None:

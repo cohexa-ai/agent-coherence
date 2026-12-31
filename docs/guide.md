@@ -5202,7 +5202,12 @@ once the worker that began it is known to have stopped (see
 [Settling a key `rejected`](#settling-a-key-rejected)), and after it, begin
 no key the old store holds. One case differs: an effect whose latest key there
 was admitted with `durable` `False` and is settled `rejected` starts again on
-the new store from its first key.
+the new store from its first key. Only the worker whose begin was admitted can
+tell that this is the case: neither a refusal nor the record says whether the
+key was durable. Let that worker alone retry the effect, because two workers
+that choose differently begin two keys, and both effects can run. When that
+worker is gone and nobody knows what its begin answered, do not fire the
+effect, and report the key.
 
 With Postgres selected, `agent-coherence-coordinator`, `CoherentVolume`, the
 MCP server and `SubstrateCoordinatorSession` refuse to join a running
