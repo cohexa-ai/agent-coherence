@@ -36,6 +36,7 @@ import pytest
 
 from ccs.coordinator.registry import ArtifactRegistry
 from ccs.coordinator.registry_protocol import (
+    EffectLeaseStore,
     EffectRecordStore,
     ForeignWriteDetection,
     RegistryBase,
@@ -161,6 +162,19 @@ no effect records must still satisfy ``RegistryBase`` and ``SqliteExtended``.
 ``tests/test_effect_capability_guard.py`` pins it to the Protocol and to the
 contract's own classification map."""
 
+EFFECT_LEASE_METHODS = frozenset(
+    {
+        "effect_begin_leased",
+        "effect_renew",
+        "effect_settle_attempt",
+        "effect_takeover",
+        "offers_effect_leases",
+        "serve_effect_leases",
+    }
+)
+"""The surface of leased effect keys (one member is a property), its own
+Protocol again: a backend may keep effect records and offer no leases."""
+
 # Property members of the base contract. The method checks below filter by
 # callable(), so a ``@property`` is structurally invisible to them; pin
 # properties explicitly so a backend typed against RegistryBase cannot omit one,
@@ -261,6 +275,20 @@ def test_a_backend_without_effect_records_is_still_sqlite_extended() -> None:
     assert isinstance(backend, RegistryBase)
     assert isinstance(backend, SqliteExtended)
     assert not isinstance(backend, EffectRecordStore)
+
+
+def test_a_backend_without_leases_is_still_an_effect_record_store() -> None:
+    """A store that keeps effect records must not lose them to the service for
+    want of the lease verbs, nor pass for a store that has them."""
+
+    class _RecordsOnly:
+        pass
+
+    for name in EFFECT_METHODS:
+        setattr(_RecordsOnly, name, lambda self, *a, **k: None)
+
+    assert isinstance(_RecordsOnly(), EffectRecordStore)
+    assert not isinstance(_RecordsOnly(), EffectLeaseStore)
 
 
 # ---------------------------------------------------------------------------

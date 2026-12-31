@@ -90,6 +90,32 @@ if os.environ.get("SHIM_STOP_IN_THE_DISK_PROBE"):
             os.kill(os.getpid(), signal.SIGTERM)
         return fd
     os.open = open_then_stop
+if os.environ.get("SHIM_STOP_ORDER"):
+    import atexit
+    from ccs.coordinator.sqlite_registry import SqliteArtifactRegistry
+    order = []
+    def note(name, target, attribute):
+        real = getattr(target, attribute)
+        def noted(*args, **options):
+            order.append(name)
+            return real(*args, **options)
+        setattr(target, attribute, noted)
+    real_init = SqliteArtifactRegistry.__init__
+    def init(self, *args, **options):
+        real_init(self, *args, **options)
+        note("leases stopped", self._effect_leases, "stop")
+        note("lock freed", self, "_release_writer_lock")
+    SqliteArtifactRegistry.__init__ = init
+    def write_order():
+        with open(os.environ["SHIM_STOP_ORDER"], "w") as handle:
+            handle.write(", ".join(order))
+    # Set after the start's own exit hooks, so it runs before them.
+    from ccs.cli import _serve
+    real_run = _serve.run_until_stopped
+    def run_until_stopped(root):
+        atexit.register(write_order)
+        real_run(root)
+    _serve.run_until_stopped = run_until_stopped
 if os.environ.get("SHIM_STOP_IN_THE_STORE_CHECK"):
     import signal
     from ccs.cli import _serve
@@ -223,6 +249,38 @@ def test_a_signal_stops_it_cleanly_with_exit_0(run_command, workspace: Path, sto
     assert not _answers(port)
     assert "Traceback" not in served.err
     _assert_stopped(workspace)
+
+
+def test_a_signal_closes_the_store_before_the_process_exits(run_command, tmp_path: Path, workspace: Path) -> None:
+    """The writer lock is kept until the process has ended when nothing closes
+    the store, and its exit hooks do not."""
+    order = tmp_path / "order"
+    served = run_command("--serve", "--root", str(workspace), SHIM_STOP_ORDER=str(order))
+    served.port()
+
+    served.process.send_signal(signal.SIGTERM)
+
+    assert served.exit_code() == 0, served.err
+    assert order.read_text(encoding="utf-8") == "leases stopped, lock freed"
+
+
+@pytest.mark.parametrize("ended_by", [signal.SIGTERM, signal.SIGKILL], ids=["stop", "crash"])
+def test_a_start_right_after_the_last_one_ended_serves_or_is_to_be_retried(
+    run_command, workspace: Path, ended_by: signal.Signals
+) -> None:
+    """As a service manager restarts it, without waiting for the locks."""
+    first = run_command("--serve", "--root", str(workspace))
+    first.port()
+    first.process.send_signal(ended_by)
+
+    for _attempt in range(10):
+        served = run_command("--serve", "--root", str(workspace))
+        _wait_for(lambda child=served: child.out or child.process.poll() is not None, "a port or an exit")
+        if served.out:
+            break
+        assert served.exit_code() == 3, served.err
+
+    assert _answers(served.port()), served.err
 
 
 def test_a_signal_lost_in_the_start_still_stops_it(run_command, workspace: Path) -> None:

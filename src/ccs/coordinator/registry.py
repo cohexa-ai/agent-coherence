@@ -26,6 +26,7 @@ from ccs.core.basis import EffectBasisMember, canonical_registration
 from ccs.core.exceptions import (
     STALE_READ_GENERATION_REASON,
     UNKNOWN_ARTIFACT_REASON,
+    EffectLeaseUnsupported,
     StaleReadGeneration,
     WatchdogAbandoned,
 )
@@ -38,24 +39,35 @@ from ccs.core.types import (
     ConflictDetail,
     EffectBeginAdmitted,
     EffectBeginRefused,
+    EffectLeaseNotConfirmed,
+    EffectLeaseRenewed,
     EffectRecord,
+    EffectRenewRefused,
     EffectSettled,
     EffectSettleRefused,
+    EffectTakenOver,
+    EffectTakeoverRefused,
     MultiCommitConflict,
     MultiCommitResult,
     TransferGrantOutcome,
     VersionedReadRejection,
+    check_attempt_id,
     check_effect_key,
     check_effect_timestamp,
-    check_evidence_digest,
+    check_lease_seconds,
     check_payload_digest,
-    check_settled_as,
 )
 
 # The registry contract return types (ReclamationSlot / CasResult / CaptureResult)
 # live in the Protocol module (deduplicated there); re-exported here to keep
 # `ccs.coordinator.registry.CasResult` a stable public import path.
 from .backend_contract import R18_LIVENESS_SOURCE
+from .effect_leases import (
+    EffectLeaseTable,
+    LeaseHolder,
+    attempt_digest,
+    new_attempt,
+)
 from .registry_protocol import (
     CLAIM_CAPTURE_TRIGGERS,
     EPOCH_BUMP_TRIGGERS,
@@ -81,6 +93,7 @@ from .registry_protocol import (
     basis_comparands,
     check_effect_basis_members,
     check_effect_identity,
+    check_effect_settle_inputs,
     decide_effect_begin,
     decide_effect_settle,
     decide_transfer_grant,
@@ -89,8 +102,14 @@ from .registry_protocol import (
     moved_basis_ids,
     note_guard_won,
     refusal_with_generation_pair,
+    refuse_attempt_settle,
+    refuse_effect_renew,
+    refuse_effect_takeover,
+    refuse_plain_settle_of_leased,
+    renewed_from_memory,
     require_basis_bindable,
     require_storable_transfer_status,
+    settled_effect_record,
     stale_effect_basis_members,
     transfer_record_live,
 )
@@ -325,6 +344,12 @@ class ArtifactRegistry:
         # key again, which is why every admission here reports
         # ``durable=False``. Guarded by ``_lock``.
         self._effect_records: dict[str, EffectRecord] = {}
+        # Who holds each leased effect key: ``{key: holder}``, for a settled key
+        # too, so that a key stays leased for life. Guarded by ``_lock``. When
+        # each lease ends is in ``_effect_leases``, which has a lock of its own,
+        # always taken after this one.
+        self._effect_holders: dict[str, LeaseHolder] = {}
+        self._effect_leases = EffectLeaseTable()
         # Conflict-outcome instrumentation (guarantee-ladder U5 / R-4): counts
         # keyed by (artifact_id, agent_id, reason) for the three typed deny
         # reasons, incremented at the SAME branch that constructs the returned
@@ -1574,6 +1599,21 @@ class ArtifactRegistry:
         the admission. An admission reports ``durable=False``: the record
         lives as long as this instance, and a fresh one admits the same key
         again."""
+        return self._begin_effect(key, payload_digest, basis_members, owner, begun_at, holder=None)
+
+    def _begin_effect(
+        self,
+        key: str,
+        payload_digest: str,
+        basis_members: Sequence[EffectBasisMember],
+        owner: UUID,
+        begun_at: float,
+        *,
+        holder: LeaseHolder | None,
+    ) -> EffectBeginAdmitted | EffectBeginRefused:
+        """Both begins. The ``holder`` of a leased key is stored in the statement
+        that stores its record, so an interrupt never leaves one without the
+        other."""
         with self._lock:
             check_effect_key(key)
             check_payload_digest(payload_digest)
@@ -1596,8 +1636,12 @@ class ArtifactRegistry:
                 basis=basis,
                 begun_at=begun_at,
             )
-            self._effect_records[key] = record
-            return EffectBeginAdmitted(record, durable=False)
+            admitted = EffectBeginAdmitted(record, durable=False)
+            if holder is None:
+                self._effect_records[key] = record
+            else:
+                self._effect_records[key], self._effect_holders[key] = record, holder
+            return admitted
 
     def _stale_effect_basis(
         self, basis: tuple[EffectBasisMember, ...]
@@ -1626,12 +1670,11 @@ class ArtifactRegistry:
         land. A refusal writes nothing."""
         with self._lock:
             check_effect_key(key)
-            check_effect_identity(settler, "settler")
-            if reconciler is not None:
-                check_effect_identity(reconciler, "reconciler")
-            check_settled_as(settled_as)
-            check_evidence_digest(evidence_digest)
-            check_effect_timestamp(settled_at, "settled_at")
+            check_effect_settle_inputs(settler, reconciler, settled_as, evidence_digest, settled_at)
+            if key in self._effect_holders:
+                return refuse_plain_settle_of_leased(
+                    self._effect_records[key], settler=settler, reconciler=reconciler
+                )
             answer = decide_effect_settle(
                 self._effect_records.get(key),
                 settler=settler,
@@ -1643,6 +1686,174 @@ class ArtifactRegistry:
             if isinstance(answer, EffectSettled):
                 self._effect_records[key] = answer.record
             return answer
+
+    # -- leased effect keys --------------------------------------------------
+
+    @property
+    def offers_effect_leases(self) -> bool:
+        """This store is private to its process, so ``False`` only in a forked
+        child of it."""
+        return self._effect_leases.made_here
+
+    def _guard_effect_leases(self) -> None:
+        # Before the lock: another thread may have held it at the fork.
+        if not self.offers_effect_leases:
+            raise EffectLeaseUnsupported(
+                "this store was made by the process this one was forked from, which could hand on a key "
+                "leased here; nothing was changed"
+            )
+
+    def serve_effect_leases(self) -> None:
+        """See :meth:`EffectLeaseStore.serve_effect_leases
+        <ccs.coordinator.registry_protocol.EffectLeaseStore.serve_effect_leases>`."""
+        if not self.offers_effect_leases:
+            return
+        with self._lock:
+            self._effect_leases.serve(
+                {
+                    key: holder
+                    for key, holder in self._effect_holders.items()
+                    if self._effect_records[key].state == EFFECT_STATE_UNKNOWN
+                }
+            )
+
+    def _start_effect_leases(self) -> None:
+        # The caller holds _lock.
+        if not self._effect_leases.serving:
+            self.serve_effect_leases()
+
+    def effect_begin_leased(
+        self,
+        key: str,
+        *,
+        payload_digest: str,
+        basis_members: Sequence[EffectBasisMember],
+        owner: UUID,
+        begun_at: float,
+        lease_seconds: float,
+    ) -> EffectBeginAdmitted | EffectBeginRefused:
+        """See :meth:`EffectLeaseStore.effect_begin_leased
+        <ccs.coordinator.registry_protocol.EffectLeaseStore.effect_begin_leased>`.
+        The record and its holder are stored in one step."""
+        self._guard_effect_leases()
+        with self._lock:
+            seconds = check_lease_seconds(lease_seconds, shortest=self._effect_leases.shortest_seconds)
+            check_effect_identity(owner, "owner")
+            attempt, holder = new_attempt(owner, takeovers=0, lease_seconds=seconds)
+            self._start_effect_leases()
+            answer = self._begin_effect(key, payload_digest, basis_members, owner, begun_at, holder=holder)
+            if not isinstance(answer, EffectBeginAdmitted):
+                return answer
+            self._effect_leases.hold(key, holder)
+            return replace(answer, attempt=attempt)
+
+    def effect_settle_attempt(
+        self,
+        key: str,
+        *,
+        settler: UUID,
+        attempt_id: str | None,
+        settled_as: str,
+        evidence_digest: str,
+        settled_at: float,
+        reconciler: UUID | None = None,
+    ) -> EffectSettled | EffectSettleRefused:
+        """See :meth:`EffectLeaseStore.effect_settle_attempt
+        <ccs.coordinator.registry_protocol.EffectLeaseStore.effect_settle_attempt>`.
+        Decided and stored in one hold."""
+        self._guard_effect_leases()
+        with self._lock:
+            digest = None if attempt_id is None else attempt_digest(check_attempt_id(attempt_id))
+            holder = self._effect_holders.get(check_effect_key(key))
+            if holder is None and digest is None:
+                return self.effect_settle(
+                    key,
+                    settler=settler,
+                    settled_as=settled_as,
+                    evidence_digest=evidence_digest,
+                    settled_at=settled_at,
+                    reconciler=reconciler,
+                )
+            check_effect_settle_inputs(settler, reconciler, settled_as, evidence_digest, settled_at)
+            self._start_effect_leases()
+            stored = self._effect_records.get(key)
+            refused = refuse_attempt_settle(
+                stored,
+                holder,
+                settler=settler,
+                reconciler=reconciler,
+                attempt_sha256=digest,
+                lease_left=lambda held: self._effect_leases.remaining(key, held),
+            )
+            if refused is not None:
+                return refused
+            settled = settled_effect_record(
+                stored,
+                settler=settler,
+                settled_as=settled_as,
+                evidence_digest=evidence_digest,
+                settled_at=settled_at,
+            )
+            # The lease goes first: interrupted between the two, this must not
+            # leave a settled key whose renewals are confirmed.
+            self._effect_leases.drop(key)
+            self._effect_records[key] = settled
+            return EffectSettled(settled)
+
+    def effect_takeover(
+        self, key: str, *, taker: UUID, reconciler: UUID | None = None
+    ) -> EffectTakenOver | EffectTakeoverRefused | EffectLeaseNotConfirmed:
+        """See :meth:`EffectLeaseStore.effect_takeover
+        <ccs.coordinator.registry_protocol.EffectLeaseStore.effect_takeover>`.
+        Nothing here can end without an answer, so it always confirms one."""
+        self._guard_effect_leases()
+        with self._lock:
+            check_effect_key(key)
+            check_effect_identity(taker, "taker")
+            if reconciler is not None:
+                check_effect_identity(reconciler, "reconciler")
+            self._start_effect_leases()
+            stored = self._effect_records.get(key)
+            former = self._effect_holders.get(key)
+            try:
+                refused = refuse_effect_takeover(
+                    stored,
+                    former,
+                    taker=taker,
+                    reconciler=reconciler,
+                    lease_left=lambda held: self._effect_leases.start_takeover(key, held),
+                )
+                if refused is not None:
+                    return refused
+                attempt, holder = new_attempt(
+                    taker, takeovers=former.takeovers + 1, lease_seconds=former.lease_seconds
+                )
+                self._effect_holders[key] = holder
+                self._effect_leases.hold(key, holder)
+            finally:
+                self._effect_leases.end_takeover(key)
+            return EffectTakenOver(stored, attempt)
+
+    def effect_renew(
+        self, key: str, *, attempt_id: str
+    ) -> EffectLeaseRenewed | EffectRenewRefused | EffectLeaseNotConfirmed:
+        """See :meth:`EffectLeaseStore.effect_renew
+        <ccs.coordinator.registry_protocol.EffectLeaseStore.effect_renew>`.
+        Takes the registry's lock only for a key whose lease is not held in
+        memory, such as one that was settled or whose takeover did not finish."""
+        check_effect_key(key)
+        digest = attempt_digest(check_attempt_id(attempt_id))
+        answer = renewed_from_memory(self._effect_leases, key, digest)
+        if answer is not None:
+            return answer
+        with self._lock:
+            self._start_effect_leases()
+            holder = self._effect_holders.get(key)
+            refused = refuse_effect_renew(self._effect_records.get(key), holder, digest)
+            if refused is not None:
+                return refused
+            self._effect_leases.hold(key, holder)
+            return EffectLeaseRenewed(holder.lease_seconds)
 
     def get_effect_record(self, key: str) -> EffectRecord | None:
         """The record for ``key``, or ``None`` for a key never begun here. A

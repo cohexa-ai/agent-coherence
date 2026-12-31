@@ -899,8 +899,8 @@ def test_fresh_db_is_created_with_the_principal_table(tmp_path: Path) -> None:
     db = tmp_path / "fresh.db"
     with SqliteArtifactRegistry(db):
         pass
-    assert SCHEMA_USER_VERSION == 11
-    assert _user_version(db) == 11
+    assert SCHEMA_USER_VERSION == 12
+    assert _user_version(db) == 12
     assert "caller_principals" in _tables(db)
 
 
@@ -919,7 +919,7 @@ def test_v7_db_gains_the_principal_table_and_keeps_its_data(tmp_path: Path) -> N
             identity=identity, mint_nonce=_nonce()
         )
         assert reg.get_caller_principal(identity) == principal
-    assert _user_version(db) == 11
+    assert _user_version(db) == 12
 
 
 def test_v6_origin_walk_lands_the_table_at_the_head_stamp(tmp_path: Path) -> None:
@@ -937,7 +937,7 @@ def test_v6_origin_walk_lands_the_table_at_the_head_stamp(tmp_path: Path) -> Non
     with SqliteArtifactRegistry(db):
         pass
 
-    assert _user_version(db) == 11
+    assert _user_version(db) == 12
     assert "caller_principals" in _tables(db)
 
 
@@ -993,7 +993,7 @@ def test_a_crash_before_the_v8_stamp_leaves_a_bootable_v7(tmp_path: Path) -> Non
     assert "caller_principals" not in _tables(db)
     with SqliteArtifactRegistry(db):
         pass
-    assert _user_version(db) == 11
+    assert _user_version(db) == 12
     assert "caller_principals" in _tables(db)
 
 

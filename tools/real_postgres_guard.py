@@ -746,7 +746,7 @@ MUST_PASS = frozenset(
         (_REG, "test_the_effect_commit_is_pinned_durable_whatever_the_session_says[begin]"),
         (_REG, "test_the_effect_commit_is_pinned_durable_whatever_the_session_says[settle]"),
         (_PAR, "test_the_registry_is_an_effect_record_store_with_the_protocols_parameters[postgres]"),
-        (_PAR, "test_only_settle_can_produce_confirmed[postgres]"),
+        (_PAR, "test_only_the_begins_and_the_settles_change_a_record[postgres]"),
         (_PAR, "test_a_refused_begin_adds_no_row[postgres]"),
         (_PAR, "test_a_stale_begin_adds_no_row[postgres]"),
         (_PAR, "test_a_begin_race_stores_one_row[postgres]"),

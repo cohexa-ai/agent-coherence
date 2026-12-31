@@ -17,7 +17,8 @@ and the effect-outcome record's verbs on their own ``EffectRecordStore``),
 this module names the CONTRACT that surface must satisfy for a
 backend to host the atomic boundary: which members participate in the
 single-writer atomic step (:data:`MEMBER_CLASSIFICATION`, with the effect verbs
-classified apart in :data:`EFFECT_CLASSIFICATION`), what that atomic step
+classified apart in :data:`EFFECT_CLASSIFICATION` and, for leased keys,
+:data:`EFFECT_LEASE_CLASSIFICATION`), what that atomic step
 IS (:data:`R9_ATOMIC_BOUNDARY`), the conformance tiers (:class:`Tier`) and what
 one backend declares at its tier (:class:`BackendTierRecord`), the
 statelessness re-home inventory (:data:`STATELESSNESS_INVENTORY`), and the
@@ -1010,10 +1011,11 @@ _EFFECT_CONTRACTS: tuple[MemberContract, ...] = (
         "only or not owner, already settled). A backend must make the read "
         "and the write one atomic step fenced on the record still being "
         "unknown, so two settles never both "
-        "land and a settled record never changes again. The only member that "
-        "produces confirmed or rejected; no other member writes an effect "
-        "record. Outside the single-writer step, and never held across the "
-        "external call.",
+        "land and a settled record never changes again. A key begun with a "
+        "lease is refused here whoever asks: only effect_settle_attempt "
+        "settles it. No other member of this map changes a stored record. "
+        "Outside the single-writer step, and never held across the external "
+        "call.",
     ),
     MemberContract(
         "get_effect_record",
@@ -1031,6 +1033,71 @@ EFFECT_CLASSIFICATION: dict[str, MemberContract] = {
 ``effect`` surface. Its key set equals the Protocol's members exactly:
 :mod:`tests.test_effect_capability_guard` pins the two to each other and to the
 parity test's frozen name set, and fails if any of the three drops a member."""
+
+
+# Leases on effect keys, on their own ``EffectLeaseStore`` Protocol: a backend
+# may keep effect records and offer no leases.
+_EFFECT_LEASE_CONTRACTS: tuple[MemberContract, ...] = (
+    MemberContract(
+        "offers_effect_leases",
+        MemberClass.READ_ONLY,
+        "effect_lease",
+        "Whether this store can lease a key: only one that no other process can "
+        "lease on at the same time. While it is False no member of this map "
+        "stores anything.",
+    ),
+    MemberContract(
+        "effect_begin_leased",
+        MemberClass.INDEPENDENT,
+        "effect_lease",
+        "The begin of effect_begin, with the key's holder stored in the same "
+        "atomic step as the record: the digest of the attempt id, never the id, "
+        "the identity, a takeover count of 0 and the lease's length. The caller "
+        "gets the attempt id once.",
+    ),
+    MemberContract(
+        "effect_settle_attempt",
+        MemberClass.INDEPENDENT,
+        "effect_lease",
+        "The settle of effect_settle for a caller that knows about leases. "
+        "refuse_attempt_settle decides on a leased key. A backend must fence the "
+        "write on the holder it was decided for as well as on the record still "
+        "being unknown, so a holder that was replaced never settles.",
+    ),
+    MemberContract(
+        "effect_takeover",
+        MemberClass.INDEPENDENT,
+        "effect_lease",
+        "Replaces the holder of a key whose lease has ended, as "
+        "refuse_effect_takeover decides, and counts it. A backend must decide "
+        "that the lease has ended and stop its renewal in one step, and fence the "
+        "write on the holder it replaces, so of two racing takers one gets the "
+        "key and a live holder is never replaced. It changes no recorded fact of "
+        "the effect and runs nothing.",
+    ),
+    MemberContract(
+        "effect_renew",
+        MemberClass.INDEPENDENT,
+        "effect_lease",
+        "Gives the holder a full lease from now. Not a durable write: when a "
+        "lease ends is kept by the one process that owns the store. When what is "
+        "stored cannot be known, it answers that the lease is not confirmed.",
+    ),
+    MemberContract(
+        "serve_effect_leases",
+        MemberClass.INDEPENDENT,
+        "effect_lease",
+        "Gives every leased key that is not settled a full lease from now, "
+        "because no holder could renew while the store was not served. A backend "
+        "must never read an end it does not know as an ended lease.",
+    ),
+)
+
+EFFECT_LEASE_CLASSIFICATION: dict[str, MemberContract] = {
+    contract.name: contract for contract in _EFFECT_LEASE_CONTRACTS
+}
+"""Every ``EffectLeaseStore`` member → its :class:`MemberContract`, on the
+``effect_lease`` surface, pinned the way :data:`EFFECT_CLASSIFICATION` is."""
 
 
 # ---------------------------------------------------------------------------
@@ -1544,7 +1611,18 @@ STATELESSNESS_INVENTORY: tuple[StateItem, ...] = (
         "transaction across the external call. On the shared Postgres store "
         "the records are per tenant, in a table the coordinator role cannot "
         "read, and the store keeps no reconciler: each coordinator's own, "
-        "passed on every settle, decides the settles that coordinator takes.",
+        "passed on every settle, decides the settles that coordinator takes. "
+        "Who holds a leased key is on its record and re-homes with it.",
+    ),
+    StateItem(
+        "effect lease ends",
+        Disposition.DERIVABLE,
+        "registry_memory",
+        "When the lease of each leased effect key ends, by the serving "
+        "process's own clock. Not stored: after a restart every leased key that "
+        "is not settled has one full lease again, from when the store is served. "
+        "A loss therefore delays a takeover by at most one lease, and never "
+        "takes a key from a holder that is alive.",
     ),
     StateItem(
         "reaped-session tombstone (attribution only)",

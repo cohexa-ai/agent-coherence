@@ -900,8 +900,10 @@ nothing.
 
 ### Effect-outcome records
 
-Registry schema 11 adds an `effect_records` table to every SQLite store. A
-record is written when a caller begins or settles a key: in process through
+Registry schema 11 adds an `effect_records` table to every SQLite store, and
+schema 12 adds four columns to it, which the routes, tools and command named
+here leave empty. A record is written when a caller begins or settles a key: in
+process through
 `CoordinatorService`, or through the Python coordinator's
 `/hooks/effect-begin` and `/hooks/effect-settle` routes, which
 `CoherentVolume`, the MCP server's `swg_effect_begin` and `swg_effect_settle`
